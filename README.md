@@ -11,9 +11,10 @@ Swapping the microSD card swaps the systems on offer, like a game cartridge. The
 | Where | What |
 |---|---|
 | **Card** `tb371fc-linux/entries/*.conf` | The systems the card offers, one file each |
+| **Card** `tb371fc-linux/images/*.img` | Any Android boot or recovery image, offered as is, with no entry file needed (like Ventoy's ISOs) |
 | **Card** `tb371fc-linux/bootmenu.once` | A one-shot choice (an entry id, or `image:REL` for an image with no entry). Read and deleted at the next boot; used by test automation |
 | **Tablet** last 4 KiB of `recovery_a` | Settings: default entry, timeout, theme, time-zone offset |
-| **Tablet** initramfs `/stock-recovery` | The stock recovery (kernel, ramdisk, device tree), bundled at pack time |
+| **Tablet** initramfs `/stock-recovery` | The stock recovery image and the device tree stock Android booted with, bundled at pack time |
 
 The settings block sits past the end of the boot image. The image is about 20 MiB of a 100 MiB partition, the bootloader reads only the sizes in the image header, and flashing writes only the image's own bytes, so settings survive reflashing. The menu writes the block only when it is all zeros, all 0xFF, or already ours (magic `TBBM1` plus CRC-32), and reads every write back. It never overwrites data it doesn't recognize. When it can't save, the settings screen says why.
 
@@ -36,22 +37,43 @@ rootflags   subvol=root
 # (or: image images/test.img — an ext4 image file on the card)
 
 # B: kexec another arm64 payload
-linux       unixnu/loader.bin          # must carry the arm64 Image header
+linux       unixnu/loader.bin          # arm64 Image: raw, .gz or .lz4, DTBs may be appended
 initrd      …                          # optional
-devicetree  …                          # optional; default: the running tree
+devicetree  …                          # optional; default: appended DTB, else the running tree
 options     …                          # or options-file
+
+# C: an Android boot/recovery image (header v0 to v4), started with kexec
+bootimg     images/twrp.img
+devicetree  …                          # optional
+options     …                          # appended to the image's own command line
 ```
+
+## Any recovery image, Ventoy style
+
+Copy a `boot.img` or `recovery.img` into `tb371fc-linux/images/`. The menu lists it under its file name, with the Android version and patch month from its header. It is started like this (`src/bootimg.rs`, `src/kexec.rs`):
+
+1. Header v0 to v4. Only the sections the header names are read, so a full-partition dump with padding and an AVB footer works as is.
+2. Kernel: raw `Image`, `Image.gz` or `Image.lz4` (legacy frame, as Qualcomm builds use), each possibly followed by concatenated DTBs (`Image.gz-dtb`).
+3. Device tree, in this order:
+   - the entry's `devicetree`;
+   - else the image's DTBs: the v2 section plus any appended ones. Of these, it picks the one whose `qcom,msm-id` (then `qcom,board-id`) matches the running tree, as ABL would, and gives it the running tree's `/memory`, the RAM map ABL measured;
+   - else the running tree.
+4. Command line: the image's own, the entry's `options`, then what the bootloader appended to ours (`androidboot.*`, the panel choice). The switches that would turn a recovery boot into a normal one (`skip_initramfs`, `androidboot.force_normal_boot=`) are dropped.
+
+**Recoveries built for this port** (a TWRP or an OrangeFox on our 6.12 kernel) are the target case. Such an image carries no DTB of its own and runs on the running tree, which is exactly its kernel's tree. Downstream vendor images (Lenovo's 4.19) are best effort: they also expect fixups ABL makes beyond `/memory`. The bundled stock recovery therefore uses the full tree captured on Android.
+
+**Planned: TWRP for the TB371FC.** Build it from our kernel and DT with the `twrp_device` tree. Then drop `twrp.img` into `images/`, or bundle it in place of the stock recovery. TWRP's touch, display and storage come from the same drivers and the same calibration (below).
 
 - **Fedora 45 on the card (planned):** btrfs root partitions with `root` entries. Our kernel stays in recovery_a, and its modules go into a read-only tmpfs over the root's `/usr/lib/modules/<rel>`. `dnf system-upgrade` therefore works for the whole userspace, and the root needs no kernel package. To ship kernel updates through dnf later, a package can install a `linux` entry whose kernel the menu starts with kexec.
 - **UniXNU, Windows on ARM (Project Niubi):** `linux` entries. The purgatory hands over the arm64 Linux boot protocol (x0 = DTB). UniXNU's loader takes that directly. Windows needs UEFI, so its entry starts U-Boot built with `CONFIG_LINUX_KERNEL_IMAGE_HEADER` (or an edk2 port), which then offers UEFI.
-- **Recovery:** today the stock recovery, through kexec (experimental: whether Lenovo's 4.19 kernel survives a kexec from 6.12 is untested). A custom TWRP-like recovery fits the same slot later: a `linux` payload in the initramfs.
+- **Recovery:** the bundled stock recovery and any recovery image on the card, through kexec (see below). Whether Lenovo's 4.19 kernel survives a kexec from 6.12 is untested. A TWRP built for this port can go on the card or replace the bundled stock one.
 
 ## Built-ins
 
 | id | Action |
 |---|---|
 | `android` | Plain reboot. The bootloader starts `boot_a`. |
-| `recovery` | kexec the bundled stock recovery. The cmdline is the stock image's own arguments plus everything the bootloader appended to ours (`androidboot.*`, panel selection), so no device-specific argument is stored |
+| `recovery` | kexec the bundled stock recovery: the boot-image path above, with the tree captured on Android (`prepare-stock-recovery.py RECOVERY_IMG ANDROID_FDT OUTDIR`) |
 | `fastboot` | Reboot with reason `bootloader` (PM8150 PON reboot mode) |
 | `shell` | Stay in the initramfs: USB CDC-ACM root shell, display and Wi-Fi |
 | `poweroff` | Power off |
@@ -65,7 +87,20 @@ The design brief is "native feel, kill AI slop": it should read like device firm
 - Day and night palettes. "Auto" goes by the RTC (night from 19:00 to 07:00 local) and falls back to night when the clock was never set.
 - A string with any CJK in it is set entirely in Source Han Sans, whose Latin shares the CJK baseline. A pure-Latin string is set in Inter. The separator dot always comes from Inter, because Source Han's is full-width.
 - Centring is optical: the block sits at 46 % of the height, and each icon is drawn so its visual weight centres on a 24-unit grid. The icons are original.
-- Volume keys move, the power key selects. A keyboard cover's arrows and Enter work too.
+- Volume keys move, the power key selects. A keyboard cover's arrows and Enter work too. A finger tap selects what it hits.
+- Rows fill evenly: 8 tiles are laid out 4 + 4, not 7 + 1. Long file names are shortened with an ellipsis.
+
+## Hardware knowledge is shared, not copied
+
+The menu runs on the same drivers and settings as every installed system, so a fix lands once:
+
+- **Touch:** the panel needs the msm display driver (it is a DRM panel follower), so `/init` loads display and touch while the menu is up and the menu follows fb0 from simplefb to the DRM fbdev. Taps go through the calibration matrix in `rootfs/peripherals-overlay/etc/udev/rules.d/90-tb371fc-touch.rules`: the build reads that file (`include_str!`), so libinput on Fedora or GNOME and the menu can't disagree. The pen device is ignored.
+- **Keys:** the PON keys (`qcom-pon`) and the gpio Vol+ come from the same DT and modules as the systems.
+- **Kernel and modules:** card systems run this very kernel, with its signed modules overlaid read-only.
+
+Still open on the device:
+- whether a vendor kernel started with kexec copes with a display that msm already drove;
+- whether r38's blank cycle on display start is still needed (it blanks the menu for about 2 s).
 
 `tb-bootmenu render OUT.ppm 2944 1840 --card DIR [--theme light] [--settings] [--focus N]` renders a frame off the device, for design review.
 

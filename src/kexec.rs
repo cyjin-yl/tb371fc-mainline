@@ -15,7 +15,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use super::{bad, fdt};
+use super::{bad, bootimg, fdt};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
@@ -68,23 +68,60 @@ struct Segment {
     memsz: usize,
 }
 
-/// Loads and jumps (no return on success). `dtb` defaults to the running
-/// tree; with `dry_dtb` it writes the rewritten DTB there and stops before
-/// kexec_load.
-pub fn load(image: &Path, dtb: Option<&Path>, initrd: Option<&Path>, cmd: &str, dry_dtb: Option<&Path>) -> io::Result<()> {
-    let kernel = fs::read(image)?;
+/// What to start: a kernel in any form `bootimg::unpack_kernel` takes, and
+/// where its device tree comes from.
+pub struct Payload {
+    pub kernel: Vec<u8>,
+    pub initrd: Option<Vec<u8>>,
+    /// An explicit tree (an entry's `devicetree`), used as is.
+    pub dtb: Option<Vec<u8>>,
+    /// Trees that came with the payload (a v2 boot image's DTB section);
+    /// DTBs appended to the kernel join them.
+    pub dtbs: Vec<Vec<u8>>,
+    pub cmdline: String,
+}
+
+/// The tree the bootloader handed us. `TB_FDT` overrides it for planning off the device.
+pub fn running_fdt() -> io::Result<Vec<u8>> {
+    fs::read(std::env::var_os("TB_FDT").unwrap_or_else(|| "/sys/firmware/fdt".into()))
+}
+
+/// Picks the device tree and loads. A tree the payload brought is the
+/// kernel's own description of the board but lacks what the bootloader fills
+/// in, so it gets the running tree's `/memory` (the RAM map ABL measured).
+/// With no tree at all, the running one is used: right for any kernel built
+/// from this port's sources (a mainline TWRP, Linux on another card).
+pub fn start(p: Payload, dry_dtb: Option<&Path>) -> io::Result<()> {
+    let (image, appended) = bootimg::unpack_kernel(&p.kernel)?;
+    let running = running_fdt()?;
+    let dtb = match p.dtb {
+        Some(d) => d,
+        None => {
+            let mut all = p.dtbs.iter().flat_map(|d| bootimg::split_dtbs(d).unwrap_or_default()).map(<[u8]>::to_vec).collect::<Vec<_>>();
+            all.extend(appended);
+            match bootimg::pick_dtb(&all, &running) {
+                None => running,
+                Some(i) => match fdt::prop(&running, "memory", "reg")? {
+                    Some(reg) => fdt::set_node(&all[i], "memory", &[("device_type", b"memory\0".to_vec()), ("reg", reg)], &[])?,
+                    None => all.swap_remove(i),
+                },
+            }
+        }
+    };
+    load(&image, &dtb, p.initrd.as_deref(), &p.cmdline, dry_dtb)
+}
+
+/// Loads and jumps (no return on success). `kernel` is a raw arm64 Image.
+/// With `dry_dtb` it writes the rewritten DTB there and stops before kexec_load.
+fn load(kernel: &[u8], dtb_src: &[u8], initrd: Option<&[u8]>, cmd: &str, dry_dtb: Option<&Path>) -> io::Result<()> {
     if kernel.len() < 64 || &kernel[56..60] != b"ARM\x64" {
         return Err(bad("not an uncompressed arm64 Image (no ARM\\x64 magic)"));
     }
     let le = |o: usize| u64::from_le_bytes(kernel[o..o + 8].try_into().unwrap());
     let (text_offset, image_size) = (le(8), le(16));
     let image_size = if image_size == 0 { kernel.len() as u64 } else { image_size.max(kernel.len() as u64) };
-    let dtb_src = fs::read(dtb.unwrap_or(Path::new("/sys/firmware/fdt")))?;
-    let rd = match initrd {
-        Some(p) => fs::read(p)?,
-        None => Vec::new(),
-    };
-    let reserved = fdt::reserved(&dtb_src)?;
+    let rd = initrd.unwrap_or(&[]);
+    let reserved = fdt::reserved(dtb_src)?;
 
     // Sizes; the DTB grows a little when /chosen is rewritten.
     let k_sz = up(text_offset + image_size, 2 * MIB);
@@ -117,16 +154,16 @@ pub fn load(image: &Path, dtb: Option<&Path>, initrd: Option<&Path>, cmd: &str, 
         props.push(("linux,initrd-end", (r_at + rd.len() as u64).to_be_bytes().to_vec()));
     }
     // without an initrd, the running tree's initrd properties must go
-    let dtb_out = fdt::set_chosen(&dtb_src, &props, &["linux,initrd-start", "linux,initrd-end"])?;
+    let dtb_out = fdt::set_chosen(dtb_src, &props, &["linux,initrd-start", "linux,initrd-end"])?;
     if dtb_out.len() as u64 > d_sz {
         return Err(bad("device tree larger than 2 MiB"));
     }
     let purg = purgatory(d_at, k_at + text_offset);
 
     let seg = |buf: &[u8], mem: u64, memsz: u64| Segment { buf: buf.as_ptr().cast(), bufsz: buf.len(), mem, memsz: memsz as usize };
-    let mut segs = vec![seg(&kernel, k_at + text_offset, up(image_size, PAGE)), seg(&dtb_out, d_at, up(dtb_out.len() as u64, PAGE))];
+    let mut segs = vec![seg(kernel, k_at + text_offset, up(image_size, PAGE)), seg(&dtb_out, d_at, up(dtb_out.len() as u64, PAGE))];
     if !rd.is_empty() {
-        segs.push(seg(&rd, r_at, r_sz));
+        segs.push(seg(rd, r_at, r_sz));
     }
     segs.push(seg(&purg, p_at, p_sz));
     eprintln!(

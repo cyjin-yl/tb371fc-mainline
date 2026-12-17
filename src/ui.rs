@@ -133,6 +133,23 @@ fn esc(s: &str) -> String {
     o
 }
 
+/// Shortens `s` with an ellipsis to fit `max` units at `size` (a file name
+/// can be any length). Widths are estimates: a Han glyph is one em, Latin
+/// averages 0.56 em in Inter.
+fn fit(s: &str, size: f32, max: f32) -> String {
+    let wch = |c: char| if has_cjk(&c.to_string()) { size } else { size * 0.56 };
+    if s.chars().map(wch).sum::<f32>() <= max {
+        return s.to_owned();
+    }
+    let mut w = size * 0.56 * 1.2; // the ellipsis
+    let mut o: String = s.chars().take_while(|&c| {
+        w += wch(c);
+        w <= max
+    }).collect();
+    o.push('…');
+    o
+}
+
 /// One line of text; `anchor` is start, middle or end.
 fn text(o: &mut String, x: f32, y: f32, size: f32, medium: bool, fill: &str, anchor: &str, s: &str) {
     let family = if has_cjk(s) { "Source Han Sans CN" } else { "Inter" };
@@ -157,8 +174,14 @@ fn icon(o: &mut String, x: f32, y: f32, px: f32, ink: &str, body: &str) {
     );
 }
 
-pub fn svg(screen: &Screen, battery: Option<&Battery>, p: &Palette, w: u32, h: u32) -> String {
+/// Where a tap lands: `[x, y, w, h]` in screen pixels, one per focusable item,
+/// in focus order (main: the tiles, then the settings button; settings: the rows).
+pub type Hits = Vec<[f32; 4]>;
+
+/// The SVG document for one frame, and the tap targets on it.
+pub fn svg(screen: &Screen, battery: Option<&Battery>, p: &Palette, w: u32, h: u32) -> (String, Hits) {
     let s = h as f32 / 1840.0;
+    let mut hits = Hits::new();
     let (rw, rh) = (w as f32 / s, 1840.0f32);
     let mut o = String::with_capacity(8192);
     let _ = write!(o, "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' viewBox='0 0 {rw} {rh}'><rect width='100%' height='100%' fill='{}'/>", p.bg);
@@ -184,18 +207,23 @@ pub fn svg(screen: &Screen, battery: Option<&Battery>, p: &Palette, w: u32, h: u
     }
 
     match screen {
-        Screen::Main { tiles, cur, status } => main_screen(&mut o, tiles, *cur, status, p, rw, rh),
-        Screen::Settings { rows, cur, note } => settings_screen(&mut o, rows, *cur, *note, p, rw, rh),
+        Screen::Main { tiles, cur, status } => main_screen(&mut o, &mut hits, tiles, *cur, status, p, rw, rh),
+        Screen::Settings { rows, cur, note } => settings_screen(&mut o, &mut hits, rows, *cur, *note, p, rw, rh),
     }
     o.push_str("</svg>");
-    o
+    for r in &mut hits {
+        r.iter_mut().for_each(|v| *v *= s);
+    }
+    (o, hits)
 }
 
-fn main_screen(o: &mut String, tiles: &[Tile], cur: usize, status: &str, p: &Palette, rw: f32, rh: f32) {
+fn main_screen(o: &mut String, hits: &mut Hits, tiles: &[Tile], cur: usize, status: &str, p: &Palette, rw: f32, rh: f32) {
     let n = tiles.len().max(1);
     let (tile, gap) = (300.0f32, 64.0f32);
-    let per_row = (((rw - 240.0 + gap) / (tile + gap)) as usize).clamp(1, n);
-    let rows = n.div_ceil(per_row);
+    let fits = (((rw - 240.0 + gap) / (tile + gap)) as usize).clamp(1, n);
+    // as many rows as needed, filled evenly (8 tiles: 4 + 4, not 7 + 1)
+    let rows = n.div_ceil(fits);
+    let per_row = n.div_ceil(rows);
     // a tile, its label (baseline +70) and sub-label (baseline +120, about 8 below)
     let row_h = tile + 128.0;
     let block = rows as f32 * row_h + (rows - 1) as f32 * 56.0;
@@ -208,15 +236,17 @@ fn main_screen(o: &mut String, tiles: &[Tile], cur: usize, status: &str, p: &Pal
         let x = (rw - row_w) / 2.0 + c as f32 * (tile + gap);
         let y = top + r as f32 * (row_h + 56.0);
         let sel = i == cur;
+        // the tile and its labels, out to half the gap on each side
+        hits.push([x - gap / 2.0, y, tile + gap, row_h]);
         if sel {
             let _ = write!(o, "<rect x='{x}' y='{y}' width='{tile}' height='{tile}' rx='44' fill='{}'/>", p.plate);
         }
         let ink = if sel { p.ink } else { p.muted };
         icon(o, x + (tile - 168.0) / 2.0, y + (tile - 168.0) / 2.0, 168.0, ink, t.kind.icon());
         let cx = x + tile / 2.0;
-        text(o, cx, y + tile + 70.0, 40.0, sel, ink, "middle", t.label);
+        text(o, cx, y + tile + 70.0, 40.0, sel, ink, "middle", &fit(t.label, 40.0, tile + gap - 16.0));
         if !t.sub.is_empty() {
-            text(o, cx, y + tile + 120.0, 28.0, false, p.faint, "middle", t.sub);
+            text(o, cx, y + tile + 120.0, 28.0, false, p.faint, "middle", &fit(t.sub, 28.0, tile + gap - 16.0));
         }
     }
     if !status.is_empty() {
@@ -229,6 +259,7 @@ fn main_screen(o: &mut String, tiles: &[Tile], cur: usize, status: &str, p: &Pal
     // padding 28 | icon 40 | 16 | four 30 px glyphs | 28
     let (bw, bh) = (232.0, 84.0);
     let (bx, by) = (rw - 72.0 - bw, rh - 112.0 - 56.0);
+    hits.push([bx, by, bw, bh]);
     if sel {
         let _ = write!(o, "<rect x='{bx}' y='{by}' width='{bw}' height='{bh}' rx='22' fill='{}'/>", p.plate);
     }
@@ -237,7 +268,7 @@ fn main_screen(o: &mut String, tiles: &[Tile], cur: usize, status: &str, p: &Pal
     text(o, bx + 84.0, by + bh / 2.0 + 11.0, 30.0, false, ink, "start", "启动设置");
 }
 
-fn settings_screen(o: &mut String, rows: &[(&str, String)], cur: usize, note: Option<&str>, p: &Palette, rw: f32, rh: f32) {
+fn settings_screen(o: &mut String, hits: &mut Hits, rows: &[(&str, String)], cur: usize, note: Option<&str>, p: &Palette, rw: f32, rh: f32) {
     let (x0, x1) = (rw / 2.0 - 760.0, rw / 2.0 + 760.0);
     let row_h = 132.0;
     let block = rows.len() as f32 * row_h;
@@ -247,6 +278,7 @@ fn settings_screen(o: &mut String, rows: &[(&str, String)], cur: usize, note: Op
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = top + 24.0 + i as f32 * row_h;
         let sel = i == cur;
+        hits.push([x0 - 40.0, y, x1 - x0 + 80.0, row_h - 16.0]);
         if sel {
             let _ = write!(o, "<rect x='{}' y='{y}' width='{}' height='{}' rx='28' fill='{}'/>", x0 - 40.0, x1 - x0 + 80.0, row_h - 16.0, p.plate);
         }

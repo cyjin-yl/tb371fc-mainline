@@ -1,5 +1,6 @@
-//! Just enough flattened-device-tree handling for kexec: set `/chosen`
-//! properties, and list the physical ranges the target tree reserves.
+//! Just enough flattened-device-tree handling for kexec: read a property,
+//! set the properties of a top-level node (`/chosen`, `/memory`), and list the
+//! physical ranges the target tree reserves.
 
 use std::io;
 
@@ -96,9 +97,42 @@ fn walk<'a>(b: &'a [u8], h: &Header, mut f: impl FnMut(usize, Tok<'a>) -> io::Re
     Err(super::bad("fdt has no END token"))
 }
 
-/// Returns a copy of `b` whose `/chosen` has `props` (replacing any of the same
-/// name) and lacks the properties named in `remove` (unless set by `props`).
+/// Whether a top-level node called `name` is `node`, with or without a unit address.
+fn is_node(name: &[u8], node: &str) -> bool {
+    name == node.as_bytes() || name.strip_prefix(node.as_bytes()).is_some_and(|r| r.first() == Some(&b'@'))
+}
+
+/// A property of a top-level node (`node` "" is the root itself).
+pub fn prop(b: &[u8], node: &str, want: &str) -> io::Result<Option<Vec<u8>>> {
+    let h = header(b)?;
+    let (mut found, mut inside) = (None, node.is_empty());
+    walk(b, &h, |depth, t| {
+        match t {
+            Tok::Begin(name) if depth == 1 && !node.is_empty() => inside = is_node(name, node),
+            Tok::End if depth == 2 && !node.is_empty() => inside = false,
+            Tok::Prop(name, data) if inside && found.is_none() && name == want.as_bytes() && depth == 1 + !node.is_empty() as usize => {
+                found = Some(data.to_vec())
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+pub fn root_prop(b: &[u8], want: &str) -> io::Result<Option<Vec<u8>>> {
+    prop(b, "", want)
+}
+
+/// `set_node` for `/chosen`.
 pub fn set_chosen(b: &[u8], props: &[(&str, Vec<u8>)], remove: &[&str]) -> io::Result<Vec<u8>> {
+    set_node(b, "chosen", props, remove)
+}
+
+/// Returns a copy of `b` whose first top-level `node` (`chosen`, or `memory`
+/// matching `memory@…` too) has `props` (replacing any of the same name) and
+/// lacks the properties named in `remove`. A missing node is created.
+pub fn set_node(b: &[u8], node: &str, props: &[(&str, Vec<u8>)], remove: &[&str]) -> io::Result<Vec<u8>> {
     let h = header(b)?;
     let mut strings = b[h.off_strings..h.off_strings + h.size_strings].to_vec();
     let name_off = |n: &[u8], strings: &mut Vec<u8>| -> u32 {
@@ -129,14 +163,14 @@ pub fn set_chosen(b: &[u8], props: &[(&str, Vec<u8>)], remove: &[&str]) -> io::R
             emit_prop(out, *off, d);
         }
     };
-    let mut in_chosen = false;
-    let mut seen_chosen = false;
+    let mut in_node = false;
+    let mut seen_node = false;
     let mut emitted = false;
     walk(b, &h, |depth, t| {
         match t {
             Tok::Begin(name) => {
                 // properties must precede subnodes (libfdt stops at the first child)
-                if in_chosen && depth == 2 && !emitted {
+                if in_node && depth == 2 && !emitted {
                     emit_all(&mut out);
                     emitted = true;
                 }
@@ -144,13 +178,13 @@ pub fn set_chosen(b: &[u8], props: &[(&str, Vec<u8>)], remove: &[&str]) -> io::R
                 out.extend_from_slice(name);
                 out.push(0);
                 out.resize(align4(out.len()), 0);
-                if depth == 1 && name == b"chosen" {
-                    in_chosen = true;
-                    seen_chosen = true;
+                if depth == 1 && !seen_node && is_node(name, node) {
+                    in_node = true;
+                    seen_node = true;
                 }
             }
             Tok::Prop(name, data) => {
-                let replaced = in_chosen
+                let replaced = in_node
                     && depth == 2
                     && (props.iter().any(|(n, _)| n.as_bytes() == name) || remove.iter().any(|n| n.as_bytes() == name));
                 if !replaced {
@@ -159,15 +193,17 @@ pub fn set_chosen(b: &[u8], props: &[(&str, Vec<u8>)], remove: &[&str]) -> io::R
                 }
             }
             Tok::End => {
-                if in_chosen && depth == 2 {
+                if in_node && depth == 2 {
                     if !emitted {
                         emit_all(&mut out);
                         emitted = true;
                     }
-                    in_chosen = false;
-                } else if depth == 1 && !seen_chosen {
+                    in_node = false;
+                } else if depth == 1 && !seen_node {
                     out.extend_from_slice(&BEGIN_NODE.to_be_bytes());
-                    out.extend_from_slice(b"chosen\0\0");
+                    out.extend_from_slice(node.as_bytes());
+                    out.push(0);
+                    out.resize(align4(out.len()), 0);
                     emit_all(&mut out);
                     out.extend_from_slice(&END_NODE.to_be_bytes());
                 }
