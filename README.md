@@ -13,7 +13,7 @@ Swapping the microSD card swaps the systems on offer, like a game cartridge. The
 | **Card** `tb371fc-linux/entries/*.conf` | The systems the card offers, one file each |
 | **Card** `tb371fc-linux/images/*.img` | Any Android boot or recovery image, offered as is, with no entry file needed (like Ventoy's ISOs) |
 | **Card** `tb371fc-linux/bootmenu.once` | A one-shot choice (an entry id, or `image:REL` for an image with no entry). Read and deleted at the next boot; used by test automation |
-| **Tablet** last 4 KiB of `recovery_a` | Settings: default entry, timeout, theme, time-zone offset |
+| **Tablet** the 4 KiB before the last in `recovery_a` (the last is AVB's footer) | Settings: default entry, timeout, theme, time-zone offset |
 | **Tablet** initramfs `/stock-recovery` | The stock recovery image and the device tree stock Android booted with, bundled at pack time |
 
 The settings block sits past the end of the boot image. The image is about 20 MiB of a 100 MiB partition, the bootloader reads only the sizes in the image header, and flashing writes only the image's own bytes, so settings survive reflashing. The menu writes the block only when it is all zeros, all 0xFF, or already ours (magic `TBBM1` plus CRC-32), and reads every write back. It never overwrites data it doesn't recognize. When it can't save, the settings screen says why.

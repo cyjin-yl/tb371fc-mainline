@@ -2,10 +2,13 @@
 //! a cartridge: swapping it swaps the systems on offer, never the machine's
 //! preferences.
 //!
-//! Storage is the last 4 KiB of the `recovery_a` partition, past the end of the
-//! boot image (about 20 MiB of a 100 MiB partition). The bootloader reads only
-//! the sizes in the image header, and reflashing writes only the image's bytes,
-//! so the block survives updates. Rules:
+//! Storage is the second-to-last 4 KiB block of the `recovery_a` partition,
+//! past the end of the boot image (about 20 MiB of a 100 MiB partition). The
+//! last block belongs to AVB: `avbtool add_hash_footer` puts its 64-byte
+//! footer at the very end, and on this tablet the stock image's footer is still
+//! there (observed 2026-12-17). The bootloader reads only the sizes in the
+//! image header, and reflashing writes only the image's bytes, so the block
+//! survives updates. Rules:
 //! - read: the block is empty (all 0x00 or all 0xFF) or ours (magic + CRC-32);
 //! - write: only over an empty block or our own, never over unknown data, then
 //!   read it back and compare.
@@ -87,7 +90,7 @@ impl Store {
             if size < 64 << 20 {
                 return None; // not the partition we know (100 MiB); touch nothing
             }
-            return Some(Store { dev: PathBuf::from("/dev").join(name), off: size - BLOCK });
+            return Some(Store { dev: PathBuf::from("/dev").join(name), off: size - 2 * BLOCK });
         }
         None
     }
