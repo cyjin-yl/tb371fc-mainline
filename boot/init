@@ -164,9 +164,15 @@ rootboot() {
 	say "TB371FC-R38B switching to $1"
 	touch /run/stay
 	save_logs
+	# Runtime-only additions from the card: tb371fc-linux/run/ is copied into
+	# /run, which goes to the new root (systemd keeps a mounted /run). It
+	# changes nothing on the root: a debug drop-in such as
+	# run/systemd/system/tb-bootreport.service.d/*.conf lasts one boot.
+	[ -d $L/run ] && cp -r $L/run/. /run/ 2>/dev/null && say "TB371FC-R38B card run/ copied"
 	if [ -d /newroot/mnt/sd ]; then mount --move /sd /newroot/mnt/sd; else umount /sd; fi
 	kill -9 -1
 	sleep 1
+	mkdir -p /newroot/run && mount --move /run /newroot/run
 	exec switch_root /newroot /sbin/init
 }
 
