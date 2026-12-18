@@ -24,10 +24,12 @@ pull() {
 	[ -s "$2" ] && [ "$(stat -c %s "$2")" = "$want" ] || { echo "could not read $1 from the tablet"; exit 1; }
 }
 # This unit's speaker build selects the amplifier tuning (TLMM 71 high: QS).
+# The stock amplifier driver publishes the container it chose; debugfs is the
+# fallback (not mounted on stock Android).
 if [ -z "${SPEAKER:-}" ]; then
-	g=$($ADB exec-out "su -c 'grep -m1 \"gpio71 \" /sys/kernel/debug/gpio'" | tr -d '\r')
-	case $g in *high*) SPEAKER=QS ;; *low*) SPEAKER=YC ;;
-	*) echo "cannot read TLMM 71 (speaker build); set SPEAKER=QS or SPEAKER=YC"; exit 1 ;; esac
+	g=$($ADB exec-out "su -c 'cat /sys/class/huaqin/interface/hw_info/tfa98xx 2>/dev/null; grep -m1 \"gpio71 \" /sys/kernel/debug/gpio 2>/dev/null'" | tr -d '\r')
+	case $g in *_QS.cnt*|*gpio71\ *high*) SPEAKER=QS ;; *_YC.cnt*|*gpio71\ *low*) SPEAKER=YC ;;
+	*) echo "cannot tell the speaker build; set SPEAKER=QS or SPEAKER=YC"; exit 1 ;; esac
 	echo "speaker build: $SPEAKER"
 fi
 grep -vE '^\s*(#|$)' "$R/boot/firmware.txt" | sed "s/{SPEAKER}/$SPEAKER/" | while read -r path src from; do
