@@ -1,0 +1,68 @@
+From 711c9441600ba8fe4095dcb24ae5800c144b9337 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 17:02:56 +0800
+Subject: [PATCH 4/5] drm/msm/dsi/phy: tb371fc: restore SYSTEM_MUXES with the
+ bias count, pin pclk to bit/2
+
+dsi_7nm_phy_enable() sets pll_enable_cnt to 1 and writes CMN_CTRL_0 but
+not PLL SYSTEM_MUXES, which still holds the 0 from the bias-off at the
+end of vco_set_rate(); the following prepare sees a non-zero count and
+does not write it either. 6.12 and the stock kernel run with 0xc0.
+
+The stock kernel also drives pclk from bit/2 with pixel divider 3
+(CLK_CFG0 0x31, CLK_CFG1 0x31); 7.3 chose bit/1 and divider 6. Pin the
+TB371FC pclk mux to bit/2. Both changes are gated on the board quirk.
+---
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+index 0c7590f7b..d8288777a 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_7nm.c
+@@ -825,13 +825,26 @@ static int pll_7nm_register(struct dsi_pll_7nm *pll_7nm, struct clk_hw **provide
+ 					    DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL(3));
+ 		phy_pll_out_dsi_parent = pll_post_out_div;
+ 	} else {
++		bool tb371fc = pll_7nm->phy->cfg->quirks & DSI_PHY_7NM_QUIRK_TB371FC_CLK_CFG0;
++
+ 		snprintf(clk_name, sizeof(clk_name), "dsi%d_pclk_mux", pll_7nm->phy->id);
+ 
++		/*
++		 * TB371FC: the stock kernel drives pclk from bit/2 (DSICLK_SEL 1,
++		 * pixel divider 3). The rate framework would pick bit/1 and 6;
++		 * same rate, but the panel stays dark. Pin the mux to bit/2.
++		 */
++		if (tb371fc)
++			dsi_pll_cmn_clk_cfg1_update(pll_7nm,
++						    DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL__MASK,
++						    DSI_7nm_PHY_CMN_CLK_CFG1_DSICLK_SEL(1));
++
+ 		hw = devm_clk_hw_register_mux_parent_hws(dev, clk_name,
+ 				((const struct clk_hw *[]){
+ 					pll_bit,
+ 					pll_by_2_bit,
+-				}), 2, 0, pll_7nm->phy->base +
++				}), 2, tb371fc ? CLK_SET_RATE_NO_REPARENT : 0,
++				pll_7nm->phy->base +
+ 					REG_DSI_7nm_PHY_CMN_CLK_CFG1,
+ 				0, 1, 0, &pll_7nm->pclk_mux_lock);
+ 		if (IS_ERR(hw)) {
+@@ -1104,6 +1117,14 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
+ 	data = DSI_7nm_PHY_CMN_CTRL_0_DIGTOP_PWRDN_B |
+ 	       DSI_7nm_PHY_CMN_CTRL_0_PLL_SHUTDOWNB;
+ 	writel(data, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
++	/*
++	 * A count of 1 means the PLL bias is on, which also needs the
++	 * SYSTEM_MUXES setting dsi_pll_enable_pll_bias() writes. Without it the
++	 * register keeps the 0 left by the last bias-off (vco_set_rate runs
++	 * before this), and TB371FC's panel shows nothing.
++	 */
++	if (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_TB371FC_CLK_CFG0)
++		writel(0xc0, pll->phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
+ 	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+ 
+ 	/* Assert PLL core reset */
+-- 
+2.56.1
+

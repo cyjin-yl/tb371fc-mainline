@@ -97,6 +97,12 @@ Both checks passed, and the first 7.3 image still showed nothing: backlight on, 
 - **Code change:** [`patches/tb371fc/0003`](../patches/tb371fc/) moves the board flag to `BIT(31)`, away from upstream's version bits.
 - **Check added:** **[`tools/bitcheck.py`](../tools/bitcheck.py)** lists every `#define … BIT(n)` that a series patch adds and that shares its bit with a sibling flag of the same prefix. It reports this collision, and nothing on the tree with the fix. It only reports macros the series adds, because upstream has unrelated register fields with the same names and bits.
 
+With the bit fixed, the PHY's analog settings and the whole DSI controller matched 6.12, and the panel still only flickered. The dump showed two more differences from 6.12 and the stock kernel, both fixed in [`patches/tb371fc/0004`](../patches/tb371fc/):
+- **PLL `SYSTEM_MUXES` stayed 0 instead of 0xc0.** 7.3 counts PLL-bias users. `vco_set_rate()` turns the bias on and off, leaving the register 0. `dsi_7nm_phy_enable()` then sets the count to 1 and writes `CMN_CTRL_0` only, and `vco_prepare()` sees a non-zero count and writes nothing. The board quirk now makes `phy_enable` write 0xc0 too.
+- **pclk came from bit/1 ÷ 6 instead of bit/2 ÷ 3** (`CLK_CFG0` 0x61 / `CLK_CFG1` 0x30 instead of 0x31 / 0x31). Same rate, different path. The board quirk pins the pclk mux to bit/2.
+
+With both, 7.3 shows GNOME (ml4). [`patches/tb371fc/0005`](../patches/tb371fc/) drops `rotation = <270>` from the panel node: the native 2944x1840 mode is upright landscape, and the property made GNOME and fbcon start in portrait.
+
 Run all three after every rebase onto a new upstream release, before the build:
 
 ```sh
