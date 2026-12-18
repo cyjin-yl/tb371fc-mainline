@@ -1,0 +1,30 @@
+From 21f526487c37964ea6057f9bfa19256ee24dc400 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 18:07:12 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: local-bd-address
+ placeholder for Bluetooth
+
+The QCA6390 keeps its NVM default address and stays unconfigured until it
+has a public one. btqca takes local-bd-address when the controller reports
+the default, so the image build writes the factory address of the tablet
+here and no distribution needs its own address service.
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index bb766cbb6..c1aaf2222 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1081,6 +1081,8 @@ &uart6 {
+ 
+ 	bluetooth {
+ 		compatible = "qcom,qca6390-bt";
++		/* filled by the image build (tools/dtb-set-bdaddr.py); the stock ABL does not */
++		local-bd-address = [ 00 00 00 00 00 00 ];
+ 		vddrfacmn-supply = <&vreg_pmu_rfa_cmn>;
+ 		vddaon-supply = <&vreg_pmu_aon_0p59>;
+ 		vddbtcmx-supply = <&vreg_pmu_btcmx_0p85>;
+-- 
+2.56.1
+
