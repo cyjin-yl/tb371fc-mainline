@@ -1,0 +1,99 @@
+From 5d0269df80dff30d2b8942d5a32c4986ac7250ee Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 18:29:10 +0800
+Subject: [PATCH 13/14] media: i2c: s5k4h7: report the pixel array and crop
+ rectangles
+
+libcamera reads the native size and the crop rectangles of a sensor
+through get_selection, and without them defaulted them, warning that the
+sensor driver needs fixing. The pixel array is 3280x2464 with 3264x2448
+active from (8, 8); each mode now records its analog crop (the 0x0344 to
+0x034b window it programs).
+---
+ drivers/media/i2c/s5k4h7.c | 39 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 39 insertions(+)
+
+diff --git a/drivers/media/i2c/s5k4h7.c b/drivers/media/i2c/s5k4h7.c
+index fa7cec4e2..96a9d3511 100644
+--- a/drivers/media/i2c/s5k4h7.c
++++ b/drivers/media/i2c/s5k4h7.c
+@@ -51,9 +51,15 @@ struct s5k4h7_reg_list {
+ 	unsigned int num_regs;
+ };
+ 
++/* pixel array 3280x2464; 3264x2448 active from (8, 8) */
++#define S5K4H7_NATIVE_WIDTH		3280
++#define S5K4H7_NATIVE_HEIGHT		2464
++
+ struct s5k4h7_mode {
+ 	u32 width;
+ 	u32 height;
++	/* analog crop: the 0x0344..0x034b window of the mode */
++	struct v4l2_rect crop;
+ 	u32 hts;
+ 	u32 vts;
+ 	struct s5k4h7_reg_list reg_list;
+@@ -219,6 +225,7 @@ static const struct s5k4h7_mode s5k4h7_modes[] = {
+ 	{
+ 		.width = 3264,
+ 		.height = 2448,
++		.crop = { 8, 8, 3264, 2448 },
+ 		.hts = 3580,
+ 		.vts = 2530,
+ 		.reg_list = {
+@@ -229,6 +236,7 @@ static const struct s5k4h7_mode s5k4h7_modes[] = {
+ 	{
+ 		.width = 3264,
+ 		.height = 1836,
++		.crop = { 8, 314, 3264, 1836 },
+ 		.hts = 3580,
+ 		.vts = 2530,
+ 		.reg_list = {
+@@ -499,6 +507,36 @@ static int s5k4h7_disable_streams(struct v4l2_subdev *sd,
+ 	return ret;
+ }
+ 
++static int s5k4h7_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	const struct v4l2_mbus_framefmt *fmt;
++	const struct s5k4h7_mode *mode;
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++		fmt = v4l2_subdev_state_get_format(state, 0);
++		mode = v4l2_find_nearest_size(s5k4h7_modes,
++					      ARRAY_SIZE(s5k4h7_modes),
++					      width, height,
++					      fmt->width, fmt->height);
++		sel->r = mode->crop;
++		return 0;
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r = s5k4h7_modes[0].crop;
++		return 0;
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = S5K4H7_NATIVE_WIDTH;
++		sel->r.height = S5K4H7_NATIVE_HEIGHT;
++		return 0;
++	}
++	return -EINVAL;
++}
++
+ static const struct v4l2_subdev_video_ops s5k4h7_video_ops = {
+ 	.s_stream = v4l2_subdev_s_stream_helper,
+ };
+@@ -508,6 +546,7 @@ static const struct v4l2_subdev_pad_ops s5k4h7_pad_ops = {
+ 	.get_fmt = v4l2_subdev_get_fmt,
+ 	.enum_mbus_code = s5k4h7_enum_mbus_code,
+ 	.enum_frame_size = s5k4h7_enum_frame_size,
++	.get_selection = s5k4h7_get_selection,
+ 	.enable_streams = s5k4h7_enable_streams,
+ 	.disable_streams = s5k4h7_disable_streams,
+ };
+-- 
+2.56.1
+
