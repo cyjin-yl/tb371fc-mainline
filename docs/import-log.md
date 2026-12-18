@@ -103,6 +103,28 @@ With the bit fixed, the PHY's analog settings and the whole DSI controller match
 
 With both, 7.3 shows GNOME (ml4). [`patches/tb371fc/0005`](../patches/tb371fc/) drops `rotation = <270>` from the panel node: the native 2944x1840 mode is upright landscape, and the property made GNOME and fbcon start in portrait.
 
+## Parity with 6.12
+
+With a picture on screen, 7.3 still lost Bluetooth, audio, video decode, the charger and the 144 Hz mode. None of them were kernel regressions in the drivers themselves; each was a 6.12-era workaround that did not survive the move, or a new 7.3 check. They are fixed at the source instead of being carried over again.
+
+| Lost on 7.3 | Root cause | Fix |
+|---|---|---|
+| Bluetooth | `Unknown symbol crypto_alloc_kpp`: the initramfs loaded modules from a hand-kept `insmod` list, and its order no longer matched 7.3's dependencies | No list. [`boot/init`](../boot/init) loads by modalias (`coldplug()`), so `modprobe` resolves dependencies from `modules.dep`; the root fs's udev does the same after the switch |
+| Audio (all of it) | the LPASS pinctrl, codec macros, SoundWire and the card sat in `devices_deferred` on `va_macro: unable to get macro clock`. The clock comes from the ADSP, and the ADSP had no firmware (`adsp.mbn` -2) | The boot image carries the DSP firmware (`boot/firmware.txt`, `device-pil`): `tools/extract-firmware.sh` joins the split `.mdt/.bNN` images into one `.mbn` each |
+| Speakers | the tfa98xx container was picked by a 6.12 symlink script | [`patches/tb371fc/0008`](../patches/tb371fc/): the driver reads `firmware-name` from DT; the DT names `lenovo/tb371fc/tfa98xx.cnt`, and the extraction tool picks QS or YC from what stock Android chose |
+| Video decode | 7.3 binds `qcom-iris` to the SM8250 video block, and its firmware was a runtime symlink into the mounted modem partition (`ELOOP`) | Iris only (`VIDEO_QCOM_VENUS` off); [`0007`](../patches/tb371fc/) names one squashed `venus.mbn` |
+| Charger status | an overlay file still blacklisted `qcom_pm8150b_charger` from the first hardware test | removed from the overlay (TB371FC-6.12) |
+| 144 Hz | 7.3's new `dpu_crtc_mode_valid()` estimated the core clock from `mode->clock` (htotal-based): 501 MHz against SM8250's 460 MHz. The perf code, which sets the clock, uses `hdisplay x vtotal x fps`: 456 MHz | [`0006`](../patches/tb371fc/): `mode_valid` uses the perf code's own estimate, so the two cannot disagree |
+| hwrng | `QCOM_RNG` was renamed `HW_RANDOM_QCOM`, so `olddefconfig` dropped it | `HW_RANDOM_QCOM=m`. `CRYPTO_DEV_QCE` stays off: upstream marks it `BROKEN` in 7.3 |
+
+Two static checks find this class of loss before a boot:
+
+```sh
+DTC=out/scripts/dtc/dtc tools/compatcheck.py NEW.dtb NEW/lib/modules/REL OLD.dtb OLD/lib/modules/OLDREL
+```
+
+[`tools/compatcheck.py`](../tools/compatcheck.py) maps every enabled DT node's `compatible` to a module alias or a built-in driver, and lists the nodes the old build drove and the new one cannot. On the first 7.3 build it reported `qcom_rng`, `qcrypto` and the two venus subnodes (iris drives the parent). On the device, `/sys/kernel/debug/devices_deferred` lists every driver waiting on a supplier, with the reason; empty is the goal.
+
 Run all three after every rebase onto a new upstream release, before the build:
 
 ```sh
@@ -130,11 +152,12 @@ Compared with r50, the new DT differs in four ways:
 - GCC 14.2 and binutils;
 - the shared ccache.
 
-The config is r51's, put through `olddefconfig`. Three settings differ from it:
+The config is r51's, put through `olddefconfig`. These settings differ from it:
 
 - `LOCALVERSION=-tb371fc`;
 - `IPV6=y` (7.3 made it boolean);
-- `VIDEO_QCOM_IRIS=m`.
+- `VIDEO_QCOM_IRIS=m`, with `VIDEO_QCOM_VENUS` off (one driver per block);
+- `HW_RANDOM_QCOM=m` (the renamed `QCOM_RNG`).
 
 The 7.3 config also switches off every SoC platform except `ARCH_QCOM`. That is 41 `ARCH_*` symbols: Apple, Rockchip, Tegra, Renesas and the rest. r51 inherited them from the arm64 defconfig.
 - Their drivers can never bind on the tablet.
