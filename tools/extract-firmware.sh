@@ -55,6 +55,13 @@ grep -vE '^\s*(#|$)' "$R/boot/firmware.txt" | sed "s/{SPEAKER}/$SPEAKER/" | whil
 		done
 		python3 "$R/tools/pil-squash.py" "$t/$n.mdt" "$DEST/$path"
 		rm -r "$t" ;;
+	device-camx:*)
+		# a sensor's init table, cut from the CamX sensor module that carries it
+		t=$(mktemp)
+		pull "$from" "$t"
+		python3 "$R/tools/camx-init.py" "$t" "${src#device-camx:}" "$DEST/$path"
+		rm "$t" ;;
+	*) echo "unknown source $src for $path"; exit 1 ;;
 	esac
 	echo "$src	$path"
 done
