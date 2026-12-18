@@ -30,13 +30,18 @@ The reason is build time. Changing any of these options rewrites `autoconf.h`, w
 | Wi-Fi download + microSD write | ml10a (`pcie_aspm=off`) | after about 100 s: the same stall on CPU 1, again no answer to the IPI, repeated 70 s later; system dead |
 | earlier freezes | ml8, ml9 | `dpu_crtc_frame_event_cb … overflow`, then silence |
 
+**Reading the stall line.** `1-...0: (3 ticks this GP) idle=…/1/… softirq=11403/11403`: CPU 1 is online and not idle, took 3 timer ticks after the grace period began and then none, and ran no softirq since. The trailing `0` means the RCU irq_work queued to it has never run. CPU 1 has had interrupts masked, or has been stalled in one instruction, since a moment shortly after the grace period started.
+
 **Refuted: ASPM.** 7.x applies all ASPM states (L0s, L1, L1 substates) by default on devicetree platforms (`pci 0000:01:00.0: ASPM: default states L0s L1`; 6.12 did not). A link that fails to leave a low-power state would leave a CPU's MMIO read to the QCA6390 hanging. ml10a ran with ASPM off ("PCIe ASPM is disabled" confirmed) and hung the same way, so ASPM is not the cause, and `pcie_aspm=off` is not carried.
 
 **What the evidence says.** One CPU sits with interrupts masked and never returns. Without pseudo-NMI the backtrace request is an ordinary IPI, so a CPU with interrupts masked cannot answer. The other CPUs' traces (normal timer softirq, an `__alloc_skb`) are bystanders.
 
+**A second 7.3-only symptom, at every boot.** While msm probes the DSI PHY, `of_clk_add_hw_provider()` reparents the display clock controller's orphaned DSI clocks onto the new PLL and enables it before the PHY is configured: `DSI PLL(0) lock failed, status=0x00000000` 12 times, then a `dsi0_phy_pll_out_dsiclk already disabled` warning (`clk_core_reparent_orphans_nolock` → `__clk_set_parent_after`). The display works afterwards. Every 7.3 boot (ml8, ml10, ml10a) shows it; the 6.12 boots (r52) never did. It is not shown to cause the hang, but it is a 7.3 regression in the same display clock path as the commit timeouts, and it is kept on the list.
+
 **Next.** ml11 enables pseudo-NMI, which interrupts code running with interrupts masked:
 - If the stuck CPU answers, its backtrace names the lock or loop.
 - If it still does not answer, the CPU is stalled on a bus transaction that never completes: an access to a block whose clock, power domain or interconnect path is down. The display errors above (commit timeouts, frame overflow under load) point the same way, at bandwidth on the shared NoC. That would put the interconnect votes (`icc_sync_state` dropping unused bandwidth) and the bring-up parameters `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` under review.
+- Either way, the same stress on the 6.12 kernel (r52) tells whether this is a 7.3 regression. If 6.12 holds, the cause is in what differs between the two builds, and it can be bisected by series patch and by config instead of guessed.
 
 ## Cameras in user space
 
