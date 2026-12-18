@@ -87,43 +87,18 @@ The design brief is "native feel, kill AI slop": it should read like device firm
 - Day and night palettes. "Auto" goes by the RTC (night from 19:00 to 07:00 local) and falls back to night when the clock was never set.
 - A string with any CJK in it is set entirely in Source Han Sans, whose Latin shares the CJK baseline. A pure-Latin string is set in Inter. The separator dot always comes from Inter, because Source Han's is full-width.
 - Centring is optical: the block sits at 46 % of the height, and each icon is drawn so its visual weight centres on a 24-unit grid. The icons are original.
-- Volume keys move, the power key selects. A keyboard cover's arrows and Enter work too. A finger tap selects what it hits.
+- Volume keys move, the power key selects. A keyboard cover's arrows and Enter work too. A finger tap selects what it hits (once touch is live, see below).
 - Rows fill evenly: 8 tiles are laid out 4 + 4, not 7 + 1. Long file names are shortened with an ellipsis.
 
 ## Hardware knowledge is shared, not copied
 
 The menu runs on the same drivers and settings as every installed system, so a fix lands once:
 
-- **Touch:** the panel needs the msm display driver (it is a DRM panel follower), so `/init` loads display and touch while the menu is up and the menu follows fb0 from simplefb to the DRM fbdev. Taps go through the calibration matrix in `rootfs/peripherals-overlay/etc/udev/rules.d/90-tb371fc-touch.rules`: the build reads that file (`include_str!`), so libinput on Fedora or GNOME and the menu can't disagree. The pen device is ignored.
+- **Touch:** taps go through the calibration matrix in `rootfs/peripherals-overlay/etc/udev/rules.d/90-tb371fc-touch.rules`. The build reads that file (`include_str!`), so libinput on Fedora or GNOME and the menu can't disagree. The pen device is ignored. Not live yet: the touch panel is a DRM panel follower and needs the msm display driver. msm replaces simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing: on 2026-12-18 it took fb0 at 2.9 s, before the menu was up, and the screen stayed black. So `/init` loads display and touch only after the choice. Touch in the menu waits for a KMS dumb-buffer renderer.
 - **Keys:** the PON keys (`qcom-pon`) and the gpio Vol+ come from the same DT and modules as the systems.
 - **Kernel and modules:** card systems run this very kernel, with its signed modules overlaid read-only.
 
-Still open on the device:
-- whether a vendor kernel started with kexec copes with a display that msm already drove;
-- whether r38's blank cycle on display start is still needed (it blanks the menu for about 2 s).
-
-`tb-bootmenu render OUT.ppm 2944 1840 --card DIR [--theme light] [--settings] [--focus N]` renders a frame off the device, for design review.
-
-## Fonts
-
-| File | Source | Licence |
-|---|---|---|
-| `fonts/Inter-*-latin.otf` | Inter, Latin subset | OFL-1.1 |
-| `fonts/SourceHanSansCN-Regular-ui.otf` | Source Han Sans CN; ASCII plus the CJK in `fonts/charset.py` | OFL-1.1 |
-
-When you add Chinese text to the sources, cut the subset again:
-
-```sh
-pyftsubset SourceHanSansCN-Regular.otf --text="$(python3 fonts/charset.py)" --unicodes=U+0020-007E \
-  --layout-features='' --no-hinting --desubroutinize --name-IDs='*' --output-file=fonts/SourceHanSansCN-Regular-ui.otf
-```
-
-## TPM and keyring: plan and hardware facts
-
-- **TPM:** the SM8250 has no discrete TPM, and there is none on this board. A firmware TPM would have to run as a trusted application in Qualcomm's secure world, and on a retail unit only OEM-signed trusted applications load there. So no hardware root of trust is available to us, and nothing here should claim attestation. What we can do honestly:
-  - A measurement log. The menu takes the SHA-256 of each kernel, initrd, DTB and cmdline it starts, and hands the log to the next system: `/chosen/tb,boot-log` for kexec, and `/run` for switch_root.
-  - Sealing secrets to that log is still impossible: there is nothing to seal into.
-- **Keyring:** recovery_a will carry a keyring of Ed25519 public keys. Entries and their payloads can be signed (detached `.sig`); the menu verifies them and shows unsigned ones as unsigned. A setting will restrict booting to signed entries. The kernel keeps its own module-signing keyring: the modules in the initramfs are signed, and switch_root roots get exactly those.
+Still open on the device: whether a vendor kernel started with kexec copes with a display that msm already drove (the menu leaves msm unloaded, so this only matters once touch arrives).
 
 ## Building
 
