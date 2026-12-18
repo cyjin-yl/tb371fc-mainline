@@ -87,14 +87,14 @@ The design brief is "native feel, kill AI slop": it should read like device firm
 - Day and night palettes. "Auto" goes by the RTC (night from 19:00 to 07:00 local) and falls back to night when the clock was never set.
 - A string with any CJK in it is set entirely in Source Han Sans, whose Latin shares the CJK baseline. A pure-Latin string is set in Inter. The separator dot always comes from Inter, because Source Han's is full-width.
 - Centring is optical: the block sits at 46 % of the height, and each icon is drawn so its visual weight centres on a 24-unit grid. The icons are original.
-- Volume keys move, the power key selects. A keyboard cover's arrows and Enter work too. A finger tap selects what it hits (once touch is live, see below).
+- Volume keys move, the power key selects. A keyboard cover's arrows and Enter work too. A finger tap selects what it hits.
 - Rows fill evenly: 8 tiles are laid out 4 + 4, not 7 + 1. Long file names are shortened with an ellipsis.
 
 ## Hardware knowledge is shared, not copied
 
 The menu runs on the same drivers and settings as every installed system, so a fix lands once:
 
-- **Touch:** taps go through the calibration matrix in `rootfs/peripherals-overlay/etc/udev/rules.d/90-tb371fc-touch.rules`. The build reads that file (`include_str!`), so libinput on Fedora or GNOME and the menu can't disagree. The pen device is ignored. Not live yet: the touch panel is a DRM panel follower and needs the msm display driver. msm replaces simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing: on 2026-12-18 it took fb0 at 2.9 s, before the menu was up, and the screen stayed black. So `/init` loads display and touch only after the choice. Touch in the menu waits for a KMS dumb-buffer renderer.
+- **Touch:** taps go through the calibration matrix in `rootfs/peripherals-overlay/etc/udev/rules.d/90-tb371fc-touch.rules`. The build reads that file (`include_str!`), so libinput on Fedora or GNOME and the menu can't disagree. The pen device is ignored. The touch panel is a DRM panel follower, so it needs the msm display driver. msm replaces simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing: on 2026-12-18 that left the screen black. So the menu draws on simplefb until msm is up, then switches to KMS (`src/drm.rs`): a dumb buffer on the connected connector's CRTC, keeping the running mode. It also does the panel's one disable/enable cycle (the r30 cure for the black first modeset) and leaves `/run/display.primed`, so `/init` skips its fbdev blank cycle.
 - **Keys:** the PON keys (`qcom-pon`) and the gpio Vol+ come from the same DT and modules as the systems.
 - **Kernel and modules:** card systems run this very kernel, with its signed modules overlaid read-only.
 

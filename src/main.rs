@@ -32,6 +32,7 @@
 //! `TB_ROOT` (a device, PARTLABEL=…, or image:PATH), `TB_ROOTFS`, `TB_ROOTFLAGS`.
 
 mod bootimg;
+mod drm;
 mod entries;
 mod fdt;
 mod kexec;
@@ -50,7 +51,6 @@ use entries::{Action, Entry};
 use state::{State, Theme};
 
 struct Fb {
-    file: File,
     name: String,
     map: *mut u8,
     len: usize,
@@ -86,7 +86,7 @@ impl Fb {
             return Err(io::Error::last_os_error());
         }
         let name = sysfs("/sys/class/graphics/fb0/name").unwrap_or_default();
-        Ok(Fb { file: f, name, map: map.cast(), len, w, h, stride })
+        Ok(Fb { name, map: map.cast(), len, w, h, stride })
     }
 
     /// Whether fb0 is now another driver's (simplefb gives way to the DRM fbdev).
@@ -94,26 +94,73 @@ impl Fb {
         sysfs("/sys/class/graphics/fb0/name").map_or(true, |n| n != self.name)
     }
 
-    /// Copies a frame (premultiplied RGBA, opaque here) into the XRGB8888 framebuffer.
+    fn row(&mut self, y: usize, w: usize) -> &mut [u32] {
+        assert!(y < self.h && w <= self.w);
+        // SAFETY: row y < self.h; w * 4 bytes <= stride.
+        unsafe { std::slice::from_raw_parts_mut(self.map.add(y * self.stride) as *mut u32, w) }
+    }
+}
+
+/// Where frames go: the bootloader's simplefb until the msm display driver is
+/// up, then KMS (see `drm`). Both are XRGB8888.
+enum Out {
+    Fb(Fb),
+    Drm(drm::Drm),
+}
+
+impl Out {
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Out::Fb(f) => (f.w, f.h),
+            Out::Drm(d) => (d.w, d.h),
+        }
+    }
+
+    /// simplefb until msm takes fb0 over, then KMS once a display is connected.
+    fn follow(out: Option<Out>) -> Option<Out> {
+        if let Some(Out::Drm(_)) = out {
+            return out;
+        }
+        if Path::new("/dev/dri/card0").exists() {
+            match drm::Drm::open() {
+                Ok(d) => return Some(Out::Drm(d)),
+                Err(e) => eprintln!("tb-bootmenu: drm not ready: {e}"),
+            }
+        }
+        match out {
+            Some(Out::Fb(f)) if !f.stale() => Some(Out::Fb(f)),
+            // a DRM fbdev (msmdrmfb) can't be mmapped for drawing: wait for KMS instead
+            _ => Fb::open().ok().filter(|f| !f.name.ends_with("drmfb")).map(Out::Fb),
+        }
+    }
+
+    /// Copies a frame (premultiplied RGBA, opaque here) into the XRGB8888 buffer.
     fn blit(&mut self, pm: &resvg::tiny_skia::Pixmap) {
-        let (w, h) = (self.w.min(pm.width() as usize), self.h.min(pm.height() as usize));
+        let (ow, oh) = self.size();
+        let (w, h) = (ow.min(pm.width() as usize), oh.min(pm.height() as usize));
         let src = pm.data();
         for y in 0..h {
             let s = &src[y * pm.width() as usize * 4..][..w * 4];
-            // SAFETY: row y < self.h; w * 4 bytes <= stride.
-            let d = unsafe { std::slice::from_raw_parts_mut(self.map.add(y * self.stride) as *mut u32, w) };
+            let d = match self {
+                Out::Fb(f) => f.row(y, w),
+                Out::Drm(d) => d.row(y, w),
+            };
             for (px, c) in d.iter_mut().zip(s.chunks_exact(4)) {
                 *px = (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
             }
         }
-        // simplefb scans out memory directly; the DRM fbdev only flushes on a pan
-        let mut var = [0u8; 160]; // struct fb_var_screeninfo
-        // SAFETY: FBIOGET_VSCREENINFO fills 160 bytes, FBIOPAN_DISPLAY reads them.
-        unsafe {
-            if libc::ioctl(self.file.as_raw_fd(), 0x4600, var.as_mut_ptr()) == 0 {
-                libc::ioctl(self.file.as_raw_fd(), 0x4606, var.as_ptr());
-            }
+        if let Out::Drm(d) = self {
+            d.flush();
         }
+    }
+
+    fn draw(&mut self, ui: &ui::Renderer, f: &Frame) -> ui::Hits {
+        let (w, h) = self.size();
+        let (doc, hits) = f.svg(w as u32, h as u32, battery().as_ref());
+        if let Some(pm) = ui.render(&doc, w as u32, h as u32) {
+            self.blit(&pm);
+        }
+        hits
     }
 }
 
@@ -453,7 +500,7 @@ fn menu(args: &[String]) -> io::Result<()> {
             })
         });
         if let Some(i) = pick {
-            show_starting(&entries, &st, i);
+            show_starting(&mut Out::follow(None), &entries, &st, i);
             return act(&entries[i]);
         }
         eprintln!("tb-bootmenu: bootmenu.once names no entry: {once}");
@@ -464,8 +511,8 @@ fn menu(args: &[String]) -> io::Result<()> {
     let mut settings: Option<usize> = None;
     let mut inputs = Inputs { files: Vec::new() };
     inputs.rescan();
-    let mut fb = Fb::open();
-    let _gfx = fb.is_ok().then(Graphics::enter);
+    let _gfx = Graphics::enter();
+    let mut out = Out::follow(None);
     let ui = ui::Renderer::new();
     let mut left = (st.timeout > 0).then_some(st.timeout);
     let n_main = entries.len() + 1; // tiles + the settings button
@@ -473,17 +520,14 @@ fn menu(args: &[String]) -> io::Result<()> {
     let (mut fw, mut fh) = (1.0f32, 1.0f32);
     let chosen = loop {
         // the display driver replaces simplefb while the menu runs (touch needs it): follow it
-        if fb.as_ref().map_or(true, Fb::stale) {
-            fb = Fb::open();
-        }
-        if let Ok(fb) = fb.as_mut() {
+        out = Out::follow(out);
+        inputs.rescan();
+        if let Some(o) = out.as_mut() {
             let status = left.map(|s| format!("{s} 秒后启动 {}", entries[default].title)).unwrap_or_default();
             let f = Frame { entries: &entries, st: &st, settings, cur, status };
-            let (doc, h) = f.svg(fb.w as u32, fb.h as u32, battery().as_ref());
-            (hits, fw, fh) = (h, fb.w as f32, fb.h as f32);
-            if let Some(pm) = ui.render(&doc, fb.w as u32, fb.h as u32) {
-                fb.blit(&pm);
-            }
+            hits = o.draw(&ui, &f);
+            let (w, h) = o.size();
+            (fw, fh) = (w as f32, h as f32);
         }
         let k = match inputs.wait(Duration::from_secs(1)) {
             // a tap focuses what it hits and selects it, like the power key
@@ -542,16 +586,15 @@ fn menu(args: &[String]) -> io::Result<()> {
             }
         }
     };
-    drop(fb);
-    show_starting(&entries, &st, chosen);
+    show_starting(&mut out, &entries, &st, chosen);
+    drop(out);
     act(&entries[chosen])
 }
 
-fn show_starting(entries: &[Entry], st: &State, i: usize) {
-    let Ok(mut fb) = Fb::open() else { return };
-    let f = Frame { entries, st, settings: None, cur: i, status: format!("正在启动 {}", entries[i].title) };
-    if let Some(pm) = ui::Renderer::new().render(&f.svg(fb.w as u32, fb.h as u32, battery().as_ref()).0, fb.w as u32, fb.h as u32) {
-        fb.blit(&pm);
+fn show_starting(out: &mut Option<Out>, entries: &[Entry], st: &State, i: usize) {
+    if let Some(o) = out.as_mut() {
+        let f = Frame { entries, st, settings: None, cur: i, status: format!("正在启动 {}", entries[i].title) };
+        o.draw(&ui::Renderer::new(), &f);
     }
 }
 
