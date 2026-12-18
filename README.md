@@ -1,6 +1,6 @@
 # tb371fc-mainline
 
-This repository ports the Lenovo **TB371FC** (Xiaoxin Pad Pro 2021, SM8250 / Snapdragon 870) to the current mainline **LTS** kernel. It is the successor to [TB371FC-6.12](https://github.com/cyjin-yl/TB371FC-6.12).
+This repository ports the Lenovo **TB371FC** (Xiaoxin Pad Pro 12.7, 2023; SM8250 / Snapdragon 870) to the current mainline **LTS** kernel. It is the successor to [TB371FC-6.12](https://github.com/cyjin-yl/TB371FC-6.12).
 Shared hardware facts, the toolchain, device-testing rules and pitfalls are in [tb371fc-index](https://github.com/cyjin-yl/tb371fc-index).
 
 ## Base
