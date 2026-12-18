@@ -1,0 +1,51 @@
+# Debugging on the device
+
+How hangs and other faults are investigated on 7.3, and what each investigation found. Device-testing rules (flashing, privacy) are in [tb371fc-index](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/device-testing.md).
+
+## Kernel console over USB
+
+The tablet has no reachable UART, and stock Android reserves no `ramoops` region (its reserved memory holds only `boot_log_region` and `mem_dump_region`; `/sys/fs/pstore` stays empty). A hard hang therefore leaves nothing on disk. The kernel console goes out over USB instead:
+
+- The gadget has two ACM functions. `GS0` is the debug shell; `GS1` carries only the kernel console (`console=ttyGS1` in [`configs/cmdline.txt`](../configs/cmdline.txt)).
+- `CONFIG_U_SERIAL_CONSOLE=y` alone does not register a console. u_serial attaches one only when the configfs attribute asks for it, so [`boot/init`](../boot/init) writes `1` to `functions/acm.GS1/console` before linking the function. Without it `console=ttyGS1` silently registers nothing.
+- On the host, a small logger reads the `-if02` port of the tablet's `/dev/serial/by-id` entry and prefixes each line with the host time. The console replays the log buffer when it attaches, so boot messages arrive too.
+- The log contains the bootloader command line and with it the serial number. Keep it on the host; commit only filtered excerpts.
+
+## Debug options stay built in
+
+`CONFIG_ARM64_PSEUDO_NMI`, `CONFIG_SOFTLOCKUP_DETECTOR` and `CONFIG_HARDLOCKUP_DETECTOR` are in the defconfig permanently. Pseudo-NMI is enabled at runtime by `irqchip.gicv3_pseudo_nmi=1`; without the parameter its cost is close to zero.
+
+The reason is build time. Changing any of these options rewrites `autoconf.h`, which nearly every object includes: the whole kernel rebuilds and ccache misses almost every object (about 1.5 to 2 hours on the shared host, against a few minutes for an incremental driver or DT change). Turn debug features on and off with command-line parameters, never with config toggles.
+
+## System hangs (open)
+
+**Symptom.** Under sustained load, mostly heavy downloads over Wi-Fi (a large `dnf` install), the desktop freezes and needs a forced restart. Shutdown has also shown RCU errors.
+
+**Evidence so far.**
+
+| Test | Kernel | Result |
+|---|---|---|
+| microSD write alone (4 GB `dd` from urandom, about 82 s) | ml10 | no hang; one `dpu_kms_wait_for_commit_done … -110` |
+| Wi-Fi download alone (about 7.5 MB/s) | ml10 | after about 4.5 minutes: `rcu_preempt detected stalls` on CPU 4, which did not answer the backtrace IPI for 10 s; system dead |
+| Wi-Fi download + microSD write | ml10a (`pcie_aspm=off`) | after about 100 s: the same stall on CPU 1, again no answer to the IPI, repeated 70 s later; system dead |
+| earlier freezes | ml8, ml9 | `dpu_crtc_frame_event_cb … overflow`, then silence |
+
+**Refuted: ASPM.** 7.x applies all ASPM states (L0s, L1, L1 substates) by default on devicetree platforms (`pci 0000:01:00.0: ASPM: default states L0s L1`; 6.12 did not). A link that fails to leave a low-power state would leave a CPU's MMIO read to the QCA6390 hanging. ml10a ran with ASPM off ("PCIe ASPM is disabled" confirmed) and hung the same way, so ASPM is not the cause, and `pcie_aspm=off` is not carried.
+
+**What the evidence says.** One CPU sits with interrupts masked and never returns. Without pseudo-NMI the backtrace request is an ordinary IPI, so a CPU with interrupts masked cannot answer. The other CPUs' traces (normal timer softirq, an `__alloc_skb`) are bystanders.
+
+**Next.** ml11 enables pseudo-NMI, which interrupts code running with interrupts masked:
+- If the stuck CPU answers, its backtrace names the lock or loop.
+- If it still does not answer, the CPU is stalled on a bus transaction that never completes: an access to a block whose clock, power domain or interconnect path is down. The display errors above (commit timeouts, frame overflow under load) point the same way, at bandwidth on the shared NoC. That would put the interconnect votes (`icc_sync_state` dropping unused bandwidth) and the bring-up parameters `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` under review.
+
+## Cameras in user space
+
+What the kernel side needed is in the [import log](import-log.md#parity-with-612). User space needed three more things, all in the TB371FC-6.12 overlay:
+
+- **`/dev/dma_heap/*` for the seat user.** libcamera's soft ISP allocates its buffers from the dma-buf heap. The heap was mode 0660, group `video`, and the desktop user is not in that group, so GNOME Snapshot said no camera was found. The fix is `TAG+="uaccess"` for `SUBSYSTEM=="dma_heap"` (`70-tb371fc-dma-heap.rules`), which gives the heap to the active seat's user like every other camera node, not a group membership.
+- **The sensors' black level.** Both sensors output a pedestal of 64 (10-bit). libcamera's simple pipeline has no `CameraSensorHelper` for HI-1339 or S5K4H7, so it does not know it, and the picture came out grey and washed out. `/etc/libcamera/ipa/simple/<sensor>.yaml` sets `BlackLevel: blackLevel: 4096` (the 16-bit scale) and keeps the default `Awb`, `Adjust` and `Agc`. The back camera has looked right since then.
+- **Orientation.** The DT `rotation` is the angle by which the image must be turned counter-clockwise to be upright. The front sensor's `rotation = <270>` is correct (the image needs 90° clockwise); applications that honour the property, such as Snapshot, turn it.
+
+Open:
+- **Front camera colour.** Still grey and bluish after the black level fix. Raw frames show the green pairs on (0,0) and (1,1) and the other two phases unequal, which fits red and blue being swapped: the driver reports `SGRBG10`, and ml11 tests `SGBRG10`. If confirmed, the change becomes a series patch.
+- **Sensor helpers.** Without a `CameraSensorHelper`, libcamera's AGC does not know the gain model: S5K4H7 gain = code / 32 (0x20–0x400), HI-1339 gain = code / 16 (16–256). Helpers for both belong upstream in libcamera.

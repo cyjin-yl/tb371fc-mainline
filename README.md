@@ -40,7 +40,7 @@ On top of that:
 | [`configs/cmdline.txt`](configs/cmdline.txt) | Kernel command line built into the boot image. |
 | [`boot/`](boot/) | Ramdisk contents: `init`, the late module list, and the [firmware manifest](boot/firmware.txt), which gives the source of every file. |
 | [`tools/`](tools/) | Build, ramdisk, image and porting tools. [`tools/migration/`](tools/migration/) keeps the one-shot generator of the first board DT from the 6.12 sources. The DT itself now lives in the series and is edited there. |
-| [`docs/`](docs/) | The import log (each 6.12 change and what became of it), the migration plan, and the NPU work. |
+| [`docs/`](docs/) | The import log (each 6.12 change and what became of it), the migration plan, the NPU work, and [debugging](docs/debugging.md) (USB kernel console, open hangs, camera user space). |
 
 ## Build
 
@@ -69,4 +69,5 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **2026-12-18**: the series is imported onto 7.3.9 and the board DT is written.
 - **Static checks**: every imported file passes the syntax check, and nothing in the series is misplaced.
 - **Build**: the first full build with the trimmed config is running.
+- **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: hangs under heavy I/O, front camera colour ([docs/debugging.md](docs/debugging.md)).
 - **Next**: an unattended boot test on the device, then feature parity with 6.12, then the NPU, the sensors, and CPU/GPU tuning.
