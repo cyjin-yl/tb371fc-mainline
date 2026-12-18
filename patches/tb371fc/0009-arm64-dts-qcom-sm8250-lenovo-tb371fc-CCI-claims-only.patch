@@ -1,0 +1,63 @@
+From a992d1b4ff6950a5c4cb69b1ca82ec9190ad4bc6 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 17:59:53 +0800
+Subject: [PATCH 09/10] arm64: dts: qcom: sm8250-lenovo-tb371fc: CCI claims
+ only the camera bus pins
+
+The SoC default CCI states mux both I2C buses of each CCI. On this board
+only bus 0 of each carries a camera, and CCI1 bus 1 (GPIO107/108) took the
+keyboard cover wake line: i2c_hid_of failed with -EINVAL and the cover was
+dead. Claim the bus 0 pins only and disable the unused buses.
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index d03373ff9..9f710fd8c 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1282,9 +1282,20 @@ csiphy1_ep: endpoint {
+ };
+ 
+ &cci0 {
++	/*
++	 * Only bus 0 carries a camera. The SoC default state muxes both
++	 * buses; on this board the bus 1 pins are other lines (GPIO108 is
++	 * the keyboard cover wake), so claim the bus 0 pins only.
++	 */
++	pinctrl-0 = <&cci0_i2c0_default>;
++	pinctrl-1 = <&cci0_i2c0_sleep>;
+ 	status = "okay";
+ };
+ 
++&cci0_i2c1 {
++	status = "disabled";
++};
++
+ &cci0_i2c0 {
+ 	/* rear: Samsung S5K4H7 with GT9772 VCM */
+ 	camera@10 {
+@@ -1313,9 +1324,20 @@ rear_cam_ep: endpoint {
+ };
+ 
+ &cci1 {
++	/*
++	 * Only bus 0 carries a camera. The SoC default state muxes both
++	 * buses; on this board the bus 1 pins are other lines (GPIO108 is
++	 * the keyboard cover wake), so claim the bus 0 pins only.
++	 */
++	pinctrl-0 = <&cci1_i2c0_default>;
++	pinctrl-1 = <&cci1_i2c0_sleep>;
+ 	status = "okay";
+ };
+ 
++&cci1_i2c1 {
++	status = "disabled";
++};
++
+ &cci1_i2c0 {
+ 	/* front: Hynix HI1339 */
+ 	camera@20 {
+-- 
+2.56.1
+

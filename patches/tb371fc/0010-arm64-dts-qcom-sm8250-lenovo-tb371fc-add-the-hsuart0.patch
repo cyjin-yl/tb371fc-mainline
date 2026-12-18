@@ -1,0 +1,33 @@
+From 267d6e3f33243b46ebb1e1343fdec35aee7df389 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 18:00:44 +0800
+Subject: [PATCH 10/10] arm64: dts: qcom: sm8250-lenovo-tb371fc: add the
+ hsuart0 alias for the Bluetooth UART
+
+qcom_geni_serial gives a non-console UART its line from the hsuart alias
+and fails without one (Invalid line -19), so uart6 never registered and the
+QCA6390 Bluetooth serdev never appeared. The DT migration dropped the alias
+as a debug item; it is required.
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 9f710fd8c..bb766cbb6 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -26,6 +26,11 @@ / {
+ 	/* The stock TB371FC overlay is board 0xb; use the generic match here. */
+ 	qcom,board-id = <0 0>;
+ 
++	aliases {
++		/* qcom_geni_serial numbers non-console UARTs by hsuart alias only */
++		hsuart0 = &uart6;
++	};
++
+ 	chosen {
+ 		#address-cells = <2>;
+ 		#size-cells = <2>;
+-- 
+2.56.1
+
