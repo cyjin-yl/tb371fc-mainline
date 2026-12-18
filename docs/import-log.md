@@ -28,7 +28,7 @@ The series is two commits on top of v7.3.9. They go into `patches/tb371fc/` once
 
 | Outcome | Files | Why |
 |---|---|---|
-| Applied cleanly | 42 | Upstream did not touch the surrounding code. |
+| Applied | 42 | Upstream did not touch the surrounding code, or `patch` placed the hunk with fuzz. Five fuzzy placements were wrong; see [Static checks](#static-checks-before-the-build). |
 | Already upstream | `dpu_hw_ctl.h` `intf_master`; DSC width rounding in `dpu_encoder_phys_vid.c` | 7.3 has the same change. |
 | Replaced by an upstream mechanism | DSC slice-per-packet in `dsi_host.c` (3 hunks) | 7.3 has `MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT`. The panel sets this flag instead of patching the DSI host. |
 | Merged by hand | `dpu_encoder_phys_vid.c` (seamless porch update, CTL flush), `dpu_encoder.c`, `panel-novatek-nt36523.c` | See below. |
@@ -37,6 +37,7 @@ The series is two commits on top of v7.3.9. They go into `patches/tb371fc/` once
 | Dropped | `interconnect/core.c`, `i2c-qcom-geni.c`, `q6asm-dai.c` | Diagnostics: the L3 bandwidth snapshot, the keyboard-cover timeout trace, and the mic-diagnostic DAI. |
 | Dropped | `net/socket.c` | This was the 6.12.114 L2CAP `getsockopt_iter` shim, a stable-backport gap. 7.3 is consistent there. |
 | Dropped | `serial_core.c` | It only reordered the port report. |
+| Dropped | `dpu_rm.c` (one CTL when the CTL has `DPU_CTL_ACTIVE_CFG`) | 7.3 already uses a single CTL on DPU 5.0 and later (`!rm->has_legacy_ctls`). |
 | Dropped (to be tested) | `venus/*` (vdec clock follows input rate) | `iris` covers sm8250 on 7.3. Both are built (`VIDEO_QCOM_VENUS=m`, `VIDEO_QCOM_IRIS=m`), and iris is compared against venus for 4K at 2x playback. |
 
 ### Hand merges
@@ -46,13 +47,51 @@ The series is two commits on top of v7.3.9. They go into `patches/tb371fc/` once
   - The single-flush test used `DPU_CTL_ACTIVE_CFG`. 7.3 removed that feature bit in favour of `mdss_ver->core_major_ver >= 5`, so the test now uses the version.
   - `setup_timing_gen()` lost its `mdss_ver` argument.
 - **`dpu_encoder.c`**
-  - The refresh-lock and porch-only code applied.
+  - The refresh-lock and porch-only code applied, but `patch` put the whole block inside `dpu_encoder_helper_split_config()`. It now sits before `dpu_encoder_update_topology()`.
+  - 7.3 renamed `struct drm_atomic_state` to `struct drm_atomic_commit` (`drm_atomic_commit_alloc`, `drm_atomic_commit_put`), and the DSI hosts moved from `priv->dsi` to `priv->kms->dsi`.
+  - 7.3 has no encoder `atomic_check`. The decision to keep a porch-only refresh change as a non-modeset commit is now `dpu_encoder_is_seamless_refresh()`, which `dpu_crtc_atomic_check()` calls before it reassigns resources. That is still before `drm_atomic_check_only()` tests `needs_modeset`, so such commits keep working without `ALLOW_MODESET`, as on 6.12.
   - The per-CTL ownership hunks were not taken. 7.3 assigns one active CTL to both interfaces (`num_ctl == 1`) and already counts the interfaces for the DSC topology, which is what those hunks did for 6.12.
-  - A fuzzy hunk landed in the wrong function. It was removed.
+- **`dpu_crtc.c`**: the refresh apply in `dpu_crtc_atomic_flush()` had landed in `_dpu_crtc_setup_cp_blocks()`, where it would have run only on colour-management changes. It was moved back.
 - **`panel-novatek-nt36523.c`**
   - The TB371FC driver as it ran on 6.12 is the base.
   - Upstream's 7.3 versions of the elish BOE, elish CSOT and J606F init sequences replace ours.
   - The 7.3 helpers are used: `devm_drm_panel_alloc`, `drm_of_get_panel_orientation`, and `mipi_dsi_dual*`, which are now in `drm_mipi_dsi.h`, so our local copies were deleted.
+
+- **`drm_panel.c` / `drm_panel.h`**: the refresh-lock API had landed inside `drm_panel_enable()`, and its prototypes inside `struct drm_panel`. Both were moved out.
+- **`sm8250.c`** (sound): 7.3 dropped the SoundWire `hw_params` op from the machine driver. The primary-TDM slot and channel-map setup is now its own `sm8250_snd_hw_params()`.
+- **`qcom_pm8150b_charger.c`**: `devm_power_supply_get_by_phandle()` is now `devm_power_supply_get_by_reference()`, `power_supply_config.of_node` is now `.fwnode`, and `platform_driver.remove_new` is now `.remove`.
+- **`sdhci-msm.c`**: `sdhci_pltfm_init()` is device-managed in 7.3, so the error path returns instead of jumping to `pltfm_free`.
+- **`tfa98xx.c`**: `snd_soc_component_get_dapm()` is now `snd_soc_component_to_dapm()`.
+
+## Static checks before the build
+
+A full build takes tens of minutes. It also stops at the first failing directory, so each run shows only a few errors. Two static checks find a whole porting round's problems in about two minutes instead.
+
+1. **[`tools/syncheck.sh`](../tools/syncheck.sh)**: compiles every imported or changed `.c` file with `-fsyntax-only`.
+   - It uses the kernel's own compiler command, taken from any module's `.cmd` file once the build has started.
+   - It runs the files in parallel in the build container and writes nothing into the build dir.
+   - It catches renamed or removed APIs and changed struct members.
+   - Directories whose Makefile adds include paths (msm's generated register headers, `dsi.h`) get them from a small table in the script.
+2. **[`tools/hunkcheck.py`](../tools/hunkcheck.py)**: checks hunk placement without a compiler.
+   - It splits the old vanilla file, the old ported file and the new ported file into top-level items (functions, structs, tables, exports).
+   - It checks that every line the series adds to an item is in the same item of the new file.
+   - It finds fuzzy hunks that landed in the wrong function. Those can compile cleanly and still be wrong: the `dpu_crtc.c` case above would have built if it had not used a local variable.
+
+The first run on this import:
+
+| Check | Files | Found |
+|---|---|---|
+| `syncheck.sh` | 32 | 18 failing files from 7 root causes. Two misplaced `drm_panel` hunks broke every user of `drm_panel.h`. |
+| `hunkcheck.py` | 47 | 3 misplaced code blocks (`dpu_crtc`, `dpu_encoder` ×2) and a redundant `dpu_rm` hunk. Every MISSING line was read and is an intentional 7.3 adaptation (listed above). |
+
+Both now report clean: 0 failing files, and nothing misplaced except the porch-only test that was deliberately moved into `dpu_encoder_is_seamless_refresh()`.
+
+Run them after every rebase onto a new upstream release, before the build:
+
+```sh
+tools/syncheck.sh files.txt                      # files.txt: the series' .c files
+tools/hunkcheck.py linux-6.12.114 linux-6.12.114-tb371fc linux-7.3.9 $(cat files.txt)
+```
 
 ## Board DT
 
