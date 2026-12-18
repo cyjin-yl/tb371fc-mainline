@@ -1,0 +1,109 @@
+From dea24e6647bcdc84f08ab9554a4ed470495ec2c4 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 17:39:29 +0800
+Subject: [PATCH 8/8] ASoC: tfa98xx: take the container file from DT
+ firmware-name
+
+The container (tuning for one board and speaker build) was named by a
+module parameter, defaulting to tfa98xx.cnt in the firmware root, and the
+board's variant was picked by a link there. Read the standard
+firmware-name property, keeping the parameter as the fallback, and name
+lenovo/tb371fc/tfa98xx.cnt in the TB371FC DT.
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts |  8 ++++++++
+ sound/soc/codecs/tfa98xx-downstream/tfa98xx.c      | 11 +++++++++--
+ sound/soc/codecs/tfa98xx-downstream/tfa98xx.h      |  2 +-
+ 3 files changed, 18 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 0d15c0454..d03373ff9 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -655,6 +655,8 @@ redriver_phy_con_ss: endpoint {
+ 	 */
+ 	tfa9894_pri_l: amplifier@34 {
+ 		compatible = "nxp,tfa9894";
++		/* the unit's speaker build (QS or YC), chosen when the firmware is extracted */
++		firmware-name = "lenovo/tb371fc/tfa98xx.cnt";
+ 		reg = <0x34>;
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 115 GPIO_ACTIVE_HIGH>;
+@@ -665,6 +667,8 @@ tfa9894_pri_l: amplifier@34 {
+ 
+ 	tfa9894_pri_r: amplifier@35 {
+ 		compatible = "nxp,tfa9894";
++		/* the unit's speaker build (QS or YC), chosen when the firmware is extracted */
++		firmware-name = "lenovo/tb371fc/tfa98xx.cnt";
+ 		reg = <0x35>;
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
+@@ -675,6 +679,8 @@ tfa9894_pri_r: amplifier@35 {
+ 
+ 	tfa9894_sec_l: amplifier@36 {
+ 		compatible = "nxp,tfa9894";
++		/* the unit's speaker build (QS or YC), chosen when the firmware is extracted */
++		firmware-name = "lenovo/tb371fc/tfa98xx.cnt";
+ 		reg = <0x36>;
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 118 GPIO_ACTIVE_HIGH>;
+@@ -685,6 +691,8 @@ tfa9894_sec_l: amplifier@36 {
+ 
+ 	tfa9894_sec_r: amplifier@37 {
+ 		compatible = "nxp,tfa9894";
++		/* the unit's speaker build (QS or YC), chosen when the firmware is extracted */
++		firmware-name = "lenovo/tb371fc/tfa98xx.cnt";
+ 		reg = <0x37>;
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+diff --git a/sound/soc/codecs/tfa98xx-downstream/tfa98xx.c b/sound/soc/codecs/tfa98xx-downstream/tfa98xx.c
+index 904b8ff6e..6661542c0 100644
+--- a/sound/soc/codecs/tfa98xx-downstream/tfa98xx.c
++++ b/sound/soc/codecs/tfa98xx-downstream/tfa98xx.c
+@@ -1189,7 +1189,7 @@ static void tfa98xx_container_loaded(const struct firmware *cont, void *context)
+ 	tfa98xx->dsp_fw_state = TFA98XX_DSP_FW_FAIL;
+ 
+ 	if (!cont) {
+-		pr_err("Failed to read %s\n", fw_name);
++		dev_err(tfa98xx->dev, "Failed to read %s\n", tfa98xx->fw_name);
+ 		return;
+ 	}
+ 
+@@ -1295,7 +1295,7 @@ static int tfa98xx_load_container(struct tfa98xx *tfa98xx)
+ {
+ 	tfa98xx->dsp_fw_state = TFA98XX_DSP_FW_PENDING;
+ 
+-	return request_firmware_nowait(THIS_MODULE, FW_ACTION_HOTPLUG, fw_name,
++	return request_firmware_nowait(THIS_MODULE, FW_ACTION_HOTPLUG, tfa98xx->fw_name,
+ 				       tfa98xx->dev, GFP_KERNEL, tfa98xx,
+ 				       tfa98xx_container_loaded);
+ }
+@@ -1925,6 +1925,13 @@ static int tfa98xx_i2c_probe(struct i2c_client *i2c)
+ 
+ 	tfa98xx->dev = &i2c->dev;
+ 	tfa98xx->i2c = i2c;
++	/*
++	 * The tuning container is per board and speaker build: the standard
++	 * firmware-name property names it, so no module parameter or link in
++	 * the firmware root picks it.
++	 */
++	tfa98xx->fw_name = fw_name;
++	of_property_read_string(np, "firmware-name", &tfa98xx->fw_name);
+ 	tfa98xx->dsp_init = TFA98XX_DSP_INIT_STOPPED;
+ 	tfa98xx->rate = 48000; /* init to the default sample rate (48kHz) */
+ 	tfa98xx->tfa = NULL;
+diff --git a/sound/soc/codecs/tfa98xx-downstream/tfa98xx.h b/sound/soc/codecs/tfa98xx-downstream/tfa98xx.h
+index 78e5ddefa..bba3f3da3 100644
+--- a/sound/soc/codecs/tfa98xx-downstream/tfa98xx.h
++++ b/sound/soc/codecs/tfa98xx-downstream/tfa98xx.h
+@@ -91,7 +91,7 @@ struct tfa98xx {
+ 	u16 rev;
+ 	int audio_mode;
+ 	struct tfa98xx_firmware fw;
+-	char *fw_name;
++	const char *fw_name;	/* container: DT firmware-name, else the fw_name parameter */
+ 	int rate;
+ 	wait_queue_head_t wq;
+ 	struct device *dev;
+-- 
+2.56.1
+

@@ -1,0 +1,46 @@
+From 214e1937fcb1d3eb6da0357cf5db90ee1140409d Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 17:36:03 +0800
+Subject: [PATCH 6/8] drm/msm/dpu: estimate the mode's core clock like the perf
+ code does
+
+dpu_crtc_mode_valid() compares mode->clock, which counts horizontal
+blanking, against the maximum core clock. _dpu_core_perf_calc_clk(), which
+sets that clock, uses hdisplay * vtotal * refresh: the mixers do no work
+in horizontal blanking. Use the same estimate, so the check rejects only
+modes the perf code could not clock.
+
+TB371FC: the 144 Hz mode (2944x1840, DSC, hfp 73) needed 501 MHz by
+mode->clock and 456 MHz by the perf estimate, against 460 MHz on SM8250.
+6.12, without this check, ran it.
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+index 4789ed299..8da1cc551 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
+@@ -1635,8 +1635,17 @@ static enum drm_mode_status dpu_crtc_mode_valid(struct drm_crtc *crtc,
+ 	    mode->hdisplay > dpu_kms->catalog->caps->max_mixer_width)
+ 		return MODE_BAD_HVALUE;
+ 
+-	adjusted_mode_clk = dpu_core_perf_adjusted_mode_clk(mode->clock,
+-							    dpu_kms->perf.perf_cfg);
++	/*
++	 * Estimate the core clock the way the perf code sets it
++	 * (_dpu_core_perf_calc_clk): active width x total lines x refresh. The
++	 * layer mixers do no work during horizontal blanking, so mode->clock
++	 * (htotal-based) overstates the need and rejects modes the hardware
++	 * runs, such as a 144 Hz DSC panel with a short front porch.
++	 */
++	adjusted_mode_clk = dpu_core_perf_adjusted_mode_clk(
++			div_u64((u64)mode->hdisplay * mode->vtotal *
++				drm_mode_vrefresh(mode), 1000),
++			dpu_kms->perf.perf_cfg);
+ 
+ 	if (dpu_kms->catalog->caps->has_3d_merge)
+ 		adjusted_mode_clk /= 2;
+-- 
+2.56.1
+
