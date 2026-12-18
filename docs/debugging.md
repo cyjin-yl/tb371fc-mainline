@@ -28,9 +28,15 @@ The reason is build time. Changing any of these options rewrites `autoconf.h`, w
 | microSD write alone (4 GB `dd` from urandom, about 82 s) | ml10 | no hang; one `dpu_kms_wait_for_commit_done … -110` |
 | Wi-Fi download alone (about 7.5 MB/s) | ml10 | after about 4.5 minutes: `rcu_preempt detected stalls` on CPU 4, which did not answer the backtrace IPI for 10 s; system dead |
 | Wi-Fi download + microSD write | ml10a (`pcie_aspm=off`) | after about 100 s: the same stall on CPU 1, again no answer to the IPI, repeated 70 s later; system dead |
+| Wi-Fi download + microSD write, GDM stopped, display pipeline off (`active=0`) | ml10a | 10 minutes, about 3 GB downloaded and 4 GB written: no stall |
+| same boot, GDM greeter on screen (display scanning, nothing rendering) | ml10a | 5 minutes: no stall |
+| same boot, the user logs in during the run | ml10a | stall on CPU 5 starting at the login itself (`rfkill: input handler enabled`, then the stall 21 s later dated back to that moment); the desktop never appears |
+| 6.12 (r52), same stress | r52 | 3-minute round clean; the 10-minute round lost USB at 9 minutes. Not a fair control: on this root 6.12 shows no desktop (black from boot) and its audio never probes |
 | earlier freezes | ml8, ml9 | `dpu_crtc_frame_event_cb … overflow`, then silence |
 
 **Reading the stall line.** `1-...0: (3 ticks this GP) idle=…/1/… softirq=11403/11403`: CPU 1 is online and not idle, took 3 timer ticks after the grace period began and then none, and ran no softirq since. The trailing `0` means the RCU irq_work queued to it has never run. CPU 1 has had interrupts masked, or has been stalled in one instruction, since a moment shortly after the grace period started.
+
+**What the session start brings.** The heavy I/O alone does not hang 7.3, and neither does a lit, static screen. The hang starts when a user session starts (or stops: shutdown has shown the same stall, and so has a camera capture). A session starts PipeWire and WirePlumber, which open the audio card (ADSP) and enumerate the cameras through libcamera (CCI, CSIPHY, camss power-up), and gnome-shell, which renders on the GPU. A CPU that never answers an IPI fits an MMIO access to a block whose clock or power domain is off, and camss on SM8250 is new to this port on 7.3. The next test starts each of these from the root shell with no session: `cam -l`, then an audio stream, then a GPU client.
 
 **Refuted: ASPM.** 7.x applies all ASPM states (L0s, L1, L1 substates) by default on devicetree platforms (`pci 0000:01:00.0: ASPM: default states L0s L1`; 6.12 did not). A link that fails to leave a low-power state would leave a CPU's MMIO read to the QCA6390 hanging. ml10a ran with ASPM off ("PCIe ASPM is disabled" confirmed) and hung the same way, so ASPM is not the cause, and `pcie_aspm=off` is not carried.
 
