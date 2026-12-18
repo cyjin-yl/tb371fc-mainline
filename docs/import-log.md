@@ -91,11 +91,18 @@ The first full build still found one more: `dpu_6_0_sm8250.h`. The series copies
 
 Both now report clean: 0 failing files, and nothing misplaced except the porch-only test that was deliberately moved into `dpu_encoder_is_seamless_refresh()`.
 
-Run them after every rebase onto a new upstream release, before the build:
+Both checks passed, and the first 7.3 image still showed nothing: backlight on, panel black. The series had moved a board flag onto a bit that upstream had since taken.
+- **What happened:** the 6.12 board patch defines `DSI_PHY_7NM_QUIRK_TB371FC_CLK_CFG0` as `BIT(5)`. 7.3 added `DSI_PHY_7NM_QUIRK_V7_2` on the same bit, so every `quirks & DSI_PHY_7NM_QUIRK_V7_2` test was true for the TB371FC PHY. SM8250 was programmed as a V7.2 (3 nm) PHY.
+- **How it was found:** a debugfs register dump (`/sys/kernel/debug/dri/0/kms`) taken on 6.12 and on 7.3, both at the text console, compared register by register. The DSI PHY blocks differed in `VREG_CTRL_0/1` (0x53/0x5c → 0x56/0x19), `CMN_CTRL_4` (0 → 0x04), `GLBL_RESCODE_OFFSET_TOP/BOT` (3d/39 → 3c/38) and the clock-lane configuration. Those are exactly the values in the driver's V7.2 branch. The clock rates were identical, so this was not a timing problem.
+- **Code change:** [`patches/tb371fc/0003`](../patches/tb371fc/) moves the board flag to `BIT(31)`, away from upstream's version bits.
+- **Check added:** **[`tools/bitcheck.py`](../tools/bitcheck.py)** lists every `#define … BIT(n)` that a series patch adds and that shares its bit with a sibling flag of the same prefix. It reports this collision, and nothing on the tree with the fix. It only reports macros the series adds, because upstream has unrelated register fields with the same names and bits.
+
+Run all three after every rebase onto a new upstream release, before the build:
 
 ```sh
 tools/syncheck.sh files.txt                      # files.txt: the series' .c files
 tools/hunkcheck.py linux-6.12.114 linux-6.12.114-tb371fc linux-7.3.9 $(cat files.txt)
+tools/bitcheck.py linux-7.3.9 v7.3.9             # flags our patches add that share a bit
 ```
 
 ## Board DT

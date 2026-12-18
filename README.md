@@ -62,7 +62,7 @@ tools/mkimage.sh out ramdisk.cpio.gz tb371fc-recovery.img # under 99 MiB, for re
 - **Flashing** goes only to `recovery_a`, following [device-testing](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/device-testing.md). That means a backup first, then a read-back with sha256.
 - **The boot menu** then starts a system from the microSD card. That system gets this build's modules and firmware read-only.
 
-Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`](tools/syncheck.sh) and [`tools/hunkcheck.py`](tools/hunkcheck.py). The reasons are in [docs/import-log.md](docs/import-log.md#static-checks-before-the-build).
+Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`](tools/syncheck.sh), [`tools/hunkcheck.py`](tools/hunkcheck.py) and [`tools/bitcheck.py`](tools/bitcheck.py). The reasons are in [docs/import-log.md](docs/import-log.md#static-checks-before-the-build).
 
 ## Status
 
