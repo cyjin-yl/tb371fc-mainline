@@ -1,0 +1,217 @@
+#!/bin/busybox sh
+# TB371FC Linux 6.12 r7 minimal diagnostic init (2026-12-16).
+# Writes only new files under tb371fc-log/ on the microSD card. Paints the inherited framebuffer, brings up a USB2
+# CDC-ACM root shell, and reboots by itself after 100 s unless /run/stay exists.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mkdir -p /proc /sys /dev /run /tmp /sys/kernel/config /sys/fs/pstore
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+# r33 UFS discriminator: no clock gating, runtime PM held on, auto-hibern8 left enabled.
+
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /run
+hold_ufs() {
+	p=/sys/bus/platform/devices/1d84000.ufshc
+	i=0
+	while [ "$i" -lt 20 ]; do
+		if [ -w "$p/power/control" ] && [ -w "$p/clkgate_enable" ]; then
+			if printf '%s\n' on >"$p/power/control" && printf '%s\n' 0 >"$p/clkgate_enable" &&
+			   [ "$(cat "$p/power/control")" = on ] && [ "$(cat "$p/clkgate_enable")" = 0 ]; then
+				echo "TB371FC-R38B UFS HOLD VERIFIED power=on clkgate=0" >/dev/kmsg
+				return 0
+			fi
+		fi
+		i=$((i+1)); sleep 1
+	done
+	echo "TB371FC-R38B UFS HOLD FAILED, no write qualified" >/dev/kmsg
+	return 1
+}
+hold_ufs &
+
+
+# Visible proof that userspace runs: white band at the top of the panel.
+paint() { :; }
+: no paint
+say() { echo "$*" > /dev/kmsg 2>/dev/null; echo "$*" > /dev/tty0 2>/dev/null; }
+say "TB371FC-R38B USERSPACE UP $(cat /proc/uptime)"
+ls /dev/watchdog* > /run/wdt.list 2>&1
+sdlog() { :; }
+
+mount -t configfs configfs /sys/kernel/config 2>/dev/null
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+insmod $(find /lib/modules -name phy-qcom-snps-femto-v2.ko) > /run/insmod.log 2>&1
+sdlog
+
+usb_up() {
+	g=/sys/kernel/config/usb_gadget/tb
+	[ -e $g/UDC ] && [ -n "$(cat $g/UDC 2>/dev/null)" ] && return 0
+	udc=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	[ -n "$udc" ] || return 1
+	mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409 $g/functions/acm.GS0
+	echo 0x1d6b > $g/idVendor
+	echo 0x0104 > $g/idProduct
+	echo TB371FC612 > $g/strings/0x409/serialnumber
+	echo TB371FC > $g/strings/0x409/manufacturer
+	echo "TB371FC Linux 6.12 diagnostic" > $g/strings/0x409/product
+	echo acm > $g/configs/c.1/strings/0x409/configuration
+	ln -s $g/functions/acm.GS0 $g/configs/c.1/ 2>/dev/null
+	echo "$udc" > $g/UDC
+}
+
+i=0
+while [ $i -lt 15 ]; do usb_up && break; i=$((i+1)); sleep 1; done
+echo "usb tries=$i udc=$(ls /sys/class/udc 2>&1)" > /run/usb.log
+say "TB371FC-R38B $(cat /run/usb.log)"
+# Display and touch start under the menu, so it can be tapped. msm replaces
+# simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing, and its
+# first modeset leaves this panel black until one fbdev blank cycle (r30).
+# The menu waits for /run/display.done (cured panel, touch loaded) and then
+# draws through KMS (tb-bootmenu src/drm.rs). Wi-Fi waits for a Linux choice.
+# Open: whether a vendor kernel started with kexec copes with a display msm
+# already drove.
+load_display_bg() {
+[ -e /run/display.started ] && return 0
+touch /run/display.started
+( cd /lib/modules; for m in qcom-refgen-regulator drm_panel_orientation_quirks drm drm_kms_helper drm_display_helper drm_dp_aux_bus drm_exec gpu-sched mdt_loader aux-bridge aux-hpd-bridge tb371fc-ktz8866 panel-novatek-nt36523 msm; do insmod $(find . -name $m.ko) 2>/dev/null; done; sleep 4; say "TB371FC-R38B EARLY DISPLAY PRIME BEGIN"; echo 4 > /sys/class/graphics/fb0/blank; z=$?; sleep 2; echo 0 > /sys/class/graphics/fb0/blank; w=$?; say "TB371FC-R38B EARLY DISPLAY PRIME END off=$z on=$w"; sleep 1; insmod $(find . -name nt36523_ts.ko); echo "TB371FC-R38B display+touch modules loaded" > /dev/kmsg; touch /run/display.done ) &
+}
+load_modules_bg() {
+[ -e /run/modules.started ] && return 0
+touch /run/modules.started
+load_display_bg
+( while [ ! -e /run/display.done ]; do sleep 0.2; done; while read p; do insmod $p >> /run/wifi.log 2>&1; echo "$p rc=$?" >> /run/wifi.log; done < /wifi-load.paths; echo "TB371FC-R38B wifi modules: $(grep -c rc=0 /run/wifi.log) ok of $(grep -c rc= /run/wifi.log)" > /dev/kmsg; touch /run/modules.done ) &
+}
+# Power key and Vol- (pon children) and reboot modes (bootloader) need qcom-pon.
+modprobe qcom-pon 2>/dev/null || insmod $(find /lib/modules -name qcom-pon.ko) 2>/dev/null
+sdlog
+
+
+REL=$(uname -r)
+L=/sd/tb371fc-linux
+
+mount_sd() {
+	mkdir -p /sd
+	i=0
+	while [ $i -lt 10 ]; do
+		for d in /dev/mmcblk0p1 /dev/mmcblk1p1; do
+			[ -b $d ] && mount -t exfat $d /sd 2>/dev/null && return 0
+		done
+		i=$((i+1)); sleep 0.5
+	done
+	return 1
+}
+
+# resolve PARTLABEL=…, UUID=…, LABEL=… or a /dev path to a block device
+resolve_root() {
+	case "$1" in
+	PARTLABEL=*)
+		for u in /sys/class/block/*/uevent; do
+			grep -qx "PARTNAME=${1#PARTLABEL=}" $u && { echo /dev/$(sed -n 's/^DEVNAME=//p' $u); return 0; }
+		done; return 1 ;;
+	UUID=*|LABEL=*) findfs "$1" ;;
+	*) echo "$1" ;;
+	esac
+}
+
+# rootboot ROOT FSTYPE FLAGS: ROOT is image:PATH or a device spec. This kernel
+# stays; its signed modules go into a read-only tmpfs over the root's
+# /usr/lib/modules/<rel>, so no module on the card can mismatch the kernel.
+# the initramfs logs (menu, USB, Wi-Fi, kernel) would vanish with its /run:
+# keep the last boot's on the card, whatever was chosen
+save_logs() {
+	grep -q " /sd " /proc/mounts || return 0
+	mkdir -p $L/logs && cp /run/*.log $L/logs/ 2>/dev/null
+	dmesg > $L/logs/initramfs-dmesg.txt 2>/dev/null
+	sync
+}
+
+rootboot() {
+	mkdir -p /newroot
+	case "$1" in
+	image:*) mount -t ext4 -o loop,noatime "${1#image:}" /newroot || { say "TB371FC-R38B root image mount failed"; return 1; } ;;
+	*)
+		dev=$(resolve_root "$1") && [ -b "$dev" ] || { say "TB371FC-R38B root $1 not found"; return 1; }
+		# btrfs (Fedora's root) is a module in this kernel
+		case "${2:-ext4}" in ext4|exfat) ;; *) grep -qw "$2" /proc/filesystems || modprobe "$2" 2>/dev/null ;; esac
+		mount -t "${2:-ext4}" -o "noatime${3:+,$3}" "$dev" /newroot || { say "TB371FC-R38B mount $dev failed"; return 1; } ;;
+	esac
+	if [ ! -L /newroot/sbin/init ] && [ ! -e /newroot/sbin/init ]; then
+		say "TB371FC-R38B root has no /sbin/init"; umount /newroot; return 1
+	fi
+	target="/newroot/usr/lib/modules/$REL"
+	mkdir -p "$target" 2>/dev/null
+	test -d "$target" && test ! -L "$target" || { say "TB371FC-R38 module target missing"; umount /newroot; return 1; }
+	mount -t tmpfs -o size=$(( $(du -sk /lib/modules/$REL | cut -f1) / 1024 + 16 ))m,mode=0755,nosuid,nodev tmpfs "$target" || { say "TB371FC-R38 module tmpfs failed"; umount /newroot; return 1; }
+	if ! awk -v p="$target" '$5==p { for(i=1;i<NF;i++) if($i=="-" && $(i+1)=="tmpfs") good=1 } END{exit !good}' /proc/self/mountinfo ||
+	   ! cp -a "/lib/modules/$REL/." "$target/" ||
+	   ! cmp "/lib/modules/$REL/modules.dep" "$target/modules.dep" ||
+	   ! mount -o remount,ro "$target"; then
+		say "TB371FC-R38 no signed module overlay"
+		umount "$target"; umount /newroot; return 1
+	fi
+	say "TB371FC-R38B SAFE RAM MODULES READY"
+	# The device firmware (signed DSP images, touch, Wi-Fi board data) lives in
+	# this initramfs, not on the card. Lend it to the root the same way, under the
+	# kernel's first search path, so any distribution's linux-firmware can stay
+	# stock and no copy on the card can go stale.
+	fw="/newroot/usr/lib/firmware/updates/$REL"
+	if [ -d /lib/firmware ] && mkdir -p "$fw" 2>/dev/null &&
+	   mount -t tmpfs -o size=96m,mode=0755,nosuid,nodev,noexec tmpfs "$fw"; then
+		cp -a /lib/firmware/. "$fw/" && mount -o remount,ro "$fw" && say "TB371FC-R38B RAM FIRMWARE READY" ||
+			{ umount "$fw"; say "TB371FC-R38B no firmware overlay"; }
+	fi
+	say "TB371FC-R38B switching to $1"
+	touch /run/stay
+	save_logs
+	if [ -d /newroot/mnt/sd ]; then mount --move /sd /newroot/mnt/sd; else umount /sd; fi
+	kill -9 -1
+	sleep 1
+	exec switch_root /newroot /sbin/init
+}
+
+# ---- boot menu -------------------------------------------------------------
+# tb-bootmenu shows the systems the card offers (tb371fc-linux/entries/*.conf)
+# and every Android boot image in tb371fc-linux/images, plus the tablet's own
+# (Android, stock recovery, fastboot, shell, power off).
+# Its settings live on the tablet, in the 4 KiB before recovery_a's last (AVB footer) block. It performs
+# kexec itself and prints the other choices as TB_* assignments.
+mount_sd || say "TB371FC-R38B no exFAT microSD partition"
+load_display_bg
+# keep the logs on the card while the menu runs, so a forced reboot keeps them too
+( while [ ! -e /run/menu.done ]; do sleep 3; save_logs; done ) &
+TB_ACTION=shell
+eval "$(/bin/tb-bootmenu menu --card $L 2>/run/bootmenu.log)"
+touch /run/menu.done
+say "TB371FC-R38B boot menu: $TB_ACTION ${TB_TITLE:-} ${TB_ERROR:-}"
+case "$TB_ACTION" in
+root)
+	load_modules_bg
+	i=0
+	while [ ! -e /run/modules.done ] && [ $i -lt 40 ]; do sleep 1; i=$((i+1)); done
+	rootboot "$TB_ROOT" "$TB_ROOTFS" "$TB_ROOTFLAGS"
+	;;
+android)  save_logs; umount /sd; /bin/tb-bootmenu reboot ;;
+fastboot) save_logs; umount /sd; /bin/tb-bootmenu reboot bootloader ;;
+poweroff) save_logs; umount /sd; /bin/tb-bootmenu poweroff ;;
+esac
+# shell, or anything that returned: diagnostic mode with display and USB shell.
+load_modules_bg
+
+( while true; do
+	if [ -c /dev/ttyGS0 ]; then
+		setsid sh -c 'exec sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+	fi
+	sleep 2
+done ) &
+
+n=0
+while true; do
+	sleep 5
+	n=$((n+1))
+	paint
+	echo "alive $n $(cat /proc/uptime)" > /run/heartbeat
+	say "TB371FC-R38B alive $n"
+	[ $n = 6 ] && sdlog
+	[ $n = 14 ] && sdlog
+done
