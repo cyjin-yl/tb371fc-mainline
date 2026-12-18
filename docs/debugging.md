@@ -31,10 +31,17 @@ The reason is build time. Changing any of these options rewrites `autoconf.h`, w
 | Wi-Fi download + microSD write, GDM stopped, display pipeline off (`active=0`) | ml10a | 10 minutes, about 3 GB downloaded and 4 GB written: no stall |
 | same boot, GDM greeter on screen (display scanning, nothing rendering) | ml10a | 5 minutes: no stall |
 | same boot, the user logs in during the run | ml10a | stall on CPU 5 starting at the login itself (`rfkill: input handler enabled`, then the stall 21 s later dated back to that moment); the desktop never appears |
+| no session, root shell, one at a time: `cam -l`; 20 frames from each camera; raw ALSA playback/capture (`plughw`, no UCM); kmscube on the GPU 45 s | ml10a | each clean |
+| no session: kmscube + the I/O stress together, 5 minutes | ml10a | clean |
+| no session: the user's PipeWire + WirePlumber started as user services | ml10a | clean |
+| no session: full modeset to 144.15 Hz (modetest, page flipping) + the I/O stress, 2 minutes | ml10a | clean |
+| GDM autologin with the saved rate set to 120 Hz (no 144 Hz switch), no I/O stress | ml10a | stall on CPU 7 about 2 s after the session started; just before it the four TFA98xx amplifiers start (`Startup of device [pri_l]…[sec_r] is a warmstart`, twice) |
 | 6.12 (r52), same stress | r52 | 3-minute round clean; the 10-minute round lost USB at 9 minutes. Not a fair control: on this root 6.12 shows no desktop (black from boot) and its audio never probes |
 | earlier freezes | ml8, ml9 | `dpu_crtc_frame_event_cb … overflow`, then silence |
 
 **Reading the stall line.** `1-...0: (3 ticks this GP) idle=…/1/… softirq=11403/11403`: CPU 1 is online and not idle, took 3 timer ticks after the grace period began and then none, and ran no softirq since. The trailing `0` means the RCU irq_work queued to it has never run. CPU 1 has had interrupts masked, or has been stalled in one instruction, since a moment shortly after the grace period started.
+
+**Narrowed (2026-12-19).** Not the I/O stress (the last login hung without it), not the 144 Hz switch (it hung at 120 Hz), not the GPU, the cameras or raw ALSA. The remaining difference between the clean root-shell tests and the hanging login is the speaker path that a session's PipeWire opens through UCM: the four TFA98xx amplifiers start (the downstream `tfa98xx` driver) and with them the LPASS TDM/MI2S ports and their ADSP-provided clocks. The raw `plughw` test did not start the amplifiers. 6.12 r52, which did not hang, never probed audio on this root. Next: the UCM speaker path from the root shell with silence, then ml11's pseudo-NMI backtrace of the stuck CPU.
 
 **What the session start brings.** The heavy I/O alone does not hang 7.3, and neither does a lit, static screen. The hang starts when a user session starts (or stops: shutdown has shown the same stall, and so has a camera capture). A session starts PipeWire and WirePlumber, which open the audio card (ADSP) and enumerate the cameras through libcamera (CCI, CSIPHY, camss power-up), and gnome-shell, which renders on the GPU. A CPU that never answers an IPI fits an MMIO access to a block whose clock or power domain is off, and camss on SM8250 is new to this port on 7.3. The next test starts each of these from the root shell with no session: `cam -l`, then an audio stream, then a GPU client.
 
