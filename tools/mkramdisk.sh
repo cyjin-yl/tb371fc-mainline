@@ -34,11 +34,5 @@ make -s -C "$SRC" O="$OUT" ARCH=arm64 INSTALL_MOD_PATH="$X" INSTALL_MOD_STRIP=1 
 find "$X/lib/modules/$REL" -maxdepth 1 \( -name build -o -name source \) -exec rm -f {} +
 depmod -b "$X" "$REL"
 
-# late module list, as paths in this release
-grep -vE '^\s*(#|$)' "$R/boot/wifi-modules.txt" | while read -r m; do
-	p=$(find "$X/lib/modules/$REL" -name "$m.ko" -print -quit)
-	[ -n "$p" ] && echo "${p#"$X"}" || echo "warning: module $m not built" >&2
-done > "$X/wifi-load.paths"
-
 ( cd "$X" && find . | LC_ALL=C sort | cpio -o -H newc -R 0:0 2>/dev/null | gzip -9 ) > "$RD"
 echo "ramdisk $RD: release $REL, $(find "$X/lib/modules" -name '*.ko' | wc -l) modules, $(stat -c %s "$RD") bytes"

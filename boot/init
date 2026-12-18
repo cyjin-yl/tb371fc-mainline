@@ -68,7 +68,7 @@ say "TB371FC-R38B $(cat /run/usb.log)"
 # simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing, and its
 # first modeset leaves this panel black until one fbdev blank cycle (r30).
 # The menu waits for /run/display.done (cured panel, touch loaded) and then
-# draws through KMS (tb-bootmenu src/drm.rs). Wi-Fi waits for a Linux choice.
+# draws through KMS (tb-bootmenu src/drm.rs).
 # Open: whether a vendor kernel started with kexec copes with a display msm
 # already drove.
 # modprobe resolves each module's dependencies from modules.dep, so a kernel
@@ -79,11 +79,18 @@ load_display_bg() {
 touch /run/display.started
 ( cd /lib/modules; for m in qcom-refgen-regulator drm_panel_orientation_quirks drm drm_kms_helper drm_display_helper drm_dp_aux_bus drm_exec gpu-sched mdt_loader aux-bridge aux-hpd-bridge tb371fc-ktz8866 panel-novatek-nt36523 msm; do modprobe $m 2>/dev/null || insmod $(find . -name $m.ko) 2>/dev/null; done; sleep 4; say "TB371FC-R38B EARLY DISPLAY PRIME BEGIN"; echo 4 > /sys/class/graphics/fb0/blank; z=$?; sleep 2; echo 0 > /sys/class/graphics/fb0/blank; w=$?; say "TB371FC-R38B EARLY DISPLAY PRIME END off=$z on=$w"; sleep 1; modprobe nt36523_ts 2>/dev/null || insmod $(find . -name nt36523_ts.ko); echo "TB371FC-R38B display+touch modules loaded" > /dev/kmsg; touch /run/display.done ) &
 }
-load_modules_bg() {
-[ -e /run/modules.started ] && return 0
-touch /run/modules.started
-load_display_bg
-( while [ ! -e /run/display.done ]; do sleep 0.2; done; while read p; do insmod $p >> /run/wifi.log 2>&1; echo "$p rc=$?" >> /run/wifi.log; done < /wifi-load.paths; echo "TB371FC-R38B wifi modules: $(grep -c rc=0 /run/wifi.log) ok of $(grep -c rc= /run/wifi.log)" > /dev/kmsg; touch /run/modules.done ) &
+# Coldplug: load the driver for every device the kernel has registered, by its
+# modalias, the way udev does in the booted system. modprobe resolves the
+# dependencies (modules.dep), so no list of modules or their order is kept
+# here. Several passes, because loading a driver can add devices (PCIe behind
+# its power sequencer, Bluetooth behind its UART).
+# Only the diagnostic shell needs this: a booted system's own udev coldplugs.
+coldplug() {
+	for pass in 1 2 3; do
+		find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs modprobe -a -q 2>/dev/null
+		sleep 1
+	done
+	echo "TB371FC-R38B coldplug: $(cut -d' ' -f1 /proc/modules | wc -l) modules" > /dev/kmsg
 }
 # Power key and Vol- (pon children) and reboot modes (bootloader) need qcom-pon.
 modprobe qcom-pon 2>/dev/null || insmod $(find /lib/modules -name qcom-pon.ko) 2>/dev/null
@@ -195,9 +202,6 @@ touch /run/menu.done
 say "TB371FC-R38B boot menu: $TB_ACTION ${TB_TITLE:-} ${TB_ERROR:-}"
 case "$TB_ACTION" in
 root)
-	load_modules_bg
-	i=0
-	while [ ! -e /run/modules.done ] && [ $i -lt 40 ]; do sleep 1; i=$((i+1)); done
 	rootboot "$TB_ROOT" "$TB_ROOTFS" "$TB_ROOTFLAGS"
 	;;
 android)  save_logs; umount /sd; /bin/tb-bootmenu reboot ;;
@@ -205,7 +209,7 @@ fastboot) save_logs; umount /sd; /bin/tb-bootmenu reboot bootloader ;;
 poweroff) save_logs; umount /sd; /bin/tb-bootmenu poweroff ;;
 esac
 # shell, or anything that returned: diagnostic mode with display and USB shell.
-load_modules_bg
+( while [ ! -e /run/display.done ]; do sleep 0.2; done; coldplug ) &
 
 ( while true; do
 	if [ -c /dev/ttyGS0 ]; then

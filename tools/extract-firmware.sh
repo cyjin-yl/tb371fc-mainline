@@ -7,7 +7,8 @@
 #                 uncompressed or .xz/.zst)
 # DEST            the firmware tree to create (pass it to mkramdisk.sh)
 #
-# The device files are read over adb from the tablet's /vendor/firmware, which needs
+# The device files are read over adb from the tablet (/vendor/firmware and the modem
+# partition at /vendor/firmware_mnt), which needs
 # root (Magisk) on Android. They are signed vendor blobs: never commit or publish them.
 # The list of files and where each comes from is boot/firmware.txt.
 set -euo pipefail
@@ -16,7 +17,20 @@ LF=$(realpath "${1:?usage: extract-firmware.sh LINUX_FIRMWARE DEST}")
 DEST=$(realpath -m "${2:?usage: extract-firmware.sh LINUX_FIRMWARE DEST}")
 ADB=${ADB:-adb}
 mkdir -p "$DEST"
-grep -vE '^\s*(#|$)' "$R/boot/firmware.txt" | while read -r path src from; do
+# read a file from the tablet; the size check catches a short read
+pull() {
+	$ADB exec-out "su -c 'cat $1'" > "$2"
+	want=$($ADB exec-out "su -c 'stat -c %s $1'" | tr -d '\r')
+	[ -s "$2" ] && [ "$(stat -c %s "$2")" = "$want" ] || { echo "could not read $1 from the tablet"; exit 1; }
+}
+# This unit's speaker build selects the amplifier tuning (TLMM 71 high: QS).
+if [ -z "${SPEAKER:-}" ]; then
+	g=$($ADB exec-out "su -c 'grep -m1 \"gpio71 \" /sys/kernel/debug/gpio'" | tr -d '\r')
+	case $g in *high*) SPEAKER=QS ;; *low*) SPEAKER=YC ;;
+	*) echo "cannot read TLMM 71 (speaker build); set SPEAKER=QS or SPEAKER=YC"; exit 1 ;; esac
+	echo "speaker build: $SPEAKER"
+fi
+grep -vE '^\s*(#|$)' "$R/boot/firmware.txt" | sed "s/{SPEAKER}/$SPEAKER/" | while read -r path src from; do
 	mkdir -p "$DEST/$(dirname "$path")"
 	case $src in
 	linux-firmware)
@@ -26,8 +40,16 @@ grep -vE '^\s*(#|$)' "$R/boot/firmware.txt" | while read -r path src from; do
 		elif [ -f "$f.zst" ]; then zstd -qdc "$f.zst" > "$DEST/$path"
 		else echo "missing in linux-firmware: $path"; exit 1; fi ;;
 	device)
-		$ADB exec-out "su -c 'cat $from'" > "$DEST/$path"
-		[ -s "$DEST/$path" ] || { echo "could not read $from from the tablet"; exit 1; } ;;
+		pull "$from" "$DEST/$path" ;;
+	device-pil)
+		# the .mdt and every .bNN next to it, joined into one .mbn
+		t=$(mktemp -d); b=${from%.mdt}; n=$(basename "$b")
+		pull "$from" "$t/$n.mdt"
+		for seg in $($ADB exec-out "su -c 'ls $b.b[0-9][0-9]'" | tr -d '\r'); do
+			pull "$seg" "$t/$(basename "$seg")"
+		done
+		python3 "$R/tools/pil-squash.py" "$t/$n.mdt" "$DEST/$path"
+		rm -r "$t" ;;
 	esac
 	echo "$src	$path"
 done

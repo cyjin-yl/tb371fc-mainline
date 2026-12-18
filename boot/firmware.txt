@@ -1,21 +1,35 @@
 # Firmware in the boot ramdisk: <path under /lib/firmware> <source> [path on the tablet]
-# linux-firmware: identical to the public linux-firmware files (checked by sha256).
+# linux-firmware: identical to the public linux-firmware files (released with the kernel).
 # device: signed or panel-specific vendor files, read from your own tablet. Never commit them.
+# device-pil: a split PIL image (.mdt + .bNN) read from the tablet and joined into one
+#   .mbn by tools/pil-squash.py. Never commit them either.
+#
+# The init lends this tree read-only to the system it boots
+# (/usr/lib/firmware/updates/<release>), so the distribution needs no device
+# firmware of its own, and a card moved between tablets never carries one.
 
 # GPU (Adreno 650): microcode is public; the zap shader is signed for this device.
 qcom/a650_sqe.fw				linux-firmware
 qcom/a650_gmu.bin				linux-firmware
-# The DT names a650_zap.mbn. It is the .mdt header under that name; the loader
-# finds the .bNN segments next to it.
-qcom/sm8250/lenovo/tb371fc/a650_zap.mbn		device	/vendor/firmware/a650_zap.mdt
-qcom/sm8250/lenovo/tb371fc/a650_zap.mdt		device	/vendor/firmware/a650_zap.mdt
-qcom/sm8250/lenovo/tb371fc/a650_zap.b00		device	/vendor/firmware/a650_zap.b00
-qcom/sm8250/lenovo/tb371fc/a650_zap.b01		device	/vendor/firmware/a650_zap.b01
-qcom/sm8250/lenovo/tb371fc/a650_zap.b02		device	/vendor/firmware/a650_zap.b02
+qcom/sm8250/lenovo/tb371fc/a650_zap.mbn		device-pil	/vendor/firmware/a650_zap.mdt
+
+# DSPs and video, from the modem partition (Android mounts it at
+# /vendor/firmware_mnt). ADSP runs audio (LPASS clocks, the codec macros and the
+# speaker path all wait for it), CDSP compute, SLPI sensors. Venus serves the
+# 7.3 iris driver too. The DT's firmware-name entries name these files.
+qcom/sm8250/lenovo/tb371fc/adsp.mbn		device-pil	/vendor/firmware_mnt/image/adsp.mdt
+qcom/sm8250/lenovo/tb371fc/cdsp.mbn		device-pil	/vendor/firmware_mnt/image/cdsp.mdt
+qcom/sm8250/lenovo/tb371fc/slpi.mbn		device-pil	/vendor/firmware_mnt/image/slpi.mdt
+qcom/sm8250/lenovo/tb371fc/venus.mbn		device-pil	/vendor/firmware_mnt/image/venus.mdt
 
 # Touch (Novatek NT36523), one file per panel vendor (BOE, Tianma).
 lenovo/tb371fc/novatek_ts_fw_boe_6.bin		device	/vendor/firmware/novatek_ts_fw_boe_6.bin
 lenovo/tb371fc/novatek_ts_tm_fw_6.bin		device	/vendor/firmware/novatek_ts_tm_fw_6.bin
+
+# Speaker amplifiers (4 x TFA9894): the tuning container for this unit's
+# speaker build. {SPEAKER} is QS or YC, read from TLMM 71 (high: QS) by
+# extract-firmware.sh, or given as SPEAKER=. The DT's firmware-name names it.
+lenovo/tb371fc/tfa98xx.cnt			device	/vendor/firmware/tfa98xx_{SPEAKER}.cnt
 
 # Wi-Fi and Bluetooth (QCA6390), and the wireless regulatory database.
 ath11k/QCA6390/hw2.0/amss.bin			linux-firmware
