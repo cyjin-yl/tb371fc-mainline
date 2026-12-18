@@ -117,3 +117,8 @@ The config is r51's, put through `olddefconfig`. Three settings differ from it:
 - `LOCALVERSION=-tb371fc`;
 - `IPV6=y` (7.3 made it boolean);
 - `VIDEO_QCOM_IRIS=m`.
+
+The 7.3 config also switches off every SoC platform except `ARCH_QCOM`. That is 41 `ARCH_*` symbols: Apple, Rockchip, Tegra, Renesas and the rest. r51 inherited them from the arm64 defconfig.
+- Their drivers can never bind on the tablet.
+- They made up roughly half of the build's objects.
+- The tablet's own drivers are unaffected: generic subsystems do not depend on the platform symbols.
