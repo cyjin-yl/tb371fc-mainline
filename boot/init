@@ -71,10 +71,13 @@ say "TB371FC-R38B $(cat /run/usb.log)"
 # draws through KMS (tb-bootmenu src/drm.rs). Wi-Fi waits for a Linux choice.
 # Open: whether a vendor kernel started with kexec copes with a display msm
 # already drove.
+# modprobe resolves each module's dependencies from modules.dep, so a kernel
+# that moves helpers into new modules (7.3: drm_gpuvm, the DSC/DP helpers) still
+# loads; insmod by name is only the fallback.
 load_display_bg() {
 [ -e /run/display.started ] && return 0
 touch /run/display.started
-( cd /lib/modules; for m in qcom-refgen-regulator drm_panel_orientation_quirks drm drm_kms_helper drm_display_helper drm_dp_aux_bus drm_exec gpu-sched mdt_loader aux-bridge aux-hpd-bridge tb371fc-ktz8866 panel-novatek-nt36523 msm; do insmod $(find . -name $m.ko) 2>/dev/null; done; sleep 4; say "TB371FC-R38B EARLY DISPLAY PRIME BEGIN"; echo 4 > /sys/class/graphics/fb0/blank; z=$?; sleep 2; echo 0 > /sys/class/graphics/fb0/blank; w=$?; say "TB371FC-R38B EARLY DISPLAY PRIME END off=$z on=$w"; sleep 1; insmod $(find . -name nt36523_ts.ko); echo "TB371FC-R38B display+touch modules loaded" > /dev/kmsg; touch /run/display.done ) &
+( cd /lib/modules; for m in qcom-refgen-regulator drm_panel_orientation_quirks drm drm_kms_helper drm_display_helper drm_dp_aux_bus drm_exec gpu-sched mdt_loader aux-bridge aux-hpd-bridge tb371fc-ktz8866 panel-novatek-nt36523 msm; do modprobe $m 2>/dev/null || insmod $(find . -name $m.ko) 2>/dev/null; done; sleep 4; say "TB371FC-R38B EARLY DISPLAY PRIME BEGIN"; echo 4 > /sys/class/graphics/fb0/blank; z=$?; sleep 2; echo 0 > /sys/class/graphics/fb0/blank; w=$?; say "TB371FC-R38B EARLY DISPLAY PRIME END off=$z on=$w"; sleep 1; modprobe nt36523_ts 2>/dev/null || insmod $(find . -name nt36523_ts.ko); echo "TB371FC-R38B display+touch modules loaded" > /dev/kmsg; touch /run/display.done ) &
 }
 load_modules_bg() {
 [ -e /run/modules.started ] && return 0
