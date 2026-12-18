@@ -16,7 +16,7 @@ The 6.12 kernel the device runs (r51) is built from a prepared tree: vanilla 6.1
 
 ## Result on 7.3.9
 
-The series is two commits on top of v7.3.9. They go into `patches/tb371fc/` once the first build passes.
+The series is two patches on top of v7.3.9, in [`patches/tb371fc/`](../patches/tb371fc/). The fixups found by the static checks are folded in.
 
 1. `tb371fc: import the 6.12 TB371FC series onto 7.3.9`. It covers:
    - every new driver file;
@@ -95,7 +95,7 @@ tools/hunkcheck.py linux-6.12.114 linux-6.12.114-tb371fc linux-7.3.9 $(cat files
 
 ## Board DT
 
-[`tools/mkboard-dts.py`](../tools/mkboard-dts.py) builds `sm8250-lenovo-tb371fc.dts` from the 6.12 source DT plus each change in the device's running DT (r50). The running DT had moved on through decompiled edits. tb371fc-index `tools/dtbdiff.py` listed those changes, and each one is written as source.
+[`tools/migration/mkboard-dts.py`](../tools/migration/mkboard-dts.py) built the first `sm8250-lenovo-tb371fc.dts` from the 6.12 source DT plus each change in the device's running DT (r50). The running DT had moved on through decompiled edits. tb371fc-index `tools/dtbdiff.py` listed those changes, and each one is written as source. That was a one-time step. The DT is now part of the series (`patches/tb371fc/0002`) and is edited there; the generator is kept only as a record.
 
 Compared with r50, the new DT differs in four ways:
 

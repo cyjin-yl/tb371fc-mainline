@@ -29,11 +29,44 @@ On top of that:
 - New drivers are written in upstream form (bindings, `checkpatch`-clean, no downstream frameworks), so they can be sent upstream.
 - Device-local material is never committed: firmware, anything containing the serial number, and images built from stock partitions.
 
+## Layout
+
+| Path | What it is |
+|---|---|
+| [`KERNEL_BASE`](KERNEL_BASE) | The upstream tag the series applies to. |
+| [`patches/tb371fc/`](patches/tb371fc/) | The series: every TB371FC driver and change, then the board DT. Applies with `git am` to `KERNEL_BASE`. It needs nothing from the 6.12 repository. |
+| [`patches/npu/`](patches/npu/) | NPU clock controller. Builds, but has not yet run on hardware. Applied only with `NPU=1`. |
+| [`configs/tb371fc_defconfig`](configs/tb371fc_defconfig) | Kernel configuration (`savedefconfig` form). Only the Qualcomm platform is enabled. |
+| [`configs/cmdline.txt`](configs/cmdline.txt) | Kernel command line built into the boot image. |
+| [`boot/`](boot/) | Ramdisk contents: `init`, the late module list, and the [firmware manifest](boot/firmware.txt), which gives the source of every file. |
+| [`tools/`](tools/) | Build, ramdisk, image and porting tools. [`tools/migration/`](tools/migration/) keeps the one-shot generator of the first board DT from the 6.12 sources. The DT itself now lives in the series and is edited there. |
+| [`docs/`](docs/) | The import log (each 6.12 change and what became of it), the migration plan, and the NPU work. |
+
+## Build
+
+You need:
+- an aarch64 cross GCC and the usual kernel build dependencies;
+- a static aarch64 busybox;
+- [`tb-bootmenu`](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/toolchain.md#boot-menu);
+- linux-firmware;
+- a rooted tablet for its own vendor firmware.
+
+```sh
+git clone --depth=1 --branch $(cat KERNEL_BASE) https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux
+tools/build.sh linux out                                  # series + config + Image, modules, DTB
+tools/extract-firmware.sh /path/to/linux-firmware fw      # adb, rooted tablet; never commit fw/
+BUSYBOX=busybox BOOTMENU=tb-bootmenu FIRMWARE=fw tools/mkramdisk.sh out ramdisk.cpio.gz
+tools/mkimage.sh out ramdisk.cpio.gz tb371fc-recovery.img # under 99 MiB, for recovery_a
+```
+
+- **Flashing** goes only to `recovery_a`, following [device-testing](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/device-testing.md). That means a backup first, then a read-back with sha256.
+- **The boot menu** then starts a system from the microSD card. That system gets this build's modules and firmware read-only.
+
+Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`](tools/syncheck.sh) and [`tools/hunkcheck.py`](tools/hunkcheck.py). The reasons are in [docs/import-log.md](docs/import-log.md#static-checks-before-the-build).
+
 ## Status
 
-Repository created on 2026-12-18. The first steps are:
-
-1. Import the series.
-2. Write the board DT.
-3. Build 7.3.9.
-4. Boot it on the device through the boot menu.
+- **2026-12-18**: the series is imported onto 7.3.9 and the board DT is written.
+- **Static checks**: every imported file passes the syntax check, and nothing in the series is misplaced.
+- **Build**: the first full build with the trimmed config is running.
+- **Next**: an unattended boot test on the device, then feature parity with 6.12, then the NPU, the sensors, and CPU/GPU tuning.

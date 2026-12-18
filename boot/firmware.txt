@@ -1,0 +1,27 @@
+# Firmware in the boot ramdisk: <path under /lib/firmware> <source> [path on the tablet]
+# linux-firmware: identical to the public linux-firmware files (checked by sha256).
+# device: signed or panel-specific vendor files, read from your own tablet. Never commit them.
+
+# GPU (Adreno 650): microcode is public; the zap shader is signed for this device.
+qcom/a650_sqe.fw				linux-firmware
+qcom/a650_gmu.bin				linux-firmware
+# The DT names a650_zap.mbn. It is the .mdt header under that name; the loader
+# finds the .bNN segments next to it.
+qcom/sm8250/lenovo/tb371fc/a650_zap.mbn		device	/vendor/firmware/a650_zap.mdt
+qcom/sm8250/lenovo/tb371fc/a650_zap.mdt		device	/vendor/firmware/a650_zap.mdt
+qcom/sm8250/lenovo/tb371fc/a650_zap.b00		device	/vendor/firmware/a650_zap.b00
+qcom/sm8250/lenovo/tb371fc/a650_zap.b01		device	/vendor/firmware/a650_zap.b01
+qcom/sm8250/lenovo/tb371fc/a650_zap.b02		device	/vendor/firmware/a650_zap.b02
+
+# Touch (Novatek NT36523), one file per panel vendor (BOE, Tianma).
+lenovo/tb371fc/novatek_ts_fw_boe_6.bin		device	/vendor/firmware/novatek_ts_fw_boe_6.bin
+lenovo/tb371fc/novatek_ts_tm_fw_6.bin		device	/vendor/firmware/novatek_ts_tm_fw_6.bin
+
+# Wi-Fi and Bluetooth (QCA6390), and the wireless regulatory database.
+ath11k/QCA6390/hw2.0/amss.bin			linux-firmware
+ath11k/QCA6390/hw2.0/m3.bin			linux-firmware
+ath11k/QCA6390/hw2.0/board-2.bin		linux-firmware
+qca/htbtfw20.tlv				linux-firmware
+qca/htnv20.bin					linux-firmware
+regulatory.db					linux-firmware
+regulatory.db.p7s				linux-firmware
