@@ -1,0 +1,27 @@
+From 6c29c3573d089d2e03f0ac4042762a3fbb82e96c Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 18 Dec 2026 18:12:41 +0800
+Subject: [PATCH] Input: nt36523: make the ESD check workqueue unbound
+
+7.3 warns when a workqueue names neither WQ_PERCPU nor WQ_UNBOUND. The
+periodic ESD check has no CPU affinity to keep.
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 571ecfe18..8a28a5475 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1990,7 +1990,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 	NVT_LOG("NVT_TOUCH_ESD_PROTECT is %d\n", NVT_TOUCH_ESD_PROTECT);
+ #if NVT_TOUCH_ESD_PROTECT
+ 	INIT_DELAYED_WORK(&nvt_esd_check_work, nvt_esd_check_func);
+-	nvt_esd_check_wq = alloc_workqueue("nvt_esd_check_wq", WQ_MEM_RECLAIM, 1);
++	nvt_esd_check_wq = alloc_workqueue("nvt_esd_check_wq", WQ_MEM_RECLAIM | WQ_UNBOUND, 1);
+ 	if (!nvt_esd_check_wq) {
+ 		NVT_ERR("nvt_esd_check_wq create workqueue failed\n");
+ 		ret = -ENOMEM;
+-- 
+2.56.1
+
