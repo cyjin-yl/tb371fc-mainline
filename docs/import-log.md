@@ -115,6 +115,8 @@ With a picture on screen, 7.3 still lost Bluetooth, audio, video decode, the cha
 | Video decode | 7.3 binds `qcom-iris` to the SM8250 video block, and its firmware was a runtime symlink into the mounted modem partition (`ELOOP`) | Iris only (`VIDEO_QCOM_VENUS` off); [`0007`](../patches/tb371fc/) names one squashed `venus.mbn` |
 | Charger status | an overlay file still blacklisted `qcom_pm8150b_charger` from the first hardware test | removed from the overlay (TB371FC-6.12) |
 | 144 Hz | 7.3's new `dpu_crtc_mode_valid()` estimated the core clock from `mode->clock` (htotal-based): 501 MHz against SM8250's 460 MHz. The perf code, which sets the clock, uses `hdisplay x vtotal x fps`: 456 MHz | [`0006`](../patches/tb371fc/): `mode_valid` uses the perf code's own estimate, so the two cannot disagree |
+| Keyboard cover | `i2c_hid_of 13-0060` failed with -EINVAL. The cameras, new on 7.3, enabled both CCIs, and the SoC's default CCI state muxes both I2C buses of each. CCI1 bus 1 is GPIO107/108, and GPIO108 is the cover's wake line | [`0009`](../patches/tb371fc/): each CCI claims only the pins of bus 0 (the one with a camera); the unused buses are disabled |
+| Bluetooth (after the module order fix) | `qcom_geni_serial 998000.serial: Invalid line -19`: no `hsuart` alias, so uart6 and its serdev child never existed | [`0010`](../patches/tb371fc/): `hsuart0 = &uart6` |
 | hwrng | `QCOM_RNG` was renamed `HW_RANDOM_QCOM`, so `olddefconfig` dropped it | `HW_RANDOM_QCOM=m`. `CRYPTO_DEV_QCE` stays off: upstream marks it `BROKEN` in 7.3 |
 
 Two static checks find this class of loss before a boot:
@@ -123,7 +125,7 @@ Two static checks find this class of loss before a boot:
 DTC=out/scripts/dtc/dtc tools/compatcheck.py NEW.dtb NEW/lib/modules/REL OLD.dtb OLD/lib/modules/OLDREL
 ```
 
-[`tools/compatcheck.py`](../tools/compatcheck.py) maps every enabled DT node's `compatible` to a module alias or a built-in driver, and lists the nodes the old build drove and the new one cannot. On the first 7.3 build it reported `qcom_rng`, `qcrypto` and the two venus subnodes (iris drives the parent). On the device, `/sys/kernel/debug/devices_deferred` lists every driver waiting on a supplier, with the reason; empty is the goal.
+[`tools/compatcheck.py`](../tools/compatcheck.py) maps every enabled DT node's `compatible` to a module alias or a built-in driver, and lists the nodes the old build drove and the new one cannot. On the first 7.3 build it reported `qcom_rng`, `qcrypto` and the two venus subnodes (iris drives the parent). On the device, `/sys/kernel/debug/devices_deferred` lists every driver waiting on a supplier, with the reason; empty is the goal. It does not show a probe that failed outright: also read `dmesg | grep 'probe with driver'` and `/sys/kernel/debug/pinctrl/*/pinmux-pins` (who owns each pin).
 
 Run all three after every rebase onto a new upstream release, before the build:
 
@@ -140,7 +142,7 @@ tools/bitcheck.py linux-7.3.9 v7.3.9             # flags our patches add that sh
 Compared with r50, the new DT differs in four ways:
 
 - **7.3 upstream SoC DT changes**: PCIe global IRQ, DP stream 1 clock, the timer flags, and the venus subnodes.
-- **Two r50 debug items, not carried**: a diagnostic model string and an `hsuart0` alias.
+- **One r50 debug item, not carried**: a diagnostic model string. The `hsuart0` alias was first dropped as a second one; that was wrong. `qcom_geni_serial` numbers every non-console UART from it, and without it the Bluetooth UART never registers. [`0010`](../patches/tb371fc/) restores it.
 - **Restored PON restart reasons**: 7.3's `pm8150.dtsi` no longer sets them. The stock ABL needs them for `reboot recovery` and `reboot bootloader`.
 - **The cleaned-up pin states for the camera MCLK**, which merge with the upstream nodes of the same name.
 
