@@ -84,6 +84,11 @@ The first run on this import:
 | `syncheck.sh` | 32 | 18 failing files from 7 root causes. Two misplaced `drm_panel` hunks broke every user of `drm_panel.h`. |
 | `hunkcheck.py` | 47 | 3 misplaced code blocks (`dpu_crtc`, `dpu_encoder` ×2) and a redundant `dpu_rm` hunk. Every MISSING line was read and is an intentional 7.3 adaptation (listed above). |
 
+The first full build still found one more: `dpu_6_0_sm8250.h`. The series copies the SM8250 display catalog into `dpu_tb371fc_cfg`. On 7.3 that copy no longer matched the struct (one `vbif` pointer, `dpu_cdm_5_x`), and `patch` had put it inside the upstream table.
+- **Why syncheck missed it:** no file the series edits includes that header; only upstream's `dpu_hw_catalog.c` does.
+- **Check change:** `syncheck.sh` now also compiles every `.c` file that includes a header the series touches. With that, the import is 81 files.
+- **Code change:** the board table is now built from 7.3's own `dpu_sm8250_cfg` with only `.caps` swapped, and the upstream table is left untouched. It cannot drift from upstream again.
+
 Both now report clean: 0 failing files, and nothing misplaced except the porch-only test that was deliberately moved into `dpu_encoder_is_seamless_refresh()`.
 
 Run them after every rebase onto a new upstream release, before the build:

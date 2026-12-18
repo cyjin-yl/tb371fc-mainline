@@ -7,7 +7,7 @@
 # All errors arrive at once: one round of fixes instead of one per full build.
 # It writes no objects, so it can run beside a build.
 #
-# Usage: syncheck.sh FILES.txt        (one source path per line, relative to the tree)
+# Usage: syncheck.sh FILES.txt        (the series' .c and .h files, relative to the tree)
 # Environment, with the defaults of our workstation layout:
 #   ML     dir holding the tree and its build dir  (/tank/hot/tb371fc-work/mainline)
 #   TREE   source tree, relative to ML               (linux-7.3.9)
@@ -31,7 +31,13 @@ sed -n '1s/^savedcmd_[^ ]* := //p' "$tmpl" | sed -E \
   -e 's#/work/cache-wrapper/[^ ]+ ##' \
   -e 's# -Wp,-MMD,[^ ]+##' -e 's# -DKBUILD_BASENAME=[^ ]+##' -e 's# -DKBUILD_MODNAME=[^ ]+##' \
   -e 's# -D__KBUILD_MODNAME=[^ ]+##' -e 's# -c -o [^ ]+ [^ ]+ *$##' > syncheck.cmd
-grep '\.c$' "$LIST" | sort -u > syncheck.list
+# the series' .c files, plus every .c that includes a header the series touches:
+# a header change breaks the files that include it, even ones the series never edits
+{ grep '\.c$' "$LIST"
+  for h in $(grep '\.h$' "$LIST" | grep -v '^include/'); do
+    grep -rlE "#include [<\"]([^>\"]*/)?$(basename "$h")[>\"]" "$TREE/$(echo "$h" | cut -d/ -f1-4)" \
+      --include='*.c' 2>/dev/null | sed "s#^$TREE/##"
+  done; } | sort -u > syncheck.list
 cat > syncheck-one.sh <<ONE
 #!/bin/sh
 # one file, inside the build container, in the build dir
@@ -39,7 +45,7 @@ f=\$1; b=\$(basename \$f .c); d=\$(dirname \$f); X=
 # directories whose Makefile adds include paths (ccflags-y) need them here too
 case \$f in drivers/gpu/drm/msm/*)
   S=/ml/$TREE/drivers/gpu/drm/msm
-  X="-I\$S -I/ml/syncheck.gen -I\$S/disp/dpu1 -I\$S/dsi -I\$S/dp";; esac
+  X="-I\$S -I/ml/syncheck.gen -I\$S/disp/dpu1 -I\$S/dsi -I\$S/dp -I\$S/adreno";; esac
 eval "\$(cat /ml/syncheck.cmd) -fsyntax-only -DMODULE -DKBUILD_BASENAME='\"\$b\"' -DKBUILD_MODNAME='\"\$b\"' -I/ml/$TREE/\$d -I\$d \$X /ml/$TREE/\$f" > /ml/syncheck.out/\$b.log 2>&1
 echo "\$? \$f"
 ONE
@@ -48,7 +54,7 @@ ONE
 mkdir -p syncheck.gen syncheck.out
 R=$TREE/drivers/gpu/drm/msm/registers
 if [ -d "$R" ]; then
-  for x in $R/display/*.xml $R/adreno/adreno_common.xml $R/adreno/adreno_pm4.xml; do
+  for x in $R/display/*.xml $R/adreno/*.xml; do
     python3 $R/gen_header.py --no-validate --rnn $R --xml $x c-defines > syncheck.gen/$(basename $x).h 2>/dev/null
   done
 fi
