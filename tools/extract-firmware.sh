@@ -11,6 +11,9 @@
 # partition at /vendor/firmware_mnt), which needs
 # root (Magisk) on Android. They are signed vendor blobs: never commit or publish them.
 # The list of files and where each comes from is boot/firmware.txt.
+#
+# It also writes DEST.bd-address, this tablet's Bluetooth address as Android
+# shows it; pass it to mkimage.sh as BDADDR=. Device-local: never commit it.
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
 LF=$(realpath "${1:?usage: extract-firmware.sh LINUX_FIRMWARE DEST}")
@@ -55,3 +58,10 @@ grep -vE '^\s*(#|$)' "$R/boot/firmware.txt" | sed "s/{SPEAKER}/$SPEAKER/" | whil
 	esac
 	echo "$src	$path"
 done
+# The factory Bluetooth address (Settings > About > Status), for the DT's local-bd-address.
+a=$($ADB exec-out "su -c 'settings get secure bluetooth_address'" | tr -d '\r\n')
+if printf '%s' "$a" | grep -Eq '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$'; then
+	(umask 077; printf '%s\n' "$a" > "$DEST.bd-address"); echo "device	$DEST.bd-address"
+else
+	echo "no Bluetooth address from Android (turn Bluetooth on once); BDADDR stays unset"
+fi
