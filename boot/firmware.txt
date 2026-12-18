@@ -31,11 +31,12 @@ lenovo/tb371fc/novatek_ts_tm_fw_6.bin		device	/vendor/firmware/novatek_ts_tm_fw_
 # extract-firmware.sh, or given as SPEAKER=. The DT's firmware-name names it.
 lenovo/tb371fc/tfa98xx.cnt			device	/vendor/firmware/tfa98xx_{SPEAKER}.cnt
 
-# Wi-Fi and Bluetooth (QCA6390), and the wireless regulatory database.
+# Wi-Fi and Bluetooth (QCA6390). The upstream board-2.bin already carries this
+# board's calibration (identical to what the tablet's own build used).
+# The regulatory database is not here: it left linux-firmware for wireless-regdb,
+# every distribution ships it, and cfg80211 (a module) reads it from the root fs.
 ath11k/QCA6390/hw2.0/amss.bin			linux-firmware
 ath11k/QCA6390/hw2.0/m3.bin			linux-firmware
 ath11k/QCA6390/hw2.0/board-2.bin		linux-firmware
 qca/htbtfw20.tlv				linux-firmware
 qca/htnv20.bin					linux-firmware
-regulatory.db					linux-firmware
-regulatory.db.p7s				linux-firmware
