@@ -59,6 +59,7 @@ usb_up() {
 	ln -s $g/functions/acm.GS0 $g/configs/c.1/ 2>/dev/null
 	# GS1 carries only the kernel console (console=ttyGS1): a hang's RCU stall
 	# and lockup reports reach the host live, apart from the shell on GS0.
+	echo 1 > $g/functions/acm.GS1/console 2>/dev/null   # u_serial attaches a console only on request
 	ln -s $g/functions/acm.GS1 $g/configs/c.1/ 2>/dev/null
 	echo "$udc" > $g/UDC
 }
