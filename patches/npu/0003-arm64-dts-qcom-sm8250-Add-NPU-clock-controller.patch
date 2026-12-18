@@ -1,0 +1,56 @@
+From d4a6d7c8ce26b767d4b244a4c59a65095ed281b8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:36:26 +0000
+Subject: [PATCH 3/3] arm64: dts: qcom: sm8250: Add NPU clock controller
+
+Add the NPU clock controller node. The register regions are those of the
+downstream kona npucc node (cc at 0x9980000, qdsp6ss at 0x9800000,
+qdsp6ss_pll at 0x9810000). The GCC inputs are those used by the
+downstream driver and the npu_core_gdsc node.
+
+The downstream vdd_cx-supply becomes the CX power domain with a low SVS
+floor, as for the other SM8250 multimedia clock controllers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ arch/arm64/boot/dts/qcom/sm8250.dtsi | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index 90f8b0916..7cbc58d54 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -4173,6 +4173,29 @@ gem_noc: interconnect@9100000 {
+ 			qcom,bcm-voters = <&apps_bcm_voter>;
+ 		};
+ 
++		npucc: clock-controller@9980000 {
++			compatible = "qcom,sm8250-npucc";
++			reg = <0 0x09980000 0 0x10000>,
++			      <0 0x09800000 0 0x10000>,
++			      <0 0x09810000 0 0x10000>;
++			reg-names = "cc", "qdsp6ss", "qdsp6ss_pll";
++			clocks = <&rpmhcc RPMH_CXO_CLK>,
++				 <&rpmhcc RPMH_CXO_CLK_A>,
++				 <&gcc GCC_NPU_GPLL0_CLK_SRC>,
++				 <&gcc GCC_NPU_GPLL0_DIV_CLK_SRC>,
++				 <&gcc GCC_NPU_CFG_AHB_CLK>;
++			clock-names = "bi_tcxo",
++				      "bi_tcxo_ao",
++				      "gpll0",
++				      "gpll0_div",
++				      "iface";
++			power-domains = <&rpmhpd RPMHPD_CX>;
++			required-opps = <&rpmhpd_opp_low_svs>;
++			#clock-cells = <1>;
++			#reset-cells = <1>;
++			#power-domain-cells = <1>;
++		};
++
+ 		npu_noc: interconnect@9990000 {
+ 			compatible = "qcom,sm8250-npu-noc";
+ 			reg = <0 0x09990000 0 0x1600>;
+-- 
+2.43.0
+

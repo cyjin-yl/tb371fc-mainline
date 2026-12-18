@@ -1,0 +1,1291 @@
+From 3e7457dc8efd8a334a7b882366784d1abac3453b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 02:35:49 +0000
+Subject: [PATCH 2/3] clk: qcom: Add NPU clock controller driver for SM8250
+
+Add a driver for the NPU clock controller on SM8250. It is a port of the
+downstream npucc-kona driver (LineageOS android_kernel_xiaomi_sm8250,
+lineage-22.2) to the mainline clk-alpha-pll, clk-rcg2, clk-branch and
+gdsc helpers:
+
+- PLL0 and PLL1 (Lucid) with their even outputs, plus the CRC /2 divider
+  that feeds the CAL_HM clock domains;
+- the CAL_HM0/1, core, LMH and XO RCGs and 32 branches;
+- the NPU core GDSC (0x1004, with retention, as the downstream
+  npu_core_gdsc node describes it) and seven resets;
+- the NPU DSP core RCG and the NPU Q6SS PLL, which live in two QDSP6SS
+  register regions. They are registered on separate regmaps and served
+  by a second clock provider on the same node.
+
+Changes from downstream:
+
+- The per-clock vdd_cx voltage voting (clk_vdd_class with rate_max tables
+  for VDD_MIN..VDD_HIGH) is dropped, because mainline has no such
+  framework. The controller sits on CX through power-domains and
+  required-opps, like the other SM8250 controllers. CX performance votes
+  for a rate belong to the consumer's OPP table (required-opps per NPU
+  power level).
+- Only the kona v2 CAL_HM frequency table is kept. Shipping SM8250 parts
+  are v2 or later, and v1 was the only reason for the runtime fixup.
+- The downstream "dependent" RCG ops are replaced. They reprogrammed
+  CAL_HM1 in lockstep whenever CAL_HM0 changed rate. In this driver,
+  CAL_HM1 is a separate shared RCG that takes the CRC divider with a
+  divider of 1 and does not set its parent's rate. It therefore follows
+  PLL0, whose rate CAL_HM0 owns. The CAL_HM1 branches are parented to the
+  CAL_HM1 RCG, as the register layout suggests (RCG 0x1140, CBCR 0x1150,
+  BCR 0x1130), instead of to CAL_HM0 as downstream does.
+- enable_safe_config becomes clk_rcg2_shared_ops, and HW_CLK_CTRL_MODE
+  becomes hw_clk_ctrl.
+- The CRC register writes, which downstream did through the custom_reg
+  PLL hooks, are done in clk_regs_configure.
+- NPU_CC_XO_CLK (CLK_IS_CRITICAL downstream) is enabled at probe and not
+  registered.
+- Parents that are not modelled anywhere are dropped: the test source,
+  qdss_qmp_clk, npu_llm_temp_clk, npu_s2p_clk, gcc_npu_noc_axi_clk and
+  gcc_npu_noc_dma_clk. The branches that used them are registered without
+  a parent.
+- GCC_NPU_CFG_AHB_CLK, which downstream attached to the GDSC regulator,
+  is the "iface" clock and stays enabled while the driver is bound. The
+  GDSC code accesses the registers without resuming the controller.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/clk/qcom/Kconfig        |   11 +
+ drivers/clk/qcom/Makefile       |    1 +
+ drivers/clk/qcom/npucc-sm8250.c | 1189 +++++++++++++++++++++++++++++++
+ 3 files changed, 1201 insertions(+)
+ create mode 100644 drivers/clk/qcom/npucc-sm8250.c
+
+diff --git a/drivers/clk/qcom/Kconfig b/drivers/clk/qcom/Kconfig
+index 283cca5ac..10a8cc274 100644
+--- a/drivers/clk/qcom/Kconfig
++++ b/drivers/clk/qcom/Kconfig
+@@ -1872,6 +1872,17 @@ config SM_LPASSCC_6115
+ 	  Say Y if you want to toggle LPASS-adjacent resets within
+ 	  this clock controller to reset the LPASS subsystem.
+ 
++config SM_NPUCC_8250
++	tristate "SM8250 NPU Clock Controller"
++	depends on ARM64 || COMPILE_TEST
++	select SM_GCC_8250
++	select QCOM_GDSC
++	help
++	  Support for the NPU clock controller on SM8250 devices.
++	  It provides the clocks, resets and the core power domain of the
++	  NPU (neural processing unit), and the core clock of its DSP.
++	  Say Y or M if you want to use the NPU.
++
+ config SM_TCSRCC_8550
+ 	tristate "SM8550 TCSR Clock Controller"
+ 	depends on ARM64 || COMPILE_TEST
+diff --git a/drivers/clk/qcom/Makefile b/drivers/clk/qcom/Makefile
+index daf25d583..6c41a558e 100644
+--- a/drivers/clk/qcom/Makefile
++++ b/drivers/clk/qcom/Makefile
+@@ -205,6 +205,7 @@ obj-$(CONFIG_SM_GPUCC_8650) += gpucc-sm8650.o
+ obj-$(CONFIG_SM_GPUCC_8750) += gpucc-sm8750.o gxclkctl-kaanapali.o
+ obj-$(CONFIG_SM_GPUCC_MILOS) += gpucc-milos.o gxclkctl-kaanapali.o
+ obj-$(CONFIG_SM_LPASSCC_6115) += lpasscc-sm6115.o
++obj-$(CONFIG_SM_NPUCC_8250) += npucc-sm8250.o
+ obj-$(CONFIG_SM_TCSRCC_8550) += tcsrcc-sm8550.o
+ obj-$(CONFIG_SM_TCSRCC_8650) += tcsrcc-sm8650.o
+ obj-$(CONFIG_SM_TCSRCC_8750) += tcsrcc-sm8750.o
+diff --git a/drivers/clk/qcom/npucc-sm8250.c b/drivers/clk/qcom/npucc-sm8250.c
+new file mode 100644
+index 000000000..a1bc25f33
+--- /dev/null
++++ b/drivers/clk/qcom/npucc-sm8250.c
+@@ -0,0 +1,1189 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
++ */
++
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++
++#include <dt-bindings/clock/qcom,sm8250-npucc.h>
++
++#include "clk-alpha-pll.h"
++#include "clk-branch.h"
++#include "clk-rcg.h"
++#include "clk-regmap.h"
++#include "common.h"
++#include "gdsc.h"
++#include "reset.h"
++
++/* Need to match the order of clocks in DT binding */
++enum {
++	DT_BI_TCXO,
++	DT_BI_TCXO_AO,
++	DT_GCC_NPU_GPLL0,
++	DT_GCC_NPU_GPLL0_DIV,
++	DT_IFACE,
++};
++
++enum {
++	P_BI_TCXO,
++	P_GCC_NPU_GPLL0_CLK,
++	P_GCC_NPU_GPLL0_DIV_CLK,
++	P_NPU_CC_CRC_DIV,
++	P_NPU_CC_PLL0_OUT_EVEN,
++	P_NPU_CC_PLL1_OUT_EVEN,
++	P_NPU_Q6SS_PLL_OUT_MAIN,
++};
++
++/* CRC (clock ramp controller) settings for the two CAL_HM clock domains */
++#define NPU_CC_HM0_CRC_SID_FSM_CTRL	0x11a0
++#define NPU_CC_HM0_CRC_MND_CFG		0x11a4
++#define NPU_CC_HM1_CRC_SID_FSM_CTRL	0x11b0
++#define NPU_CC_HM1_CRC_MND_CFG		0x11b4
++#define NPU_CC_CRC_SID_FSM_CTRL_VAL	0x800000
++#define NPU_CC_CRC_MND_CFG_VAL		0x15011
++
++static const struct pll_vco lucid_vco[] = {
++	{ 249600000, 2000000000, 0 },
++};
++
++/* 600 MHz */
++static const struct alpha_pll_config npu_cc_pll0_config = {
++	.l = 0x1f,
++	.alpha = 0x4000,
++	.config_ctl_val = 0x20485699,
++	.config_ctl_hi_val = 0x00002261,
++	.config_ctl_hi1_val = 0x329a699c,
++	.user_ctl_val = 0x00000000,
++	.user_ctl_hi_val = 0x00000805,
++	.user_ctl_hi1_val = 0x00000000,
++};
++
++static struct clk_alpha_pll npu_cc_pll0 = {
++	.offset = 0x0,
++	.config = &npu_cc_pll0_config,
++	.vco_table = lucid_vco,
++	.num_vco = ARRAY_SIZE(lucid_vco),
++	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
++	.clkr = {
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_pll0",
++			.parent_data = &(const struct clk_parent_data) {
++				.index = DT_BI_TCXO,
++			},
++			.num_parents = 1,
++			.ops = &clk_alpha_pll_lucid_ops,
++		},
++	},
++};
++
++static const struct clk_div_table post_div_table_npu_cc_pll0_out_even[] = {
++	{ 0x0, 1 },
++	{ }
++};
++
++static struct clk_alpha_pll_postdiv npu_cc_pll0_out_even = {
++	.offset = 0x0,
++	.post_div_shift = 8,
++	.post_div_table = post_div_table_npu_cc_pll0_out_even,
++	.num_post_div = ARRAY_SIZE(post_div_table_npu_cc_pll0_out_even),
++	.width = 4,
++	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_pll0_out_even",
++		.parent_hws = (const struct clk_hw*[]) {
++			&npu_cc_pll0.clkr.hw,
++		},
++		.num_parents = 1,
++		.flags = CLK_SET_RATE_PARENT,
++		.ops = &clk_alpha_pll_postdiv_lucid_ops,
++	},
++};
++
++/* 1500 MHz */
++static const struct alpha_pll_config npu_cc_pll1_config = {
++	.l = 0x4e,
++	.alpha = 0x2000,
++	.config_ctl_val = 0x20485699,
++	.config_ctl_hi_val = 0x00002261,
++	.config_ctl_hi1_val = 0x329a699c,
++	.user_ctl_val = 0x00000000,
++	.user_ctl_hi_val = 0x00000805,
++	.user_ctl_hi1_val = 0x00000000,
++};
++
++static struct clk_alpha_pll npu_cc_pll1 = {
++	.offset = 0x400,
++	.config = &npu_cc_pll1_config,
++	.vco_table = lucid_vco,
++	.num_vco = ARRAY_SIZE(lucid_vco),
++	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
++	.clkr = {
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_pll1",
++			.parent_data = &(const struct clk_parent_data) {
++				.index = DT_BI_TCXO,
++			},
++			.num_parents = 1,
++			.ops = &clk_alpha_pll_lucid_ops,
++		},
++	},
++};
++
++static const struct clk_div_table post_div_table_npu_cc_pll1_out_even[] = {
++	{ 0x0, 1 },
++	{ }
++};
++
++static struct clk_alpha_pll_postdiv npu_cc_pll1_out_even = {
++	.offset = 0x400,
++	.post_div_shift = 8,
++	.post_div_table = post_div_table_npu_cc_pll1_out_even,
++	.num_post_div = ARRAY_SIZE(post_div_table_npu_cc_pll1_out_even),
++	.width = 4,
++	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_pll1_out_even",
++		.parent_hws = (const struct clk_hw*[]) {
++			&npu_cc_pll1.clkr.hw,
++		},
++		.num_parents = 1,
++		.flags = CLK_SET_RATE_PARENT,
++		.ops = &clk_alpha_pll_postdiv_lucid_ops,
++	},
++};
++
++/* 300 MHz, in the NPU QDSP6SS PLL register space */
++static const struct alpha_pll_config npu_q6ss_pll_config = {
++	.l = 0xf,
++	.alpha = 0xa000,
++	.config_ctl_val = 0x20485699,
++	.config_ctl_hi_val = 0x00002261,
++	.config_ctl_hi1_val = 0x329a699c,
++	.user_ctl_val = 0x00000000,
++	.user_ctl_hi_val = 0x00000805,
++	.user_ctl_hi1_val = 0x00000000,
++};
++
++static struct clk_alpha_pll npu_q6ss_pll = {
++	.offset = 0x0,
++	.config = &npu_q6ss_pll_config,
++	.vco_table = lucid_vco,
++	.num_vco = ARRAY_SIZE(lucid_vco),
++	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_LUCID],
++	.clkr = {
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_q6ss_pll",
++			.parent_data = &(const struct clk_parent_data) {
++				.index = DT_BI_TCXO,
++			},
++			.num_parents = 1,
++			.ops = &clk_alpha_pll_lucid_ops,
++		},
++	},
++};
++
++/* The CAL_HM clock domains run at half of PLL0_OUT_EVEN */
++static struct clk_fixed_factor npu_cc_crc_div = {
++	.mult = 1,
++	.div = 2,
++	.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_crc_div",
++		.parent_hws = (const struct clk_hw*[]) {
++			&npu_cc_pll0_out_even.clkr.hw,
++		},
++		.num_parents = 1,
++		.flags = CLK_SET_RATE_PARENT,
++		.ops = &clk_fixed_factor_ops,
++	},
++};
++
++static const struct parent_map npu_cc_parent_map_0[] = {
++	{ P_BI_TCXO, 0 },
++	{ P_NPU_CC_PLL1_OUT_EVEN, 1 },
++	{ P_NPU_CC_PLL0_OUT_EVEN, 2 },
++	{ P_GCC_NPU_GPLL0_CLK, 4 },
++	{ P_GCC_NPU_GPLL0_DIV_CLK, 5 },
++};
++
++static const struct clk_parent_data npu_cc_parent_data_0[] = {
++	{ .index = DT_BI_TCXO },
++	{ .hw = &npu_cc_pll1_out_even.clkr.hw },
++	{ .hw = &npu_cc_pll0_out_even.clkr.hw },
++	{ .index = DT_GCC_NPU_GPLL0 },
++	{ .index = DT_GCC_NPU_GPLL0_DIV },
++};
++
++static const struct parent_map npu_cc_parent_map_0_crc[] = {
++	{ P_BI_TCXO, 0 },
++	{ P_NPU_CC_PLL1_OUT_EVEN, 1 },
++	{ P_NPU_CC_CRC_DIV, 2 },
++	{ P_GCC_NPU_GPLL0_CLK, 4 },
++	{ P_GCC_NPU_GPLL0_DIV_CLK, 5 },
++};
++
++static const struct clk_parent_data npu_cc_parent_data_0_crc[] = {
++	{ .index = DT_BI_TCXO },
++	{ .hw = &npu_cc_pll1_out_even.clkr.hw },
++	{ .hw = &npu_cc_crc_div.hw },
++	{ .index = DT_GCC_NPU_GPLL0 },
++	{ .index = DT_GCC_NPU_GPLL0_DIV },
++};
++
++static const struct parent_map npu_cc_parent_map_1[] = {
++	{ P_BI_TCXO, 0 },
++};
++
++static const struct clk_parent_data npu_cc_parent_data_1_ao[] = {
++	{ .index = DT_BI_TCXO_AO },
++};
++
++static const struct parent_map npu_cc_parent_map_2[] = {
++	{ P_BI_TCXO, 0 },
++	{ P_NPU_Q6SS_PLL_OUT_MAIN, 2 },
++};
++
++static const struct clk_parent_data npu_cc_parent_data_2[] = {
++	{ .index = DT_BI_TCXO },
++	{ .hw = &npu_q6ss_pll.clkr.hw },
++};
++
++static const struct freq_tbl ftbl_npu_cc_cal_hm0_clk_src[] = {
++	F(300000000, P_NPU_CC_CRC_DIV, 1, 0, 0),
++	F(406000000, P_NPU_CC_CRC_DIV, 1, 0, 0),
++	F(533000000, P_NPU_CC_CRC_DIV, 1, 0, 0),
++	F(730000000, P_NPU_CC_CRC_DIV, 1, 0, 0),
++	F(920000000, P_NPU_CC_CRC_DIV, 1, 0, 0),
++	F(1000000000, P_NPU_CC_CRC_DIV, 1, 0, 0),
++	{ }
++};
++
++/*
++ * CAL_HM0 owns the rate of PLL0, which is slewed to reach each frequency.
++ * CAL_HM1 is fed from the same CRC divider with a divider of 1, so once it
++ * is configured it follows PLL0 and runs at the CAL_HM0 rate. It does not
++ * propagate rate requests to the PLL: a rate request on it resolves to the
++ * current CAL_HM0 rate and only selects the CRC divider as its source.
++ */
++static struct clk_rcg2 npu_cc_cal_hm0_clk_src = {
++	.cmd_rcgr = 0x1100,
++	.mnd_width = 0,
++	.hid_width = 5,
++	.parent_map = npu_cc_parent_map_0_crc,
++	.freq_tbl = ftbl_npu_cc_cal_hm0_clk_src,
++	.hw_clk_ctrl = true,
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_cal_hm0_clk_src",
++		.parent_data = npu_cc_parent_data_0_crc,
++		.num_parents = ARRAY_SIZE(npu_cc_parent_data_0_crc),
++		.flags = CLK_SET_RATE_PARENT,
++		.ops = &clk_rcg2_shared_ops,
++	},
++};
++
++static struct clk_rcg2 npu_cc_cal_hm1_clk_src = {
++	.cmd_rcgr = 0x1140,
++	.mnd_width = 0,
++	.hid_width = 5,
++	.parent_map = npu_cc_parent_map_0_crc,
++	.freq_tbl = ftbl_npu_cc_cal_hm0_clk_src,
++	.hw_clk_ctrl = true,
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_cal_hm1_clk_src",
++		.parent_data = npu_cc_parent_data_0_crc,
++		.num_parents = ARRAY_SIZE(npu_cc_parent_data_0_crc),
++		.ops = &clk_rcg2_shared_ops,
++	},
++};
++
++static const struct freq_tbl ftbl_npu_cc_core_clk_src[] = {
++	F(100000000, P_GCC_NPU_GPLL0_DIV_CLK, 3, 0, 0),
++	F(200000000, P_GCC_NPU_GPLL0_CLK, 3, 0, 0),
++	F(333333333, P_NPU_CC_PLL1_OUT_EVEN, 4.5, 0, 0),
++	F(428571429, P_NPU_CC_PLL1_OUT_EVEN, 3.5, 0, 0),
++	F(500000000, P_NPU_CC_PLL1_OUT_EVEN, 3, 0, 0),
++	{ }
++};
++
++static struct clk_rcg2 npu_cc_core_clk_src = {
++	.cmd_rcgr = 0x1010,
++	.mnd_width = 0,
++	.hid_width = 5,
++	.parent_map = npu_cc_parent_map_0,
++	.freq_tbl = ftbl_npu_cc_core_clk_src,
++	.hw_clk_ctrl = true,
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_core_clk_src",
++		.parent_data = npu_cc_parent_data_0,
++		.num_parents = ARRAY_SIZE(npu_cc_parent_data_0),
++		.ops = &clk_rcg2_shared_ops,
++	},
++};
++
++static const struct freq_tbl ftbl_npu_cc_lmh_clk_src[] = {
++	F(100000000, P_GCC_NPU_GPLL0_DIV_CLK, 3, 0, 0),
++	F(200000000, P_GCC_NPU_GPLL0_CLK, 3, 0, 0),
++	F(214285714, P_NPU_CC_PLL1_OUT_EVEN, 7, 0, 0),
++	F(300000000, P_NPU_CC_PLL1_OUT_EVEN, 5, 0, 0),
++	{ }
++};
++
++static struct clk_rcg2 npu_cc_lmh_clk_src = {
++	.cmd_rcgr = 0x1060,
++	.mnd_width = 0,
++	.hid_width = 5,
++	.parent_map = npu_cc_parent_map_0,
++	.freq_tbl = ftbl_npu_cc_lmh_clk_src,
++	.hw_clk_ctrl = true,
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_lmh_clk_src",
++		.parent_data = npu_cc_parent_data_0,
++		.num_parents = ARRAY_SIZE(npu_cc_parent_data_0),
++		.ops = &clk_rcg2_shared_ops,
++	},
++};
++
++static const struct freq_tbl ftbl_npu_cc_xo_clk_src[] = {
++	F(19200000, P_BI_TCXO, 1, 0, 0),
++	{ }
++};
++
++static struct clk_rcg2 npu_cc_xo_clk_src = {
++	.cmd_rcgr = 0x1400,
++	.mnd_width = 0,
++	.hid_width = 5,
++	.parent_map = npu_cc_parent_map_1,
++	.freq_tbl = ftbl_npu_cc_xo_clk_src,
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_cc_xo_clk_src",
++		.parent_data = npu_cc_parent_data_1_ao,
++		.num_parents = ARRAY_SIZE(npu_cc_parent_data_1_ao),
++		.ops = &clk_rcg2_ops,
++	},
++};
++
++/* In the NPU QDSP6SS register space */
++static const struct freq_tbl ftbl_npu_dsp_core_clk_src[] = {
++	F(300000000, P_NPU_Q6SS_PLL_OUT_MAIN, 1, 0, 0),
++	F(400000000, P_NPU_Q6SS_PLL_OUT_MAIN, 1, 0, 0),
++	F(500000000, P_NPU_Q6SS_PLL_OUT_MAIN, 1, 0, 0),
++	F(660000000, P_NPU_Q6SS_PLL_OUT_MAIN, 1, 0, 0),
++	F(800000000, P_NPU_Q6SS_PLL_OUT_MAIN, 1, 0, 0),
++	{ }
++};
++
++static struct clk_rcg2 npu_dsp_core_clk_src = {
++	.cmd_rcgr = 0x28,
++	.mnd_width = 0,
++	.hid_width = 5,
++	.parent_map = npu_cc_parent_map_2,
++	.freq_tbl = ftbl_npu_dsp_core_clk_src,
++	.hw_clk_ctrl = true,
++	.clkr.hw.init = &(const struct clk_init_data) {
++		.name = "npu_dsp_core_clk_src",
++		.parent_data = npu_cc_parent_data_2,
++		.num_parents = ARRAY_SIZE(npu_cc_parent_data_2),
++		.flags = CLK_SET_RATE_PARENT,
++		.ops = &clk_rcg2_shared_ops,
++	},
++};
++
++static struct clk_branch npu_cc_atb_clk = {
++	.halt_reg = 0x10d0,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10d0,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_atb_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_bto_core_clk = {
++	.halt_reg = 0x10dc,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10dc,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_bto_core_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_xo_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_bwmon_clk = {
++	.halt_reg = 0x10d8,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10d8,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_bwmon_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_xo_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm0_cdc_clk = {
++	.halt_reg = 0x1098,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1098,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm0_cdc_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm0_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm0_clk = {
++	.halt_reg = 0x1110,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1110,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm0_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm0_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm0_dpm_ip_clk = {
++	.halt_reg = 0x109c,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x109c,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm0_dpm_ip_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm0_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm0_perf_cnt_clk = {
++	.halt_reg = 0x10a0,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10a0,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm0_perf_cnt_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm0_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm1_cdc_clk = {
++	.halt_reg = 0x10a4,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10a4,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm1_cdc_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm1_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm1_clk = {
++	.halt_reg = 0x1150,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1150,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm1_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm1_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm1_dpm_ip_clk = {
++	.halt_reg = 0x10a8,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10a8,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm1_dpm_ip_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm1_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_cal_hm1_perf_cnt_clk = {
++	.halt_reg = 0x10ac,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10ac,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_cal_hm1_perf_cnt_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_cal_hm1_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_core_clk = {
++	.halt_reg = 0x1030,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1030,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_core_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_core_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dl_dpm_clk = {
++	.halt_reg = 0x1238,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1238,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dl_dpm_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_lmh_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dl_llm_clk = {
++	.halt_reg = 0x1234,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1234,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dl_llm_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_lmh_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dpm_clk = {
++	.halt_reg = 0x107c,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x107c,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dpm_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_lmh_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dpm_temp_clk = {
++	.halt_reg = 0x10c4,
++	.halt_check = BRANCH_HALT_DELAY,
++	.clkr = {
++		.enable_reg = 0x10c4,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dpm_temp_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dpm_xo_clk = {
++	.halt_reg = 0x1094,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1094,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dpm_xo_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_xo_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dsp_ahbm_clk = {
++	.halt_reg = 0x1214,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1214,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dsp_ahbm_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_core_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dsp_ahbs_clk = {
++	.halt_reg = 0x1210,
++	.halt_check = BRANCH_HALT_VOTED,
++	.clkr = {
++		.enable_reg = 0x1210,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dsp_ahbs_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_core_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dsp_axi_clk = {
++	.halt_reg = 0x121c,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x121c,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dsp_axi_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dsp_bwmon_ahb_clk = {
++	.halt_reg = 0x1218,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1218,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dsp_bwmon_ahb_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_core_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_dsp_bwmon_clk = {
++	.halt_reg = 0x1224,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1224,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_dsp_bwmon_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_xo_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_isense_clk = {
++	.halt_reg = 0x1078,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1078,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_isense_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_lmh_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_llm_clk = {
++	.halt_reg = 0x1074,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1074,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_llm_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_lmh_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_llm_curr_clk = {
++	.halt_reg = 0x10d4,
++	.halt_check = BRANCH_HALT_DELAY,
++	.clkr = {
++		.enable_reg = 0x10d4,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_llm_curr_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_llm_temp_clk = {
++	.halt_reg = 0x10c8,
++	.halt_check = BRANCH_HALT_DELAY,
++	.clkr = {
++		.enable_reg = 0x10c8,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_llm_temp_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_llm_xo_clk = {
++	.halt_reg = 0x1090,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x1090,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_llm_xo_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_xo_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_noc_ahb_clk = {
++	.halt_reg = 0x10c0,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10c0,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_noc_ahb_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_noc_axi_clk = {
++	.halt_reg = 0x10b8,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10b8,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_noc_axi_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_noc_dma_clk = {
++	.halt_reg = 0x10b0,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10b0,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_noc_dma_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_rsc_xo_clk = {
++	.halt_reg = 0x10e0,
++	.halt_check = BRANCH_HALT,
++	.clkr = {
++		.enable_reg = 0x10e0,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_rsc_xo_clk",
++			.parent_hws = (const struct clk_hw*[]) {
++				&npu_cc_xo_clk_src.clkr.hw,
++			},
++			.num_parents = 1,
++			.flags = CLK_SET_RATE_PARENT,
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct clk_branch npu_cc_s2p_clk = {
++	.halt_reg = 0x10cc,
++	.halt_check = BRANCH_HALT_DELAY,
++	.clkr = {
++		.enable_reg = 0x10cc,
++		.enable_mask = BIT(0),
++		.hw.init = &(const struct clk_init_data) {
++			.name = "npu_cc_s2p_clk",
++			.ops = &clk_branch2_ops,
++		},
++	},
++};
++
++static struct gdsc npu_core_gdsc = {
++	.gdscr = 0x1004,
++	.pd = {
++		.name = "npu_core_gdsc",
++	},
++	.pwrsts = PWRSTS_OFF_ON,
++	.flags = RETAIN_FF_ENABLE,
++};
++
++static struct clk_regmap *npu_cc_sm8250_clocks[] = {
++	[NPU_CC_ATB_CLK] = &npu_cc_atb_clk.clkr,
++	[NPU_CC_BTO_CORE_CLK] = &npu_cc_bto_core_clk.clkr,
++	[NPU_CC_BWMON_CLK] = &npu_cc_bwmon_clk.clkr,
++	[NPU_CC_CAL_HM0_CDC_CLK] = &npu_cc_cal_hm0_cdc_clk.clkr,
++	[NPU_CC_CAL_HM0_CLK] = &npu_cc_cal_hm0_clk.clkr,
++	[NPU_CC_CAL_HM0_CLK_SRC] = &npu_cc_cal_hm0_clk_src.clkr,
++	[NPU_CC_CAL_HM0_DPM_IP_CLK] = &npu_cc_cal_hm0_dpm_ip_clk.clkr,
++	[NPU_CC_CAL_HM0_PERF_CNT_CLK] = &npu_cc_cal_hm0_perf_cnt_clk.clkr,
++	[NPU_CC_CAL_HM1_CDC_CLK] = &npu_cc_cal_hm1_cdc_clk.clkr,
++	[NPU_CC_CAL_HM1_CLK] = &npu_cc_cal_hm1_clk.clkr,
++	[NPU_CC_CAL_HM1_CLK_SRC] = &npu_cc_cal_hm1_clk_src.clkr,
++	[NPU_CC_CAL_HM1_DPM_IP_CLK] = &npu_cc_cal_hm1_dpm_ip_clk.clkr,
++	[NPU_CC_CAL_HM1_PERF_CNT_CLK] = &npu_cc_cal_hm1_perf_cnt_clk.clkr,
++	[NPU_CC_CORE_CLK] = &npu_cc_core_clk.clkr,
++	[NPU_CC_CORE_CLK_SRC] = &npu_cc_core_clk_src.clkr,
++	[NPU_CC_DL_DPM_CLK] = &npu_cc_dl_dpm_clk.clkr,
++	[NPU_CC_DL_LLM_CLK] = &npu_cc_dl_llm_clk.clkr,
++	[NPU_CC_DPM_CLK] = &npu_cc_dpm_clk.clkr,
++	[NPU_CC_DPM_TEMP_CLK] = &npu_cc_dpm_temp_clk.clkr,
++	[NPU_CC_DPM_XO_CLK] = &npu_cc_dpm_xo_clk.clkr,
++	[NPU_CC_DSP_AHBM_CLK] = &npu_cc_dsp_ahbm_clk.clkr,
++	[NPU_CC_DSP_AHBS_CLK] = &npu_cc_dsp_ahbs_clk.clkr,
++	[NPU_CC_DSP_AXI_CLK] = &npu_cc_dsp_axi_clk.clkr,
++	[NPU_CC_DSP_BWMON_AHB_CLK] = &npu_cc_dsp_bwmon_ahb_clk.clkr,
++	[NPU_CC_DSP_BWMON_CLK] = &npu_cc_dsp_bwmon_clk.clkr,
++	[NPU_CC_ISENSE_CLK] = &npu_cc_isense_clk.clkr,
++	[NPU_CC_LLM_CLK] = &npu_cc_llm_clk.clkr,
++	[NPU_CC_LLM_CURR_CLK] = &npu_cc_llm_curr_clk.clkr,
++	[NPU_CC_LLM_TEMP_CLK] = &npu_cc_llm_temp_clk.clkr,
++	[NPU_CC_LLM_XO_CLK] = &npu_cc_llm_xo_clk.clkr,
++	[NPU_CC_LMH_CLK_SRC] = &npu_cc_lmh_clk_src.clkr,
++	[NPU_CC_NOC_AHB_CLK] = &npu_cc_noc_ahb_clk.clkr,
++	[NPU_CC_NOC_AXI_CLK] = &npu_cc_noc_axi_clk.clkr,
++	[NPU_CC_NOC_DMA_CLK] = &npu_cc_noc_dma_clk.clkr,
++	[NPU_CC_PLL0] = &npu_cc_pll0.clkr,
++	[NPU_CC_PLL0_OUT_EVEN] = &npu_cc_pll0_out_even.clkr,
++	[NPU_CC_PLL1] = &npu_cc_pll1.clkr,
++	[NPU_CC_PLL1_OUT_EVEN] = &npu_cc_pll1_out_even.clkr,
++	[NPU_CC_RSC_XO_CLK] = &npu_cc_rsc_xo_clk.clkr,
++	[NPU_CC_S2P_CLK] = &npu_cc_s2p_clk.clkr,
++	[NPU_CC_XO_CLK_SRC] = &npu_cc_xo_clk_src.clkr,
++};
++
++static struct clk_hw *npu_cc_sm8250_hws[] = {
++	&npu_cc_crc_div.hw,
++};
++
++static const struct qcom_reset_map npu_cc_sm8250_resets[] = {
++	[NPU_CC_CAL_HM0_BCR] = { 0x10f0 },
++	[NPU_CC_CAL_HM1_BCR] = { 0x1130 },
++	[NPU_CC_CORE_BCR] = { 0x1000 },
++	[NPU_CC_DPM_TEMP_CLK_ARES] = { 0x10c4, 2 },
++	[NPU_CC_DSP_BCR] = { 0x1200 },
++	[NPU_CC_LLM_CURR_CLK_ARES] = { 0x10d4, 2 },
++	[NPU_CC_LLM_TEMP_CLK_ARES] = { 0x10c8, 2 },
++};
++
++static struct gdsc *npu_cc_sm8250_gdscs[] = {
++	[NPU_CORE_GDSC] = &npu_core_gdsc,
++};
++
++static struct clk_alpha_pll *npu_cc_sm8250_plls[] = {
++	&npu_cc_pll0,
++	&npu_cc_pll1,
++};
++
++static const u32 npu_cc_sm8250_critical_cbcrs[] = {
++	0x1410, /* NPU_CC_XO_CLK */
++};
++
++static void npu_cc_sm8250_regs_configure(struct device *dev,
++					 struct regmap *regmap)
++{
++	regmap_write(regmap, NPU_CC_HM0_CRC_MND_CFG, NPU_CC_CRC_MND_CFG_VAL);
++	regmap_write(regmap, NPU_CC_HM0_CRC_SID_FSM_CTRL,
++		     NPU_CC_CRC_SID_FSM_CTRL_VAL);
++	regmap_write(regmap, NPU_CC_HM1_CRC_MND_CFG, NPU_CC_CRC_MND_CFG_VAL);
++	regmap_write(regmap, NPU_CC_HM1_CRC_SID_FSM_CTRL,
++		     NPU_CC_CRC_SID_FSM_CTRL_VAL);
++}
++
++static const struct qcom_cc_driver_data npu_cc_sm8250_driver_data = {
++	.alpha_plls = npu_cc_sm8250_plls,
++	.num_alpha_plls = ARRAY_SIZE(npu_cc_sm8250_plls),
++	.clk_cbcrs = npu_cc_sm8250_critical_cbcrs,
++	.num_clk_cbcrs = ARRAY_SIZE(npu_cc_sm8250_critical_cbcrs),
++	.clk_regs_configure = npu_cc_sm8250_regs_configure,
++};
++
++static const struct regmap_config npu_cc_sm8250_regmap_config = {
++	.name = "cc",
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	.max_register = 0xa060,
++	.fast_io = true,
++};
++
++static const struct regmap_config npu_qdsp6ss_sm8250_regmap_config = {
++	.name = "qdsp6ss",
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	.max_register = 0x203c,
++	.fast_io = true,
++};
++
++static const struct regmap_config npu_qdsp6ss_pll_sm8250_regmap_config = {
++	.name = "qdsp6ss_pll",
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	.max_register = 0x50,
++	.fast_io = true,
++};
++
++static const struct qcom_cc_desc npu_cc_sm8250_desc = {
++	.config = &npu_cc_sm8250_regmap_config,
++	.clks = npu_cc_sm8250_clocks,
++	.num_clks = ARRAY_SIZE(npu_cc_sm8250_clocks),
++	.clk_hws = npu_cc_sm8250_hws,
++	.num_clk_hws = ARRAY_SIZE(npu_cc_sm8250_hws),
++	.resets = npu_cc_sm8250_resets,
++	.num_resets = ARRAY_SIZE(npu_cc_sm8250_resets),
++	.gdscs = npu_cc_sm8250_gdscs,
++	.num_gdscs = ARRAY_SIZE(npu_cc_sm8250_gdscs),
++	.driver_data = &npu_cc_sm8250_driver_data,
++};
++
++static struct clk_hw *npu_cc_sm8250_q6ss_clk_get(struct of_phandle_args *clkspec,
++						 void *data)
++{
++	switch (clkspec->args[0]) {
++	case NPU_DSP_CORE_CLK_SRC:
++		return &npu_dsp_core_clk_src.clkr.hw;
++	case NPU_Q6SS_PLL:
++		return &npu_q6ss_pll.clkr.hw;
++	default:
++		/* Let the NPU_CC provider resolve the other indices */
++		return ERR_PTR(-ENOENT);
++	}
++}
++
++static struct regmap *npu_cc_sm8250_map(struct platform_device *pdev,
++					const struct regmap_config *config)
++{
++	void __iomem *base;
++
++	base = devm_platform_ioremap_resource_byname(pdev, config->name);
++	if (IS_ERR(base))
++		return ERR_CAST(base);
++
++	return devm_regmap_init_mmio(&pdev->dev, base, config);
++}
++
++/*
++ * The NPU DSP core clock source and its PLL live in the NPU QDSP6SS register
++ * space, in two regions separate from NPU_CC. They share the NPU_CC clock
++ * index space, so they are served by a second provider on the same node.
++ *
++ * This must run after qcom_cc_really_probe(): devm_clk_register_regmap()
++ * binds clocks to the most recently created regmap of the device, so the
++ * QDSP6SS regmaps may only be created once the NPU_CC clocks are registered.
++ */
++static int npu_cc_sm8250_register_q6ss(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct regmap *q6ss, *q6ss_pll;
++	int ret;
++
++	q6ss = npu_cc_sm8250_map(pdev, &npu_qdsp6ss_sm8250_regmap_config);
++	if (IS_ERR(q6ss))
++		return PTR_ERR(q6ss);
++
++	q6ss_pll = npu_cc_sm8250_map(pdev, &npu_qdsp6ss_pll_sm8250_regmap_config);
++	if (IS_ERR(q6ss_pll))
++		return PTR_ERR(q6ss_pll);
++
++	clk_lucid_pll_configure(&npu_q6ss_pll, q6ss_pll, &npu_q6ss_pll_config);
++
++	npu_q6ss_pll.clkr.regmap = q6ss_pll;
++	ret = devm_clk_hw_register(dev, &npu_q6ss_pll.clkr.hw);
++	if (ret)
++		return ret;
++
++	npu_dsp_core_clk_src.clkr.regmap = q6ss;
++	ret = devm_clk_hw_register(dev, &npu_dsp_core_clk_src.clkr.hw);
++	if (ret)
++		return ret;
++
++	return devm_of_clk_add_hw_provider(dev, npu_cc_sm8250_q6ss_clk_get, NULL);
++}
++
++static int npu_cc_sm8250_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct regmap *regmap;
++	struct clk *iface;
++	int ret;
++
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
++	/*
++	 * The NPU_CC registers are behind the NPU configuration AHB clock,
++	 * which GCC does not keep on. The GDSC is switched without resuming
++	 * this device, so keep the interface clock running while bound.
++	 */
++	iface = devm_clk_get_enabled(dev, "iface");
++	if (IS_ERR(iface))
++		return dev_err_probe(dev, PTR_ERR(iface),
++				     "failed to enable iface clock\n");
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		return ret;
++
++	regmap = qcom_cc_map(pdev, &npu_cc_sm8250_desc);
++	if (IS_ERR(regmap)) {
++		ret = PTR_ERR(regmap);
++		goto out_put;
++	}
++
++	ret = qcom_cc_really_probe(dev, &npu_cc_sm8250_desc, regmap);
++	if (ret)
++		goto out_put;
++
++	ret = npu_cc_sm8250_register_q6ss(pdev);
++
++out_put:
++	pm_runtime_put(dev);
++
++	return ret;
++}
++
++static const struct of_device_id npu_cc_sm8250_match_table[] = {
++	{ .compatible = "qcom,sm8250-npucc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, npu_cc_sm8250_match_table);
++
++static struct platform_driver npu_cc_sm8250_driver = {
++	.probe = npu_cc_sm8250_probe,
++	.driver = {
++		.name = "npucc-sm8250",
++		.of_match_table = npu_cc_sm8250_match_table,
++	},
++};
++module_platform_driver(npu_cc_sm8250_driver);
++
++MODULE_DESCRIPTION("QTI NPUCC SM8250 Driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

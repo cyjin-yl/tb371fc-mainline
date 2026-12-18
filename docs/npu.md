@@ -5,6 +5,20 @@
 Status: **not working on Linux yet.** This page records what the stock system uses and where the downstream source lives. It also lays out the mainline-shaped port plan.
 Firmware stays on the device: it is read from the tablet's `modem`/`firmware_mnt` partition at run time and is never committed.
 
+## Port status
+
+| Piece | State | Where |
+|---|---|---|
+| NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Not run on hardware.** | [`patches/npu/`](../patches/npu/) 0001–0003 |
+| Remoteproc PAS 23 | not started | |
+| IPC, buffers, network exec | not started | |
+
+Notes on `npucc` (details in the patch commit messages):
+- Per-clock `vdd_cx` voting is dropped. The controller sits on CX through `power-domains`/`required-opps`. CX levels per NPU power level belong in the consumer's OPP table.
+- `CAL_HM1` follows `CAL_HM0` through the shared PLL0/CRC divider and does not use downstream's dependent RCG ops. Its branches hang off the `CAL_HM1` RCG; downstream put them under `CAL_HM0`. Check this on hardware.
+- The `qdsp6ss` (0x9800000) and `qdsp6ss_pll` (0x9810000) regions sit inside the range of the stock PIL node. The future PAS node must not map them. It is not yet known whether they can be reached with the NPU GDSC off; downstream configured them at probe.
+- The patches carry no `Signed-off-by`; the submitter adds their own.
+
 ## What stock Android has
 
 | Piece | Stock |
@@ -52,7 +66,7 @@ How it works:
 | char device `/dev/msm_npu` | `drivers/accel/qcom_npu/` (DRM accel node `/dev/accel/accelN`). Keep the `msm_npu.h` ioctl semantics as driver-private ioctls, so that networks compiled for stock libnpu stay usable. |
 
 Order of work:
-1. **Clock controller:** port it, and check against stock that the NPU GDSC turns on and that `npu_core_clk` runs. Read-only checks first.
+1. **Clock controller:** ported (`patches/npu/`, not yet run on the device). Next, check against stock that the NPU GDSC turns on and that `npu_core_clk` runs. Do the read-only checks first.
 2. **Remoteproc PAS 23:** boot the firmware and read `FW_CTRL_STATUS` in TCM for `MAIN_THREAD_READY`. This is the first proof the block is alive.
 3. **IPC:** port the queues and the `GET_INFO` round trip.
 4. **Buffer mapping and network load/exec**, then the thermal and power levels.
