@@ -10,13 +10,12 @@
 //!
 //! The first modeset after msm probes leaves this panel black although the
 //! connector reads enabled (docs/research/direct-abl-boot-20261216.md, r30).
-//! One disable/enable cycle cures it; the menu does it once when it takes
-//! over, and leaves `/run/display.primed` so /init skips its fbdev cycle.
+//! One fbdev blank/unblank cycle 2 s apart cures it; /init runs it, and the
+//! menu takes over only afterwards.
 
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::time::Duration;
 
 use super::bad;
 
@@ -269,13 +268,9 @@ impl Drm {
                 };
                 ioctl(&file, SETCRTC, &mut s)
             };
-            let primed = std::path::Path::new("/run/display.primed");
-            if !primed.exists() {
-                // the r30 cure: one full disable/enable of the panel
-                set(0)?;
-                std::thread::sleep(Duration::from_millis(500));
-                let _ = File::create(primed);
-            }
+            // /init's fbdev blank cycle (the r30 cure) has run before this
+            // (`Out::follow` waits for /run/display.done). Our own SETCRTC
+            // off/on 0.5 s apart, tried on 2026-12-18, left the panel black.
             set(fb.fb_id)?;
             eprintln!("tb-bootmenu drm: connector {id}, crtc {crtc_id}, {w}x{h}@{}, pitch {}", mode.vrefresh, dumb.pitch);
             return Ok(Drm { file, map: map.cast(), len, w: w as usize, h: h as usize, stride: dumb.pitch as usize, fb_id: fb.fb_id });

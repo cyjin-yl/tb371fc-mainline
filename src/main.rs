@@ -121,7 +121,8 @@ impl Out {
         if let Some(Out::Drm(_)) = out {
             return out;
         }
-        if Path::new("/dev/dri/card0").exists() {
+        // after /init has loaded msm, cured the panel and loaded touch
+        if Path::new("/run/display.done").exists() {
             match drm::Drm::open() {
                 Ok(d) => return Some(Out::Drm(d)),
                 Err(e) => eprintln!("tb-bootmenu: drm not ready: {e}"),
@@ -331,8 +332,12 @@ impl Inputs {
                         None if ty == 1 => classify(code, value),
                         None => None,
                     };
-                    if k.is_some() {
-                        return k;
+                    if let Some(k) = k {
+                        match k {
+                            Key::Tap(u, v) => eprintln!("tb-bootmenu: tap {u:.3},{v:.3}"),
+                            _ => eprintln!("tb-bootmenu: key {code}"),
+                        }
+                        return Some(k);
                     }
                 }
             }
