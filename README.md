@@ -100,6 +100,15 @@ The menu runs on the same drivers and settings as every installed system, so a f
 
 Still open on the device: whether a vendor kernel started with kexec copes with a display that msm already drove (the menu leaves msm unloaded, so this only matters once touch arrives).
 
+## On the device
+
+2026-12-18, r49 kernel plus this menu (`r49m`: a second cpio appended to the r49 ramdisk):
+
+- First try: `/init` loaded msm under the menu. msm took fb0 at 2.9 s and its fbdev refused the mmap, so the screen stayed black. Fixed by loading msm only after the choice.
+- Second try:
+  - The menu draws on simplefb and the volume and power keys work. The settings block was written: `default=card`, `theme=light`, `timeout=30`, read back as `TBBM1` with the AVB footer in the last block untouched.
+  - The menu's log and the initramfs dmesg land in `tb371fc-linux/logs/` on the card, whatever is chosen. The dmesg copy holds the bootloader's command line (device identifiers): keep it on the card.
+
 ## Building
 
 ```sh
