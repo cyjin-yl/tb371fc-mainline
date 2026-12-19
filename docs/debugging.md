@@ -277,6 +277,19 @@ Rapid tab switching maps and unmaps many buffers, and each unmap syncs the TLB. 
 
 **The SMMU context bank synced before the freeze is the SD card's.** The test was run at the greeter with a 4 MiB trace buffer while writing 8 MiB with `O_DIRECT` to the SD-card root. That caused 6154 TLB syncs at the same address as in the gpuon freeze (`…835887f0`, apps SMMU CB 8), all from `arm_smmu_tlb_inv_range_s1`: one sync per 4 KiB page, because the DMA domain is strict. So the syncs on CPUs 1/3/4/5 before the gpuon freeze were ordinary root-filesystem I/O (restoring Firefox tabs reads and writes a lot). They show that storage I/O was heavy when the CPUs stopped, not that the SMMU wedged the bus. The lead is downgraded: the common pattern stays "most CPUs go quiet within about a second, after a completed access, without answering the NMI", with the display, GPU and storage all busy.
 
+**ml12p (`llcc` disabled in DT): LLCC is not the cause.** The LLCC driver bound no device, so neither the GPU nor anything else used system cache slices. The user logged in at ~400 s and switched tabs with Ctrl+Tab. At ~468 s, CPUs 3–7 went quiet within 60 ms. CPU 4's RCU stall was reported at 489 s, and CPU 4 did not answer the NMI.
+
+Last completed access per CPU (`pa.py`):
+
+| CPU | Last completed access |
+|---|---|
+| 3 | SMMU TLB sync (another SMMU, `…338d7f0`) |
+| 4 | `a6xx_gpu_busy` (GPU devfreq) |
+| 5 | GPU `fenced_write` |
+| 6, 7 | SD card command writes (`sdhci_send_command`) |
+
+**GPU register access appears in every trace with data** (ml12k, gpuon, ml12p). Next, ml12q: `gpu@3d00000` and `gmu@3d6a000` disabled in DT, so GNOME and Firefox render on the CPU. If Ctrl+Tab no longer freezes, the GPU (or its bus traffic) is the trigger.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
