@@ -404,6 +404,19 @@ Across all traced hangs, the stuck CPU's last MMIO access had completed. It then
 
 Next, ml12u: read each CPU's program counter from outside, with the CoreSight CPU debug block. EDPCSR keeps working when the core is wedged. The DT adds `arm,coresight-cpu-debug` nodes at `0x7n10000`, one per core, following the stock layout of CTI at `0x7n20000` and ETM at `0x7n40000`. Each node carries `arm,primecell-periphid` so the generic AMBA ID matches, and uses `apb_pclk` from AOSS QMP. The cmdline adds `coresight_cpu_debug.enable=1`, and hangwatch panics instead of resetting, so the panic notifier prints every CPU's PC.
 
+*ml12u (CoreSight CPU debug nodes, function_graph on PSCI and SCM entry points, fully automatic): silent hang within 90 s.*
+
+Setup:
+- gdm autologin for the test user; the original is in `/etc/gdm/custom.conf.tb-bak`. **Restore it after testing.**
+- Firefox started with `--marionette`, 17 history tabs, `fftabs.py cycle 300 25`.
+- The trace filter: `psci_cpu_suspend_enter`, `psci_enter_domain_idle_state`, `__scm_smc_call`, `qcom_scm_call`, `qcom_scm_call_atomic`, `qcom_scm_io_readl`, `qcom_scm_io_writel`, plus the rwmmio events.
+
+Results:
+- The cpu-debug nodes probed at `0x7n10000`, but every core reports "sample-based profiling isn't implemented". On these ARMv8.2 cores (A55/A77) PC sampling is in the PMU (PMPCSR, FEAT_PCSRv8p2), not in EDPCSR, and `coresight-cpu-debug` cannot use it. Getting the PC of a stuck core would need a PMPCSR reader at `0x7n30000`.
+- The hang was completely silent. The console (USB gadget serial) printed nothing after the start marker: no RCU stall, no dump, no hangwatch, and no reset by the hardware watchdog either.
+
+That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
+
 *Automating the Firefox repro (2026-12-20).*
 - `tools/ctrltab` (uinput) does not work on the current kernel, because `CONFIG_INPUT_UINPUT` and `CONFIG_UHID` were off. Both are now `=m` in the 7.3 config. UHID is also needed by Bluetooth HID keyboards.
 - `tools/fftabs` drives Firefox through Marionette instead. Start Firefox with `--marionette` and with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` in its environment (chrome context needs it), for example:
