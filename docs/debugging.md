@@ -129,6 +129,16 @@ Next, ml12d enables the interconnect debugfs test client, which is debug only an
 
 **The clean control: CPU load alone does not hang (ml12e, 2026-12-19).** `cnt.py` loaded all eight cores for 20 minutes, with only the GDM greeter up: no login, no browser, no package updates. Every counter rose at a steady rate to the end (silver about 540 increments per 2 s, gold and prime about 2,200 to 2,800), and nothing stalled. Every earlier hang under load had a session that downloaded or rendered at the same time, and those hangs came within 1.5 to 9 minutes. So CPU load alone is not enough. The automated rounds now add one ingredient at a time through `/root/autotest`: `net` (an endless download over Wi-Fi), then `disk`.
 
+**User repro: camera in the browser (ml12e, 2026-12-20).** The user switched between the front and back cameras in the GNOME camera app. The first two switches gave bad greys, and after that both cameras showed corrupted images, but nothing hung. Back in Firefox, they restored every tab and opened a webcam test page. About 2.5 minutes earlier there had been a DPU `vblank timeout`, and just before the hang `crtc event 1 overflow` was logged repeatedly. Then the watchdog reported `hard LOCKUP on cpu 2`. For the first time the victim answered the pseudo-NMI:
+- **Where CPU 2 was.** `pc` was in `tick_check_broadcast_expired`, called from `cpu_idle_poll` in `do_idle`.
+- **Its interrupt state.** `pstate` had no DAIF bits set, and `pmr` was `0xe0`, which leaves interrupts open.
+
+So CPU 2 was neither stuck nor masked. It was in the idle poll loop, which runs while this CPU's tick broadcast has expired, and it was waiting for the broadcast timer's IPI. That IPI never came, so its hrtimers stopped, and the watchdog called it a hard lockup.
+
+This points at the tick broadcast path: the `arch_mem_timer` interrupt from the MMIO timer at 17c20000, which Linux 7.x serves through the new standalone `arm_arch_timer_mmio` driver, or the CPU that this interrupt is routed to. One wedged CPU that owns the broadcast interrupt would leave every idle CPU without its timer. That matches the recurring "timer wakeup didn't happen" and the several CPUs lost in each hang. The system froze completely within 45 s, and nothing more was logged.
+
+ml11n (`cpuidle.off=1`) still hung, but there the victim did not answer the NMI. So the broadcast path may spread the hang rather than start it.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
