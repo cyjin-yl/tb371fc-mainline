@@ -1,0 +1,65 @@
+From 0b1727cee0fc484581034b65928de1d3a79ec0bb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 05:57:23 +0800
+Subject: [PATCH] pmdomain: qcom: rpmhpd: keep MX at or above MMCX on SM8250
+
+On SM8250 nothing raised MX when a consumer such as the display clock
+controller raised MMCX. The CX domain already has MX as its parent, but
+MMCX had none, so with the display active MMCX sat at NOM while MX
+stayed at SVS_L1.
+
+The downstream kernel models this dependency as an MX "mmcx_sup" supply
+of the MMCX level regulator, and keeps MX >= MMCX at all times.
+
+Add MMCX domains with an MX parent and use them for SM8250, so genpd
+propagates the MMCX performance state to MX.
+---
+ drivers/pmdomain/qcom/rpmhpd.c | 25 +++++++++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index 907432759..c2a1bf647 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -165,6 +165,27 @@ static struct rpmhpd mmcx_ao_w_cx_parent = {
+ 	.res_name = "mmcx.lvl",
+ };
+ 
++/*
++ * On SM8250 the MX rail must be at least at the MMCX level: MMCX supplies
++ * logic whose memories sit on MX. Downstream models this as an MX
++ * "mmcx_sup" supply of the MMCX level regulator.
++ */
++static struct rpmhpd mmcx_ao_w_mx_parent;
++static struct rpmhpd mmcx_w_mx_parent = {
++	.pd = { .name = "mmcx", },
++	.peer = &mmcx_ao_w_mx_parent,
++	.parent = &mx.pd,
++	.res_name = "mmcx.lvl",
++};
++
++static struct rpmhpd mmcx_ao_w_mx_parent = {
++	.pd = { .name = "mmcx_ao", },
++	.active_only = true,
++	.peer = &mmcx_w_mx_parent,
++	.parent = &mx_ao.pd,
++	.res_name = "mmcx.lvl",
++};
++
+ static struct rpmhpd mss = {
+ 	.pd = { .name = "mss", },
+ 	.res_name = "mss.lvl",
+@@ -529,8 +550,8 @@ static struct rpmhpd *sm8250_rpmhpds[] = {
+ 	[RPMHPD_GFX] = &gfx,
+ 	[RPMHPD_LCX] = &lcx,
+ 	[RPMHPD_LMX] = &lmx,
+-	[RPMHPD_MMCX] = &mmcx,
+-	[RPMHPD_MMCX_AO] = &mmcx_ao,
++	[RPMHPD_MMCX] = &mmcx_w_mx_parent,
++	[RPMHPD_MMCX_AO] = &mmcx_ao_w_mx_parent,
+ 	[RPMHPD_MX] = &mx,
+ 	[RPMHPD_MX_AO] = &mx_ao,
+ };
+-- 
+2.56.1
+
