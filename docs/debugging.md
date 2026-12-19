@@ -359,6 +359,27 @@ Next: repeat the Firefox Ctrl+Tab test on ml12r.
 
 Nothing more was printed after that. The serial root shell stopped answering, and no `exceeds bandwidth` line came before the hang. The hang pattern is unchanged: the video interface stops delivering vblank, then the whole SoC wedges. The perf fix stays in the series because it fixes real display freezes, but the hang must be looked for elsewhere in the display path.
 
+*ml12r2 (2026-12-20): hang while opening Firefox, before any key automation.* The sequence was:
+- 424 s: the panel was powered on again (DSC PPS dump, touch firmware reload, i.e. a screen unblank);
+- about 505 s: the hang, with no display error at all this time (no vblank or frame-done timeout);
+- 526 s: RCU reported a stall on CPU 7;
+- 546 s: the RCU stall triggered an ftrace dump of the `rwmmio` trace;
+- 664 s: hangwatch reset the board.
+
+The last traced events per CPU were:
+
+| CPU | last event | what |
+|---|---|---|
+| 7 (stalled) | 505.621 s | `fenced_write` → `gpu_write` (GMU AHB fence), last read completed |
+| 6 | 505.596 s | the same GPU `fenced_write` path, kworker |
+| 2 | 505.705 s | `qcom_smmu_tlb_sync` on the context bank at `0x835887f0` (the SD card's, see above) |
+| 5 | 509.62 s | RPMh TCS trigger |
+| 1, 0, 3, 4 | up to 546 s | timer interrupts and idle, SDHCI commands |
+
+CPU 7's last MMIO access completed, so it is not stuck on a traced MMIO read. `irqchip.gicv3_pseudo_nmi=1` and the perf hardlockup detector are already on, yet earlier hangs never answered the NMI backtrace. So the CPU is most likely blocked in hardware, on a bus transaction that never completes, rather than spinning in software. That would be a SoC-level wedge, not a driver lock.
+
+The display controller (DPU) votes MMCX through its OPP table (`required-opps`); this is to be checked at run time next.
+
 *SD card after repeated hard power-offs (2026-12-20).* All checks were clean:
 - From Android, `fsck.exfat` 1.2.3 (check only) on the exFAT boot partition found no errors.
 - In Fedora (ml12r2), `btrfs device stats /` showed 0 for write, read, flush, corruption and generation errors.
