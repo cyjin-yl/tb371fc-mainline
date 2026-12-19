@@ -375,6 +375,15 @@ Mainline ml12r3, from `/sys/kernel/debug/pm_genpd/*/perf_state`, read both at th
 
 In `drivers/pmdomain/qcom/rpmhpd.c`, SM8250 gives CX an MX parent (`cx_w_mx_parent`), but plain `mmcx` has no parent. Nothing keeps MX up when the display raises MMCX, so the memories of the MMCX logic run one level under their logic. That fits a hang that needs display load and wedges the SoC with no software trace.
 
+ml12r3, Firefox tab switching by the user, hung at about 119 s. CPU 6 stalled; the last traced events were:
+- CPU 6, 119.009 s: a DPU commit worker reading the CTL flush register. The read completed.
+- CPU 5, 119.039 s: GPU `fenced_write`.
+- CPU 3, 119.037 s: an SDHCI command.
+- CPU 2, 119.118 s: an SMMU TLB sync.
+- CPU 0, 140.025 s: `rwmmio_read` from `dpu_core_irq` with **no matching post_read**. A read of a DPU register in the DPU interrupt handler never returned.
+
+So the MDSS register space itself stops answering. That is what a CPU sees when the block it is reading has lost its clock or a usable voltage. It fits MX being below MMCX.
+
 Fix under test (ml12s): add `mmcx_w_mx_parent`/`mmcx_ao_w_mx_parent` and use them for SM8250, so genpd raises MX to at least the MMCX level.
 
 *ml12r2 (2026-12-20): hang while opening Firefox, before any key automation.* The sequence was:
