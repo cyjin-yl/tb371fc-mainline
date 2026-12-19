@@ -147,6 +147,14 @@ ml11n (`cpuidle.off=1`) still hung, but there the victim did not answer the NMI.
 
 **Camera unbound: inconclusive (2026-12-20).** `qcom-camss` was unbound at runtime while WirePlumber held `/dev/video*`. That oopsed CameraManager in `v4l2_ioctl` (use after free), and the oops used up the ftrace buffer. About 4 minutes later CPU 7 stalled and did not answer the NMI. The pen kept working at first, so the other CPUs limped on. The camera may not be needed for the hang, but the oops taints this run. The repeat should keep camss from loading at boot (`module_blacklist=qcom_camss`).
 
+**ml12h: no camera at all, still hangs; the victim is stuck on an RPMh write (2026-12-20).** ml12h is the ml12e kernel with `module_blacklist=qcom_camss`, so camss never loaded. The user used the desktop normally, and it hung after about 3.5 minutes. The camera is ruled out.
+- **The stuck CPU.** RCU named CPU 7. It had 22 ticks in this grace period and did not answer the NMI.
+- **Its last events.** CPU 7 was running `sugov:7`, the schedutil kthread of the prime CPU's policy. Its last events were a completed `qcom_cpufreq_hw_target_index` write (index 7), then `rpmh_rsc_send_data` → `__tcs_buffer_write`.
+- **The write that never completed.** It wrote `0x6fffffff` to a TCS `CMD_DATA` register, and no `rwmmio_post_write` followed. Read as a BCM command, `0x6fffffff` is commit + valid with vote_x = vote_y = 0x3fff: a bandwidth vote clamped to the maximum.
+- **The earlier match.** ml12b hang1 also lost CPU 7 inside `sugov:7`, in the middle of a cpufreq step.
+- **Reading.** A store to the apps RSC that never retires. One candidate is a write into a TCS that the RSC still treats as busy. ml12f (no CPU bandwidth votes) still hung, so other RPMh users (DPU, GPU, SDHCI, Wi-Fi votes) may reach the same state.
+- **Next: ml12i.** It adds `rpmh:*` trace events, `trace_buf_size=128K` and `u_serial.console_buf_kb=16384`, so that each TCS's send and `tx_done` history leads up to the stuck write.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
