@@ -51,6 +51,16 @@ The reason is build time. Changing any of these options rewrites `autoconf.h`, w
 
 **A second 7.3-only symptom, at every boot.** While msm probes the DSI PHY, `of_clk_add_hw_provider()` reparents the display clock controller's orphaned DSI clocks onto the new PLL and enables it before the PHY is configured: `DSI PLL(0) lock failed, status=0x00000000` 12 times, then a `dsi0_phy_pll_out_dsiclk already disabled` warning (`clk_core_reparent_orphans_nolock` → `__clk_set_parent_after`). The display works afterwards. Every 7.3 boot (ml8, ml10, ml10a) shows it; the 6.12 boots (r52) never did. It is not shown to cause the hang, but it is a 7.3 regression in the same display clock path as the commit timeouts, and it is kept on the list.
 
+**ml11 results (2026-12-19).** Pseudo-NMI and the hard-lockup detector are on ("GICv3: Pseudo-NMIs enabled using forced ICC_PMR_EL1 synchronisation").
+- A rapid speaker restart from the root shell (100 rounds of profile off/HiFi plus a short silent stream, gaps down to 0 ms) stayed clean, so the double amplifier start at login is not enough on its own.
+- Several hangs were silent: no stall report at all, the screen simply froze. They came under heavy I/O (Flathub installs, downloads, SD writes).
+- ml11n added `cpuidle.off=1` and still hung. The RCU stall report named CPU 3, and `Sending NMI from CPU 7 to CPUs 3` ended with "these CPUS still haven't responded to the NMI".
+- A CPU that is not idle and does not take a pseudo-NMI is stuck inside one instruction: a bus (MMIO) access that never completes, or a firmware call. It is not a lock or a loop with interrupts masked. cpuidle is refuted too.
+
+**ml12: name the device.** `CONFIG_TRACE_MMIO_ACCESS` records every `readl`/`writel` through the `rwmmio` trace events. ml12 boots with `trace_event=rwmmio:* trace_buf_size=64K rcupdate.rcu_cpu_stall_ftrace_dump=1`. When RCU reports the stall it dumps the trace buffer; the stuck CPU's last `rwmmio_read` without a matching `rwmmio_post_read` gives the register address and the calling function. The small per-CPU buffer keeps the dump short over the USB console. Tracing costs throughput, so it stays off the release cmdline.
+
+**Noise, fixed: q6afe "Unknown cmd 0x100f6".** 0x100f6 is the acknowledgement of `AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST`, which `q6afe_unvote_lpass_core_hw()` sends without waiting when audio goes idle. The callback did not list it, so every idle logged an error. The patch accepts the acknowledgement. It is unrelated to the hang, but an MMIO to the LPASS codec macros after this unvote is on the ml12 watch list.
+
 **Next.** ml11 enables pseudo-NMI, which interrupts code running with interrupts masked:
 - If the stuck CPU answers, its backtrace names the lock or loop.
 - If it still does not answer, the CPU is stalled on a bus transaction that never completes: an access to a block whose clock, power domain or interconnect path is down. The display errors above (commit timeouts, frame overflow under load) point the same way, at bandwidth on the shared NoC. That would put the interconnect votes (`icc_sync_state` dropping unused bandwidth) and the bring-up parameters `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` under review.
@@ -67,3 +77,10 @@ What the kernel side needed is in the [import log](import-log.md#parity-with-612
 Open:
 - **Front camera colour.** Still grey and bluish after the black level fix. Raw frames show the green pairs on (0,0) and (1,1) and the other two phases unequal, which fits red and blue being swapped: the driver reports `SGRBG10`, and ml11 tests `SGBRG10`. If confirmed, the change becomes a series patch.
 - **Sensor helpers.** Without a `CameraSensorHelper`, libcamera's AGC does not know the gain model: S5K4H7 gain = code / 32 (0x20–0x400), HI-1339 gain = code / 16 (16–256). Helpers for both belong upstream in libcamera.
+
+## Clock at boot (RTC)
+
+The PM8150 RTC counts seconds since it was last reset, not since 1970, and stock Android keeps the offset in its own storage. `rtc-pm8xxx` is a module, so it registers after PID 1 has already bumped the clock to its build epoch. `CONFIG_RTC_HCTOSYS` then sets the clock *back* to early 1970. Anything that runs before NTP sees 1970. The visible failure: an offline dnf update ran at 1970 and rejected every package ("Failed to read package header", because the signatures were dated in the future).
+
+- **Mainline fix (pending):** `rtc-pm8xxx` can read the offset from an nvmem cell (`nvmem-cells = <&rtc_offset>; nvmem-cell-names = "offset";`, as on the X13s). The cell must sit in a PMIC SDAM region that nothing else writes. That needs read-only SDAM dumps across Android and Linux boots to find a cell that never changes. Until a cell is proven unused, nothing writes to SDAM.
+- **Now:** the Fedora overlay's `tb-rtc-offset` keeps the offset in `/var/lib/tb371fc/rtc-offset`. It restores the clock right after rtc0 appears (before `time-set.target`), and saves the offset again once chrony is synchronised. It moves the clock forward only, never back. Other root filesystems get it through the overlay pin.
