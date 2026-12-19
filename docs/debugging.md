@@ -17,6 +17,25 @@ The tablet has no reachable UART, and stock Android reserves no `ramoops` region
 
 The reason is build time. Changing any of these options rewrites `autoconf.h`, which nearly every object includes: the whole kernel rebuilds and ccache misses almost every object (about 1.5 to 2 hours on the shared host, against a few minutes for an incremental driver or DT change). Turn debug features on and off with command-line parameters, never with config toggles.
 
+## Method: chasing a hard hang
+
+The method used above, in order. Each step is cheap to rerun on a later kernel.
+
+1. **Get the log off the device before it dies.** The kernel console goes over USB (`console=ttyGS1`, see above) to a logger on the host. Add `ignore_loglevel loglevel=7` so nothing is filtered. Without it a hard hang leaves no trace, because there is no ramoops.
+2. **Turn on the detectors at boot.** These are built in permanently and switched by command-line parameters, so no rebuild is needed: the RCU stall detector, the soft/hard lockup detectors, and `irqchip.gicv3_pseudo_nmi=1`.
+3. **Find a reliable trigger.** Run one load at a time from a root shell, with no desktop session: I/O, Wi-Fi, the GPU, cameras, audio and display modes. Then combine them. A table of test, kernel and result (above) keeps it honest. Refute a hypothesis with a run before dropping it, and write the refutation down.
+4. **Read the stall report.** The stuck CPU is the one listed as `N-...0` that does not answer the backtrace request. The CPUs that do answer are bystanders.
+5. **Tell a lock from a bus stall:**
+   - Without pseudo-NMI, the backtrace request is an IPI, and a CPU with interrupts masked cannot answer it.
+   - With pseudo-NMI, a CPU spinning with interrupts masked does answer and shows its lock or loop.
+   - If it still does not answer and is not idle (`cpuidle.off=1` rules out a wedged idle state), it is stuck in a single instruction: an MMIO access that never completes (clock, power domain or interconnect path down) or a firmware call.
+6. **Name the device.** Use `CONFIG_TRACE_MMIO_ACCESS` with `trace_event=rwmmio:* trace_buf_size=64K rcupdate.rcu_cpu_stall_ftrace_dump=1`. The stall report dumps each CPU's recent register accesses. A `rwmmio_read` without a `rwmmio_post_read` on the stuck CPU gives the address and caller. Map the address to a block with the DT `reg` ranges.
+7. **Fix in source.** Fix the driver, DT or clock/interconnect vote that leaves the block unreachable. Do not rely on a cmdline workaround. Then rerun the trigger from step 3 as the regression test.
+
+Two practical notes:
+- A config toggle rebuilds the whole kernel, so batch the tracing options into one build.
+- A hard hang loses unsynced writes. Keep test scripts and edits synced (`sync`) before each run, and check package integrity (`rpm -Va` on recent transactions, `flatpak repair`) after a forced restart.
+
 ## System hangs (open)
 
 **Symptom.** Under sustained load, mostly heavy downloads over Wi-Fi (a large `dnf` install), the desktop freezes and needs a forced restart. Shutdown has also shown RCU errors.
@@ -37,11 +56,14 @@ The reason is build time. Changing any of these options rewrites `autoconf.h`, w
 | no session: full modeset to 144.15 Hz (modetest, page flipping) + the I/O stress, 2 minutes | ml10a | clean |
 | GDM autologin with the saved rate set to 120 Hz (no 144 Hz switch), no I/O stress | ml10a | stall on CPU 7 about 2 s after the session started; just before it the four TFA98xx amplifiers start (`Startup of device [pri_l]…[sec_r] is a warmstart`, twice) |
 | 6.12 (r52), same stress | r52 | 3-minute round clean; the 10-minute round lost USB at 9 minutes. Not a fair control: on this root 6.12 shows no desktop (black from boot) and its audio never probes |
+| root shell: 100 rapid speaker restarts (profile off/HiFi + short silent stream, gaps from 0 ms) | ml11 | clean |
+| desktop session, Flathub installs and downloads | ml11 | frozen screen, often with no stall report at all |
+| desktop session, heavy I/O, `cpuidle.off=1` | ml11n | stall on CPU 3; the pseudo-NMI backtrace request went unanswered for 10 s |
 | earlier freezes | ml8, ml9 | `dpu_crtc_frame_event_cb … overflow`, then silence |
 
 **Reading the stall line.** `1-...0: (3 ticks this GP) idle=…/1/… softirq=11403/11403`: CPU 1 is online and not idle, took 3 timer ticks after the grace period began and then none, and ran no softirq since. The trailing `0` means the RCU irq_work queued to it has never run. CPU 1 has had interrupts masked, or has been stalled in one instruction, since a moment shortly after the grace period started.
 
-**Narrowed (2026-12-19).** Not the I/O stress (the last login hung without it), not the 144 Hz switch (it hung at 120 Hz), not the GPU, the cameras, the user's PipeWire alone, or a single speaker start: the raw ALSA test started all four TFA98xx amplifiers once (`warmstart` ×4) and stayed clean. At login they start twice within 70 ms (PipeWire opening, closing and reopening the speaker path), and the stall begins about 2 s later. The open candidates are that quick restart of the speaker path (TFA98xx, the LPASS TDM/MI2S ports and their ADSP-provided clocks) and whatever else gnome-session starts in those seconds. Next: ml11's pseudo-NMI backtrace of the stuck CPU at an autologin, then a rapid start/stop/start of the speaker PCM from the root shell (silence only).
+**Narrowed (2026-12-19, partly superseded by the ml11 results below: later hangs came under I/O alone, and rapid restarts stayed clean).** Not the I/O stress (the last login hung without it), not the 144 Hz switch (it hung at 120 Hz), not the GPU, the cameras, the user's PipeWire alone, or a single speaker start: the raw ALSA test started all four TFA98xx amplifiers once (`warmstart` ×4) and stayed clean. At login they start twice within 70 ms (PipeWire opening, closing and reopening the speaker path), and the stall begins about 2 s later. The open candidates are that quick restart of the speaker path (TFA98xx, the LPASS TDM/MI2S ports and their ADSP-provided clocks) and whatever else gnome-session starts in those seconds. Next: ml11's pseudo-NMI backtrace of the stuck CPU at an autologin, then a rapid start/stop/start of the speaker PCM from the root shell (silence only).
 
 **What the session start brings.** The heavy I/O alone does not hang 7.3, and neither does a lit, static screen. The hang starts when a user session starts (or stops: shutdown has shown the same stall, and so has a camera capture). A session starts PipeWire and WirePlumber, which open the audio card (ADSP) and enumerate the cameras through libcamera (CCI, CSIPHY, camss power-up), and gnome-shell, which renders on the GPU. A CPU that never answers an IPI fits an MMIO access to a block whose clock or power domain is off, and camss on SM8250 is new to this port on 7.3. The next test starts each of these from the root shell with no session: `cam -l`, then an audio stream, then a GPU client.
 
