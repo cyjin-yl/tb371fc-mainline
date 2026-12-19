@@ -342,7 +342,14 @@ That frame needs 3.48 GB/s: 2944 × 2050 × 120 Hz × 4 B × 1.2 (the inefficien
 - `_dpu_core_perf_calc_clk()` walks the planes of the CRTC state being checked (`drm_atomic_crtc_state_for_each_plane_state`).
 - `dpu_core_perf_aggregate()` takes the atomic commit. During check, each CRTC contributes its new state if it is in the commit and its committed state otherwise. The bus-vote path passes `NULL`, because after the swap the committed states are the new ones.
 
-*Verify next.* Run `planestorm` on the fixed kernel. Over-limit frames should be rejected, in-limit frames should pass, and there should be no stuck `-E2BIG`. Then repeat the Ctrl+Tab test.
+*Verified on ml12r (2026-12-20).* `planestorm 60 6` ran with gdm stopped:
+- 932 frames were committed and 242 were rejected.
+- Rejection values vary with the frame, for example `20094855kb` and `17623440kb` against 16600000kb. They were no longer one stuck number.
+- Commits kept passing after each rejection, so `-E2BIG` no longer sticks.
+- No vblank or frame-done timeouts were logged.
+- gdm drew normally when restarted afterwards.
+
+Next: repeat the Firefox Ctrl+Tab test on ml12r.
 
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
