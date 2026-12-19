@@ -188,6 +188,13 @@ Both kinds fit a CPU that cannot finish a memory-system transaction (a store, a 
 
 **Next: a frequency cap at runtime.** The ml12l image again, with every policy's `scaling_max_freq` lowered. This gives more voltage margin and smaller load steps.
 
+**Frequency cap: still hangs, CPU 7 dies at the same spot (2026-12-20).** The image was ml12l, with all policies capped at runtime to about 60 % of each frequency table: silver 1171 MHz, gold 1670 MHz, prime 2074 MHz. The user played a bilibili video, and it hung.
+- **Where CPU 7 stopped.** Its last traced event was again the `GICD_CTLR` read in `gic_cpu_sys_reg_init`, on CPU_PM_EXIT after a power collapse. Twice in a row, the same instruction window.
+- **Power delivery.** The cap makes a voltage droop unlikely.
+- **The audio timing.** In both ml12l runs, the speaker amplifiers started twice about 30 s apart (`Active_profile:music`: 775.7/806.4 s and 167.7/197.5 s), and CPU 7 stopped about 8 s after the second start. Earlier hangs also followed amplifier starts.
+
+**Next: ml12m.** The ml12l DTB, with `module_blacklist=qcom_camss,snd_soc_sm8250`, so there is no sound card and no AFE port ever starts. The test plays the same video, muted.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
