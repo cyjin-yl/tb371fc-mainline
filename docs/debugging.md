@@ -415,6 +415,17 @@ Results:
 - The cpu-debug nodes probed at `0x7n10000`, but every core reports "sample-based profiling isn't implemented". On these ARMv8.2 cores (A55/A77) PC sampling is in the PMU (PMPCSR, FEAT_PCSRv8p2), not in EDPCSR, and `coresight-cpu-debug` cannot use it. Getting the PC of a stuck core would need a PMPCSR reader at `0x7n30000`.
 - The hang was completely silent. The console (USB gadget serial) printed nothing after the start marker: no RCU stall, no dump, no hangwatch, and no reset by the hardware watchdog either.
 
+*PMPCSR reader, `tools/pcsample` (2026-12-20): blocked by debug authentication.*
+- `tools/pcsample` is an out-of-tree module. It maps each core's PMU page (`0x7n30000`), unlocks it through PMLAR, and reads PMPCSR, PMCID1SR, PMVIDSR and EDPRSR. It exports `/sys/kernel/debug/pcsample` and prints three rounds from a panic notifier. The module must be signed with the build's `certs/signing_key.pem`, or insmod fails with "Key was rejected by service".
+- All eight cores report PMDEVID = 1 (PC sampling present). But every PMPCSR read is all-ones, also on a core spinning in `yes` with cpuidle disabled.
+- EDPRSR reads `0x28b` or `0x281`: EDAD (bit 7) and EPMAD (bit 9) are set. The production fuses disable external debug and external PMU access, so PC sampling from outside the core is not available on this device. CTI halt needs the same authentication. This approach is closed; the stuck CPU must be located from in-kernel traces instead.
+
+*Faster serial shell, `tools/tb.py`.*
+- `tb.py sh "cmd" [timeout]` sends one command over the USB gadget serial console with a unique end marker and returns the output, in about 0.7 s per round trip. It retries once (Ctrl-C, resend) if no marker comes back.
+- `tb.py push LOCAL REMOTE [mode]` sends a file as one gzip+base64 here-doc and checks sha256; a 40 KB module takes about 1 s. `tb.py run script.sh` runs a local script. This replaces hand-quoted nested commands, which had left the shell at a `>` continuation prompt.
+- Pitfall: root's `mv` is aliased to `mv -i` and waits on a prompt; the tool uses `command mv -f`.
+- Pitfall: building one module target (`M=` or a single `.ko`) leaves `modules.order` incomplete, and the next `modules_install` fails. Run a full `Image modules` build before packing.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
