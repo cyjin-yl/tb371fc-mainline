@@ -396,6 +396,15 @@ Next, ml12t: rule out voltage entirely. The DT pins CX and MMCX at TURBO (`requi
 
 *ml12t (CX and MMCX pinned at TURBO in the DT): hung about 1 minute after boot.* The last kernel line came at 62 s, after the user logged in. Nothing followed: no RCU stall, no hangwatch. It was a silent hang like ml12q and ml12m-nocpu7. My read of the rail levels did not run in time, so the TURBO pin is not confirmed at run time. Still, raising the rails did not prevent the hang; at best it came sooner. Together with ml12s, an undervoltage on MX, CX or MMCX is unlikely to be the cause. Side effect of the DT change: `gcc` now reports `sync_state() pending due to 3d6a000.gmu`.
 
+*Automating the Firefox repro (2026-12-20).*
+- `tools/ctrltab` (uinput) does not work on the current kernel, because `CONFIG_INPUT_UINPUT` and `CONFIG_UHID` were off. Both are now `=m` in the 7.3 config. UHID is also needed by Bluetooth HID keyboards.
+- `tools/fftabs` drives Firefox through Marionette instead. Start Firefox with `--marionette` and with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` in its environment (chrome context needs it), for example:
+
+      systemd-run --user -M USER@ -E MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 firefox --marionette
+
+  Then run `fftabs.py restore|cycle|count`. `cycle` calls `gBrowser.tabContainer.advanceSelectedTab(1, true)`, the same call Ctrl+Tab makes.
+- Pitfall: a crashed Firefox keeps its tab list only until the next clean start. Restarting it twice without restoring replaced `previous.jsonlz4` and `recovery.*`, and the tab set was lost. Restore first (`fftabs.py restore`) before any restart.
+
 *ml12r2 (2026-12-20): hang while opening Firefox, before any key automation.* The sequence was:
 - 424 s: the panel was powered on again (DSC PPS dump, touch firmware reload, i.e. a screen unblank);
 - about 505 s: the hang, with no display error at all this time (no vblank or frame-done timeout);
