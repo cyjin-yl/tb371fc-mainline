@@ -37,6 +37,17 @@ Two practical notes:
 - A config toggle rebuilds the whole kernel, so batch the tracing options into one build.
 - A hard hang loses unsynced writes. Keep test scripts and edits synced (`sync`) before each run, and check package integrity (`rpm -Va` on recent transactions, `flatpak repair`) after a forced restart.
 
+## Unattended hang runs
+
+A hang no longer needs anyone at the tablet:
+- **Two `tb-debug-hangwatch@{0,4}` services**, each pinned to its own CPU, read `/dev/kmsg`. On an RCU stall, lockup or panic report they wait 45 s, so the USB console can drain the ftrace dump, then restart the tablet with sysrq `b`.
+- **`RuntimeWatchdogSec=30s`** (systemd, through `qcom_wdt`) covers a total freeze in which nothing can run.
+- **`tb-debug-autotest`** runs the per-CPU counter load 90 s after boot, but only while `/root/autotest` exists.
+
+The tablet falls back to Android after the restart. On the host, `hang-loop.sh IMG NAME N` repeats live boots: each round collects the previous round's logs and boots the image again.
+
+These are debug components in the card's root filesystem: `/usr/local/sbin/tb-debug-hangwatch`, `/etc/systemd/system/tb-debug-*.service`, `/etc/systemd/system.conf.d/tb-debug-watchdog.conf` and `/root/autotest`. Remove them, together with the serial root shell, when the investigation ends.
+
 ## System hangs (open)
 
 **Symptom.** Under sustained load, mostly heavy downloads over Wi-Fi (a large `dnf` install), the desktop freezes and needs a forced restart. Shutdown has also shown RCU errors.
