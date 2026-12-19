@@ -229,6 +229,14 @@ Android also splits each layer across two pipes, so the two-pipe layout is not t
 
 **Next: ml12o.** It adds a debug-only parameter, `msm.dpu_no_multirect=1` (`dpu_plane.c`), which makes both multirect paths decline. Every half-plane then gets its own SSPP; sm8250 has 8. Everything else is as in ml12m.
 
+**ml12o result: multirect is not the cause.** Every half-plane had its own SSPP (`multirect_mode=none`, `solo` in `dri/0/state`), and the session still froze. The user opened Firefox, switched a few bilibili videos and opened Zhihu, without pressing translate. About 50 s after the console marker, the first sign was `vblank timeout` / `wait for commit done returned -110` twice. Within the same second the console went silent and the serial root shell stopped answering. There was no lockup or stall message, so hangwatch never fired, and the user power-cycled.
+
+Most earlier rounds died the same way (ml12j/ml12k/burst round): a DPU frame-done or vblank timeout first, then the whole machine. The display engine stops finishing frames before the CPUs die, which points at the MDP fetch stuck on the bus, not at SSPP allocation. The debug parameter was dropped from the source.
+
+**Android runs the panel at 144 Hz** (`dumpsys display`: renderFrameRate 144, modes 30/60/120/144). The stock mode strings are `2944x1840x{30,60,120,144}x375888vid`: one DSI pixel clock for all modes, the same design as our panel driver. Our driver marks 120 Hz preferred.
+
+**Next: ml12m with the DPU core clock and MDP bandwidth pinned at maximum** (`dri/0/core_perf`, `perf_mode` fixed) before the user logs in. No rebuild needed. If the freeze goes away, the fix belongs in the DPU core-perf calculation for this 2944x1840 dual-DSI DSC mode (clock/bandwidth too low or lowered too early). Then compare with the stock `qcom,sde-*` clock and bandwidth limits.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
