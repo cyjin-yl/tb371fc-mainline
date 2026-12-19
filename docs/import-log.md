@@ -154,7 +154,8 @@ Compared with r50, the new DT differs in four ways:
 
 - the same pinned container as the 6.12 builds;
 - GCC 14.2 and binutils;
-- the shared ccache.
+- the shared ccache;
+- all cores (`-j$(nproc)`) at the lowest CPU and I/O priority (`nice -n 19 ionice -c 3`). A fixed cap such as `-j12` leaves cores idle whenever the host's other work is quiet. At lowest priority the build takes only idle time, and the host owner's jobs still win the moment they need a core. The niceness is inherited into the container (checked: `nice` inside prints 19).
 
 The config is r51's, put through `olddefconfig`. These settings differ from it:
 
