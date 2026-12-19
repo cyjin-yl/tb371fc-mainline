@@ -195,6 +195,13 @@ Both kinds fit a CPU that cannot finish a memory-system transaction (a store, a 
 
 **Next: ml12m.** The ml12l DTB, with `module_blacklist=qcom_camss,snd_soc_sm8250`, so there is no sound card and no AFE port ever starts. The test plays the same video, muted.
 
+**ml12m: no sound card, still hangs (2026-12-20).** The image had no `snd_soc_sm8250`, so no AFE port ever started. The user pressed Firefox's local translation button on a web page, and it hung about 80 s after boot.
+- **What was reported.** Only `hard LOCKUP on cpu 0`, with CPU 0 again in `cpu_idle_poll` waiting for a tick broadcast. The system died before an RCU report, and only `tb-debug-hangwatch@0` logged.
+- **Audio.** Ruled out.
+- **The idle-state DT.** The 6.12 and 7.3 `sm8250.dtsi` idle states and domain idle states are identical (labels only), so that is not a 7.3 regression in the DT.
+
+What has been ruled out so far: camera, audio, GPU, temperature, power-delivery margin (frequency cap), deep idle (it hung with idle states off), DVFS and bandwidth votes, and the two missing reserved regions. Every hang so far had network traffic or a desktop session; none of the offline runs hung (the camera app, the 20-minute CPU load, the greeter idle). Wi-Fi is ath11k on PCIe0. A stuck PCIe transaction can back up the NoC behind it, which would fit victims stuck on random slaves. ml12b hang1 showed `dw_pcie_read_dbi` in hard-IRQ context just before the end.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
