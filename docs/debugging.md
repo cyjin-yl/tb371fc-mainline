@@ -432,6 +432,13 @@ Results:
 - The other CPUs kept running: PCIe/ath11k, GPU devfreq, SMMU TLB sync and RPMh all completed.
 - Working hypothesis: a register write that the bus rejects (for example to a block whose clock or config-NoC path is off) raises an asynchronous external abort. On Qualcomm parts SError is routed to EL3, and if the secure monitor does not return, the core is lost with no Linux output. This fits the varied last drivers (GPU, GMU, DPU, SDHCI). It would also fit the watchdog not resetting, since the bite is handled by the same secure side. Not yet proven.
 
+*ml12u3/ml12u4 (2026-12-20): two silent hangs, and the hardware watchdog does not fire.*
+- ml12u3 hung less than a minute after tab cycling began, with no console output at all.
+- ml12u4: systemd was set to `RuntimeWatchdogSec=15s` (in `/etc/systemd/system.conf.d/tb-wdt.conf`; the journal confirms "hardware timeout of 15s"). The hang came within 30 ms of the start marker. The only output was `vblank timeout` / `wait for commit done returned -110`. After more than two minutes there was still no reset.
+- So in a whole-system hang the qcom_wdt bite does not reset the SoC. The bite is serviced by the secure side, so this is consistent with the secure world or the bus it uses being wedged too. The ml12u2 r1 hang did reset on its own, but only minutes later, so that reset was probably not this watchdog either.
+- Logs are not lost by a reset: the console streams over USB serial to the workstation as it is printed.
+- Workstation helpers in `tablet-sd-rescue/`: `tbready.sh` polls the serial shell every 3 s until the GNOME session is up, and `tbwatch.sh` logs when the console goes quiet and when it comes back.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
