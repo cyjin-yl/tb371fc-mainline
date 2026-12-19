@@ -386,6 +386,14 @@ So the MDSS register space itself stops answering. That is what a CPU sees when 
 
 Fix under test (ml12s): add `mmcx_w_mx_parent`/`mmcx_ao_w_mx_parent` and use them for SM8250, so genpd raises MX to at least the MMCX level.
 
+*ml12s (MMCX gets an MX parent): still hangs.* The fix took effect: `mx/sub_domains` lists `cx` and `mmcx`, and MX = MMCX = 256 at the desktop. The user held Ctrl+Tab for over a minute, and the hang came at about 117 s. The first sign was `crtc91 event 1 overflow`: frame events were still arriving but nobody consumed them. CPUs 6 and 2 did not answer the NMI backtrace. Their last traced events:
+- CPU 6, 116.617 s: GPU `fenced_write`, which completed;
+- CPU 2, 116.683 s: `a6xx_hfi_send_msg` waiting for the GMU's reply interrupt.
+
+Other CPUs were in DPU flush reads, SMMU syncs and SDHCI. Wi-Fi (ath11k over PCIe) kept working after the hang (CPU 0 at 137 s), so PCIe is not wedged. MX ≥ MMCX stays in the series as a correctness fix, but it does not cure the hang.
+
+Next, ml12t: rule out voltage entirely. The DT pins CX and MMCX at TURBO (`required-opps` on gcc → CX, and on dispcc → MMCX), and MX follows through the parents.
+
 *ml12r2 (2026-12-20): hang while opening Firefox, before any key automation.* The sequence was:
 - 424 s: the panel was powered on again (DSC PPS dump, touch firmware reload, i.e. a screen unblank);
 - about 505 s: the hang, with no display error at all this time (no vblank or frame-done timeout);
