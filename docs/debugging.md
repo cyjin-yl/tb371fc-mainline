@@ -394,6 +394,8 @@ Other CPUs were in DPU flush reads, SMMU syncs and SDHCI. Wi-Fi (ath11k over PCI
 
 Next, ml12t: rule out voltage entirely. The DT pins CX and MMCX at TURBO (`required-opps` on gcc → CX, and on dispcc → MMCX), and MX follows through the parents.
 
+*ml12t (CX and MMCX pinned at TURBO in the DT): hung about 1 minute after boot.* The last kernel line came at 62 s, after the user logged in. Nothing followed: no RCU stall, no hangwatch. It was a silent hang like ml12q and ml12m-nocpu7. My read of the rail levels did not run in time, so the TURBO pin is not confirmed at run time. Still, raising the rails did not prevent the hang; at best it came sooner. Together with ml12s, an undervoltage on MX, CX or MMCX is unlikely to be the cause. Side effect of the DT change: `gcc` now reports `sync_state() pending due to 3d6a000.gmu`.
+
 *ml12r2 (2026-12-20): hang while opening Firefox, before any key automation.* The sequence was:
 - 424 s: the panel was powered on again (DSC PPS dump, touch firmware reload, i.e. a screen unblank);
 - about 505 s: the hang, with no display error at all this time (no vblank or frame-done timeout);
