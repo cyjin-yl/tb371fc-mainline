@@ -359,6 +359,24 @@ Next: repeat the Firefox Ctrl+Tab test on ml12r.
 
 Nothing more was printed after that. The serial root shell stopped answering, and no `exceeds bandwidth` line came before the hang. The hang pattern is unchanged: the video interface stops delivering vblank, then the whole SoC wedges. The perf fix stays in the series because it fixes real display freezes, but the hang must be looked for elsewhere in the display path.
 
+*Rail levels: mainline lets MX sit below MMCX; Android never does (2026-12-20).* RPMh levels: 64 LOW_SVS, 128 SVS, 192 SVS_L1, 256 NOM.
+
+Android, awake at the home screen, from `/sys/class/regulator`:
+- MX (`pm8150a_s3_level`) = 256;
+- CX (`pm8150_s3_level`) = 256;
+- MMCX (`pm8150a_s4_level`) = 256.
+
+Android gives MMCX's level regulator an MX supply, `pm8150a_s3_mmcx_sup_level`. That supply follows MMCX (also 256), so MX ≥ MMCX always holds.
+
+Mainline ml12r3, from `/sys/kernel/debug/pm_genpd/*/perf_state`, read both at the login screen and while the user was switching Firefox tabs:
+- MX = 192;
+- CX = 192;
+- MMCX = 256.
+
+In `drivers/pmdomain/qcom/rpmhpd.c`, SM8250 gives CX an MX parent (`cx_w_mx_parent`), but plain `mmcx` has no parent. Nothing keeps MX up when the display raises MMCX, so the memories of the MMCX logic run one level under their logic. That fits a hang that needs display load and wedges the SoC with no software trace.
+
+Fix under test (ml12s): add `mmcx_w_mx_parent`/`mmcx_ao_w_mx_parent` and use them for SM8250, so genpd raises MX to at least the MMCX level.
+
 *ml12r2 (2026-12-20): hang while opening Firefox, before any key automation.* The sequence was:
 - 424 s: the panel was powered on again (DSC PPS dump, touch firmware reload, i.e. a screen unblank);
 - about 505 s: the hang, with no display error at all this time (no vblank or frame-done timeout);
