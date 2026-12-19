@@ -155,6 +155,25 @@ ml11n (`cpuidle.off=1`) still hung, but there the victim did not answer the NMI.
 - **Reading.** A store to the apps RSC that never retires. One candidate is a write into a TCS that the RSC still treats as busy. ml12f (no CPU bandwidth votes) still hung, so other RPMh users (DPU, GPU, SDHCI, Wi-Fi votes) may reach the same state.
 - **Next: ml12i.** It adds `rpmh:*` trace events, `trace_buf_size=128K` and `u_serial.console_buf_kb=16384`, so that each TCS's send and `tx_done` history leads up to the stuck write.
 
+**ml12i to ml12k: a lost console, then a full trace (2026-12-20).**
+- **ml12i lost its hang.** `u_serial.console_buf_kb=16384` asked kmalloc for 16 MiB, beyond its 4 MiB limit, so the console never registered. The u_serial patch now allocates the FIFO with `kvmalloc`.
+- **ml12j froze completely.** The user woke the screen from blank and opened a page in Firefox. 28 s later `frame done timeout` was logged, and then nothing: no stall report, and the hardware watchdog did not reset the tablet (a bite presumably goes through TZ, which cannot run then).
+- **A caveat for ml12h to ml12k.** `module_blacklist=qcom_camss` leaves sync_state pending for 163d000, 1740000, 1500000 and 9100000, which wait on camss. Their nodes keep INT_MAX votes, so every MC0 (DDR, BCM `0x50000`) vote is clamped to the maximum `0x6fffffff`. The maxed MC0 write seen in ml12h follows from this. ml12e hung with real votes, so this is not the cause.
+
+**ml12k: full trace of all eight CPUs (2026-12-20).** The user opened bilibili in Firefox.
+- **The stuck CPUs.** RCU named CPUs 3 and 7, and neither answered the NMI. Both stopped within 17 ms of each other, at about 190.55 s.
+- **Their last events.** CPU 3's last event was a GPU `fenced_write`; its fence-status read completed (0). CPU 7's last event was `sugov:7` reading the LMh throttle register, which also completed. Neither has an unfinished MMIO.
+- **The other CPUs.** They kept working for another 40 s, including RPMh sends to MC0, SH0 and others through TCS 0. So the RSC and the buses were fine.
+
+A CPU that never answers a pseudo-NMI and has no MMIO in flight is probably not running at EL1. The likely place is EL2 (the Qualcomm hypervisor), on a stage-2 fault: a touch of memory that the hypervisor or firmware protects. That explains the pattern seen so far:
+- **Random victims.** Any CPU that gets such a page can be caught.
+- **Memory pressure matters.** Firefox, Flathub and bilibili trigger it, and pure CPU load (no allocation) never does.
+- **Some hangs are total.** They take out every reporter.
+
+Comparing with Android's live DT found two reserved regions missing from ours, both in what Linux treats as free RAM: `res_xbl_uefi_log` (0x80880000, 80 KiB) and `boot_log` (0xb0000000, 512 KiB).
+
+**Next: ml12l.** It is the ml12k kernel and cmdline, with a DTB that adds both regions as `no-map`.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
