@@ -139,6 +139,14 @@ This points at the tick broadcast path: the `arch_mem_timer` interrupt from the 
 
 ml11n (`cpuidle.off=1`) still hung, but there the victim did not answer the NMI. So the broadcast path may spread the hang rather than start it.
 
+**Deep idle off: still hangs; the victim is stuck on a DPU register write (2026-12-20).** At runtime, every CPU was limited to WFI (`cpuidle/state1/disable`), which turns off the `cpu-sleep-*` states that stop the local timer. The user's camera and browser repro still hung, so the tick broadcast is not the cause.
+- **The stuck CPU.** RCU named CPU 3 (`0 ticks`, not idle), and CPU 3 did not answer the NMI.
+- **The ftrace record.** CPU 3's last event is an `rwmmio_write` with no `rwmmio_post_write`: `dpu_hw_setup_format_impl` writing `0x80000001` to SSPP offset `0x38`. It came about 21 s before the stall report, which is when the grace period began.
+- **Reading.** A store that the CPU cannot retire means the path to the slave is backed up. Earlier last accesses hit other blocks (SDHCI, GPU, SMMU, IPCC). So the shared interconnect path may be what jams, not one peripheral.
+- **Precursors.** Both hangs on 2026-12-20 came after the speaker amplifiers started (`Active_profile:music`) and after DPU errors (`vblank timeout`, `crtc event 1 overflow`).
+
+**Camera unbound: inconclusive (2026-12-20).** `qcom-camss` was unbound at runtime while WirePlumber held `/dev/video*`. That oopsed CameraManager in `v4l2_ioctl` (use after free), and the oops used up the ftrace buffer. About 4 minutes later CPU 7 stalled and did not answer the NMI. The pen kept working at first, so the other CPUs limped on. The camera may not be needed for the hang, but the oops taints this run. The repeat should keep camss from loading at boot (`module_blacklist=qcom_camss`).
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
