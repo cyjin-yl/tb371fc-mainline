@@ -426,6 +426,12 @@ Results:
 - Pitfall: root's `mv` is aliased to `mv -i` and waits on a prompt; the tool uses `command mv -f`.
 - Pitfall: building one module target (`M=` or a single `.ko`) leaves `modules.order` incomplete, and the next `modules_install` fails. Run a full `Image modules` build before packing.
 
+*ml12u2 round r1 (2026-12-20, automated): RCU stall on CPU 5 after 20 s of tab cycling.*
+- The stall line is `5-...0`. The trailing `0` means the RCU irq_work sent to CPU 5 never ran, so CPU 5 is stuck with interrupts masked. The pseudo-NMI backtrace did not arrive either.
+- CPU 5's last traced access is an SDHCI command write (offset `0x0e`, value `0x193a`, CMD25 multi-block write), and the write completed. ml12s2 ended the same way on CPU 1. That makes two of the last three stuck CPUs ending right after an SDHCI register write.
+- The other CPUs kept running: PCIe/ath11k, GPU devfreq, SMMU TLB sync and RPMh all completed.
+- Working hypothesis: a register write that the bus rejects (for example to a block whose clock or config-NoC path is off) raises an asynchronous external abort. On Qualcomm parts SError is routed to EL3, and if the secure monitor does not return, the core is lost with no Linux output. This fits the varied last drivers (GPU, GMU, DPU, SDHCI). It would also fit the watchdog not resetting, since the bite is handled by the same secure side. Not yet proven.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
