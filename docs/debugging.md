@@ -202,6 +202,22 @@ Both kinds fit a CPU that cannot finish a memory-system transaction (a store, a 
 
 What has been ruled out so far: camera, audio, GPU, temperature, power-delivery margin (frequency cap), deep idle (it hung with idle states off), DVFS and bandwidth votes, and the two missing reserved regions. Every hang so far had network traffic or a desktop session; none of the offline runs hung (the camera app, the 20-minute CPU load, the greeter idle). Wi-Fi is ath11k on PCIe0. A stuck PCIe transaction can back up the NoC behind it, which would fit victims stuck on random slaves. ml12b hang1 showed `dw_pcie_read_dbi` in hard-IRQ context just before the end.
 
+**Bursty load without network, then with Wi-Fi (2026-12-20).** `burst.py` gives every CPU random 2 to 50 ms busy bursts and 2 to 80 ms sleeps, with 1 to 16 MiB `mmap`/touch/`munmap` churn. With Wi-Fi off it ran 5.5 minutes clean. With Wi-Fi on and an endless download (about 9 MB/s) it ran another 1.5 minutes clean. Then the user opened Firefox, switched quickly between several bilibili videos and went to Zhihu, and it hung at once.
+- **The only line.** `dpu_encoder_frame_done_timeout` (enc35), then total silence, just as in ml12j.
+- **What this rules out.** The network, and CPU and memory churn as such. The trigger is display activity.
+
+**Android's idle use (read-only, 2026-12-20).** The stock cmdline has `lpm_levels.sleep_disabled=1`, but that only covers boot: after boot `sleep_disabled` is `N`, and CPU 7's C1 (power collapse) usage was already 106. So Android power-collapses the CPUs too.
+
+**The suspect: DPU virtual planes, on by default in 7.3.** `dpu_use_virtual_planes = true` in `dpu_kms.c`; 6.12 has no such option. With virtual planes, SSPPs are assigned to planes on every commit, and one SSPP can serve two planes (multirect). The stuck write in the idle-off round was in `dpu_hw_sspp_setup_multirect`/`dpu_hw_setup_format_impl`. Quick video switching in Firefox reconfigures planes all the time. A bad SSPP setup could wedge the MDP fetch, and the MDP's AXI master could then back up the memory path for everyone.
+
+**Next: ml12n.** The ml12m image with `msm.dpu_use_virtual_planes=0`. It was accepted (no "unknown parameter"), and the DRM state shows the fixed mapping `plane-0 → sspp_0`.
+
+**A separate defect: the SD card does not survive system suspend (2026-12-20).** In the first ml12n boot the tablet entered s2idle at 220 s (from the greeter). On resume:
+- **Touch.** `nvt_pm_resume` failed (-1).
+- **The SD card.** `mmc0: error -84 doing runtime resume`, then `card aaaa removed`. The root btrfs lost its device, and the system went black and unresponsive.
+
+So re-initialising the SD card after suspend fails with a CRC/tuning error. Until that is fixed, hang tests mask `sleep.target` and `suspend.target` on the card (debug only).
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
