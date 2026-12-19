@@ -42,7 +42,8 @@ Two practical notes:
 A hang no longer needs anyone at the tablet:
 - **Two `tb-debug-hangwatch@{0,4}` services**, each pinned to its own CPU, read `/dev/kmsg`. On an RCU stall, lockup or panic report they wait 45 s, so the USB console can drain the ftrace dump, then restart the tablet with sysrq `b`.
 - **`RuntimeWatchdogSec=30s`** (systemd, through `qcom_wdt`) covers a total freeze in which nothing can run.
-- **`tb-debug-autotest`** runs the per-CPU counter load 90 s after boot, but only while `/root/autotest` exists.
+- **`tb-debug-autotest.timer`** (`OnBootSec=90s`) starts the per-CPU counter load, but only while `/root/autotest` exists. Use a timer, not `ExecStartPre=sleep 90`: systemd's start timeout kills the sleep, and the service fails.
+- **`cnt.py` uses `multiprocessing.get_context("fork")`.** Python 3.14 defaults to `forkserver`, which re-imports an unguarded script; the workers then never start, and the only output is `CNT-START`.
 
 The tablet falls back to Android after the restart. On the host, `hang-loop.sh IMG NAME N` repeats live boots: each round collects the previous round's logs and boots the image again.
 
