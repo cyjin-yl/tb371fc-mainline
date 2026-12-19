@@ -396,6 +396,14 @@ Next, ml12t: rule out voltage entirely. The DT pins CX and MMCX at TURBO (`requi
 
 *ml12t (CX and MMCX pinned at TURBO in the DT): hung about 1 minute after boot.* The last kernel line came at 62 s, after the user logged in. Nothing followed: no RCU stall, no hangwatch. It was a silent hang like ml12q and ml12m-nocpu7. My read of the rail levels did not run in time, so the TURBO pin is not confirmed at run time. Still, raising the rails did not prevent the hang; at best it came sooner. Together with ml12s, an undervoltage on MX, CX or MMCX is unlikely to be the cause. Side effect of the DT change: `gcc` now reports `sync_state() pending due to 3d6a000.gmu`.
 
+*Automated repro works: hang in 9 s (ml12s2, 2026-12-20).* Setup: 18 tabs opened from recent history through Marionette, then `fftabs.py cycle 180 25`. The cycle started at 557.26 s and `event 1 overflow` appeared at 565.87 s. CPU 1 stalled and did not answer the NMI.
+
+Its last traced event, at 558.417 s, was the SDHCI command-register write in `sdhci_send_command`, from Firefox's StreamTrans (cache I/O) thread. The write completed. CPUs 4 and 6 also last traced SDHCI command writes at 558.45–558.50 s. CPU 3's last event was an SMMU sync. CPUs 0, 2 and 5 kept running until the dump at 589 s, in GMU stop, ath11k and DPU flush.
+
+Across all traced hangs, the stuck CPU's last MMIO access had completed. It then never ran another traced access and never took the pseudo-NMI. Which driver it was in varies: GPU fenced write, GMU HFI, DPU, SDHCI. That pattern points at the CPU sitting in a higher exception level (EL2 hypervisor or EL3 firmware, e.g. an SCM/PSCI call or a trapped access), or stalled on a non-MMIO memory access. Linux cannot see either.
+
+Next, ml12u: read each CPU's program counter from outside, with the CoreSight CPU debug block. EDPCSR keeps working when the core is wedged. The DT adds `arm,coresight-cpu-debug` nodes at `0x7n10000`, one per core, following the stock layout of CTI at `0x7n20000` and ETM at `0x7n40000`. Each node carries `arm,primecell-periphid` so the generic AMBA ID matches, and uses `apb_pclk` from AOSS QMP. The cmdline adds `coresight_cpu_debug.enable=1`, and hangwatch panics instead of resetting, so the panic notifier prints every CPU's PC.
+
 *Automating the Firefox repro (2026-12-20).*
 - `tools/ctrltab` (uinput) does not work on the current kernel, because `CONFIG_INPUT_UINPUT` and `CONFIG_UHID` were off. Both are now `=m` in the 7.3 config. UHID is also needed by Bluetooth HID keyboards.
 - `tools/fftabs` drives Firefox through Marionette instead. Start Firefox with `--marionette` and with `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` in its environment (chrome context needs it), for example:
