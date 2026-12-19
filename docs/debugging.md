@@ -239,6 +239,15 @@ Most earlier rounds died the same way (ml12j/ml12k/burst round): a DPU frame-don
 
 **ml12m-perf: froze at 85 s, before the clock/bandwidth pin was applied.** The first sign was again two `vblank timeout` / `-110` pairs, then silence. The only command in flight was a `find` over the `dri` debugfs directories, which reads no files. Earlier rounds froze without any command, so it is very unlikely to be the trigger, but it is recorded. Several rounds now die right after the user logs in. That is when gnome-shell applies the user's monitor configuration, possibly including a 120 → 144 Hz switch, which our panel driver does seamlessly by changing the horizontal front porch. Next round: hold at the greeter, read the session's `monitors.xml` rate, pin `core_perf`, then log in.
 
+**ml12m-perf2: pinning bandwidth does not help, and the display engine keeps running.** The DPU core clock was already at its 460 MHz maximum at the greeter. `core_perf` was set to fixed mode (clock 460 MHz, ab 13.7 GB/s, ib 16.6 GB/s, bandwidth release off) before login. The greeter runs the preferred 120 Hz mode, while the user's `monitors.xml` asks for 144.151 Hz, so every login switches 120 → 144 Hz.
+
+Timeline after the console marker:
+- **186 s:** the user logs in (`rfkill` input handler toggles).
+- **231 s:** `crtc91 event 1 overflow` starts and continues for at least 20 s (50 printed, hundreds suppressed).
+- **After that:** silence, and the tablet reset to Android.
+
+Event 1 is frame done. The hardware keeps raising frame-done interrupts at a normal rate, but the frame-event work never runs, so the event pool runs out. Here the display engine is alive while kernel work stops, which matches the full ftrace of ml12k and ml12l: one or two CPUs stop dead (no MMIO in flight, no NMI answer) while the others keep running for tens of seconds. The vblank timeouts in other rounds fit the same picture: the waiter's wakeup never runs. Display bandwidth and clock are ruled out. Next: keep the session at 120 Hz to test the refresh switch.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
