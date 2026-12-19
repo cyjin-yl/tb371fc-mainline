@@ -351,6 +351,14 @@ That frame needs 3.48 GB/s: 2944 × 2050 × 120 Hz × 4 B × 1.2 (the inefficien
 
 Next: repeat the Firefox Ctrl+Tab test on ml12r.
 
+*ml12r Ctrl+Tab (2026-12-20): still hangs, so this bug is not the hang.* The user restored Firefox tabs and held Ctrl+Tab. The logged sequence was:
+- after boot, `planestorm` rejections only, each a real per-frame value;
+- nearly 4 minutes with no display errors;
+- 345.40 s: `vblank timeout` and `wait for commit done returned -110`, twice;
+- 346.10 s: `enc35 frame done timeout`.
+
+Nothing more was printed after that. The serial root shell stopped answering, and no `exceeds bandwidth` line came before the hang. The hang pattern is unchanged: the video interface stops delivering vblank, then the whole SoC wedges. The perf fix stays in the series because it fixes real display freezes, but the hang must be looked for elsewhere in the display path.
+
 *Why frames exceed the limit, and compression.*
 - The limit is the same as Android's. The stock DT has `qcom,sde-max-bw-high-kbps = 16600000` and `qcom,sde-max-bw-low-kbps = 13700000`.
 - The desktop already uses Qualcomm UBWC compression. In the debugfs state, gdm's primary plane is XR30 with modifier `0x0500000000000001` (`DRM_FORMAT_MOD_QCOM_COMPRESSED`), picked by mutter and Mesa.
