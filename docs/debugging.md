@@ -100,6 +100,14 @@ That points at the SoC interconnect starving or deadlocking under concurrent DMA
 
 Next, ml12d enables the interconnect debugfs test client, which is debug only and not part of the series. It will read `interconnect_summary` under load, then pin the DDR and NoC votes at maximum and rerun the load. Remaining 7.3-vs-6.12 diffs to inspect: `sdhci-msm` (266 changed lines), `rpmhpd` (268) and the sm8250 interconnect provider (738).
 
+**ml12d/ml12e: interconnect votes (2026-12-19).**
+- **A real defect, fixed.** 7.3 marks `CRYPTO_DEV_QCE` as `depends on BROKEN`, so nothing binds `crypto@1dfa000`. Its interconnect path makes fw_devlink hold the `sync_state()` of `mc_virt` (163d000) and `aggre2_noc` (1700000) forever (`sync_state() pending due to 1dfa000.crypto`). Every path therefore keeps its boot-time INT_MAX vote, and DDR, LLCC and all NoCs stay at maximum. The device DTS now disables the node. With that, `sync_state()` runs and the votes fall to what the consumers request: about 3.7 GB/s average and 5.4 GB/s peak on EBI, and 1.7 GB/s for MDP.
+- **Not the hang.** The system hung both with all votes at maximum (every run before ml12e) and with real votes (ml12e: CPU 7, `0 ticks this GP`, no answer to the pseudo-NMI). So bandwidth starvation is refuted.
+- **Still open.** `xm_sdc2`/`qhs_sdc2` carry no vote while idle. The SD controller only votes while it is active.
+- **ml12e's victim.** CPU 7's last MMIO was the SDHCI command-register write that starts a CMD18 (multi-block read with ADMA), issued from Firefox's cache I/O thread.
+
+**Next: CPU load alone.** Every root-shell test with little CPU load stayed clean, and every full desktop session hung. The llvmpipe desktop (ml12c), which loads all eight cores, hung fastest. The next test is an all-core CPU load from the root shell with no session and no I/O. A hang would point at CPU power delivery or limits (LMh/BCL), not at a peripheral.
+
 **ml12: name the device.** `CONFIG_TRACE_MMIO_ACCESS` records every `readl`/`writel` through the `rwmmio` trace events. ml12 boots with `trace_event=rwmmio:* trace_buf_size=64K rcupdate.rcu_cpu_stall_ftrace_dump=1`. When RCU reports the stall it dumps the trace buffer; the stuck CPU's last `rwmmio_read` without a matching `rwmmio_post_read` gives the register address and the calling function. The small per-CPU buffer keeps the dump short over the USB console. Tracing costs throughput, so it stays off the release cmdline.
 
 **Noise, fixed: q6afe "Unknown cmd 0x100f6".** 0x100f6 is the acknowledgement of `AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST`, which `q6afe_unvote_lpass_core_hw()` sends without waiting when audio goes idle. The callback did not list it, so every idle logged an error. The patch accepts the acknowledgement. It is unrelated to the hang, but an MMIO to the LPASS codec macros after this unvote is on the ml12 watch list.
