@@ -290,6 +290,10 @@ Last completed access per CPU (`pa.py`):
 
 **GPU register access appears in every trace with data** (ml12k, gpuon, ml12p). Next, ml12q: `gpu@3d00000` and `gmu@3d6a000` disabled in DT, so GNOME and Firefox render on the CPU. If Ctrl+Tab no longer freezes, the GPU (or its bus traffic) is the trigger.
 
+**ml12q (GPU and GMU disabled in DT): the GPU is not the cause.** There was no `3d00000.gpu` device, and gnome-shell rendered on the CPU. The user logged in at ~160 s and switched tabs with Ctrl+Tab. At 189.5 s came `enc35 frame done timeout`, then total silence: no RCU report, no shell.
+
+Every freeze so far has had both the DSI panel scanning out (the display errors come first) and heavy root-filesystem I/O on the SD card (restoring Firefox tabs; SD commands and SD-domain TLB syncs in the traces). The unattended runs that never froze (cnt.py, burst.py) did little disk I/O. Next, unattended at the greeter: sustained SD read/write stress with no user session.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
