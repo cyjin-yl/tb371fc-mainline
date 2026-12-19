@@ -174,6 +174,20 @@ Comparing with Android's live DT found two reserved regions missing from ours, b
 
 **Next: ml12l.** It is the ml12k kernel and cmdline, with a DTB that adds both regions as `no-map`.
 
+**ml12l: the reserved regions do not fix it (2026-12-20).** The user played a video on bilibili. The first frames were fine, and then it hung.
+- **The order of events.** First the buddy watchdog reported `hard LOCKUP on cpu 0`: CPU 0 was in `cpu_idle_poll`, waiting for a tick broadcast. Then RCU named CPU 7, which did not answer the NMI.
+- **CPU 7's last events.** It was coming out of a power-collapse idle state: CPU_PM_EXIT → `gic_cpu_pm_notifier` → `gic_cpu_sys_reg_init`. Its last event is a completed read of `GICD_CTLR` (`0x12`). The ICC system-register writes come next, and those are not traced.
+- **The broadcast link.** CPU 0's wait is the same broadcast wait seen in the first camera hang. A dead CPU 7 that owns the broadcast interrupt would leave the idle CPUs without their timers.
+- **Automatic restart.** `tb-debug-hangwatch` restarted the tablet into Android.
+
+**The victims so far, by kind:**
+- **(a) A store that never retires:** the DPU SSPP write (idle states off) and the RSC TCS `CMD_DATA` write (ml12h).
+- **(b) A CPU that stops with no MMIO in flight and never answers the NMI:** after `sugov:7` and a GPU fenced write (ml12k), and in the GIC CPU-interface re-init after idle (ml12l).
+
+Both kinds fit a CPU that cannot finish a memory-system transaction (a store, a barrier, a GIC stream access). Every load that triggers it is bursty (browser, video, store). Steady all-core load for 20 minutes never did, and neither did a fixed low clock without cpufreq (ml12f); only bursty load has. So power delivery is now a suspect: load steps on the CPU rails (di/dt droop).
+
+**Next: a frequency cap at runtime.** The ml12l image again, with every policy's `scaling_max_freq` lowered. This gives more voltage margin and smaller load steps.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
