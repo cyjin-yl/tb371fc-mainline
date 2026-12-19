@@ -294,6 +294,29 @@ Last completed access per CPU (`pa.py`):
 
 Every freeze so far has had both the DSI panel scanning out (the display errors come first) and heavy root-filesystem I/O on the SD card (restoring Firefox tabs; SD commands and SD-domain TLB syncs in the traces). The unattended runs that never froze (cnt.py, burst.py) did little disk I/O. Next, unattended at the greeter: sustained SD read/write stress with no user session.
 
+**Unattended SD stress (ml12m, greeter only): no freeze.** Six minutes of 256 MiB `O_DIRECT` write/read loops plus small-file reads with cache drops ran clean. So did eight minutes of `kmscube -A` (GPU rendering, atomic page flips) with the same SD stress. Heavy storage I/O alone and plain page flipping do not freeze the tablet.
+
+**`planestorm` and a DPU bandwidth-check bug.** `planestorm` (Rust, static musl, raw DRM ioctls) is a plane-churn stress closer to rapid tab switching. Every frame it allocates fresh dumb buffers, enables a random set of planes (up to the mixer width and beyond, some scaled), commits non-blocking and frees the previous frame's buffers. It uses fixed dark colours so the panel does not flash.
+
+After about 40 frames, every commit was rejected:
+
+    dpu_core_perf_crtc_check: exceeds bandwidth: 16872452kb > 16600000kb
+
+The value stayed the same whatever the frame contained. Even a primary-only modeset was rejected. With `drm.debug=0x10`, one primary-only frame showed:
+
+    dpu_core_perf_crtc_check: crtc=91 clk_rate=760435200 core_ib=800000 core_ab=3476276
+    dpu_core_perf_aggregate:  crtc=91 bw=16872451200
+
+The frame being checked needs 3.48 GB/s (2944 × 2050 × 120 Hz × 4 B × 1.2), yet the limit was compared against 16.87 GB/s. `dpu_core_perf_crtc_check()` writes the new state's needs into the new state's `new_perf`. But `dpu_core_perf_aggregate()` sums `tmp_crtc->state`, the committed state, which during atomic check is the previous frame. Mainline master still does this.
+
+Two effects:
+1. A frame above the hardware limit passes whenever the previous frame was small, and is committed. The display engine then demands more bandwidth than the bus can supply.
+2. Once such a frame is committed, every later commit is rejected with `-E2BIG` until the CRTC is reset, so the compositor's output freezes.
+
+The `E2BIG` seen with `dpu_use_virtual_planes=0` (ml12n) went through the same check.
+
+**Fix (in tree, to be exported):** `dpu_core_perf_aggregate()` takes the atomic state. During check, each CRTC contributes its new state when it is part of the commit, and its committed state otherwise. The bus-vote path passes `NULL`, because after the swap the committed states are already the new ones. Next: confirm with `planestorm` that over-limit frames are rejected and in-limit frames pass, then repeat the Ctrl+Tab test.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
