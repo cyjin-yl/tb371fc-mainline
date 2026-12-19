@@ -296,26 +296,53 @@ Every freeze so far has had both the DSI panel scanning out (the display errors 
 
 **Unattended SD stress (ml12m, greeter only): no freeze.** Six minutes of 256 MiB `O_DIRECT` write/read loops plus small-file reads with cache drops ran clean. So did eight minutes of `kmscube -A` (GPU rendering, atomic page flips) with the same SD stress. Heavy storage I/O alone and plain page flipping do not freeze the tablet.
 
-**`planestorm` and a DPU bandwidth-check bug.** `planestorm` (Rust, static musl, raw DRM ioctls) is a plane-churn stress closer to rapid tab switching. Every frame it allocates fresh dumb buffers, enables a random set of planes (up to the mixer width and beyond, some scaled), commits non-blocking and frees the previous frame's buffers. It uses fixed dark colours so the panel does not flash.
+**`planestorm` and a DPU bandwidth-check bug (2026-12-19).**
 
-After about 40 frames, every commit was rejected:
+*Method.* `planestorm` is a Rust tool: static musl, raw DRM ioctls, source under `tools/planestorm/`. It churns planes the way rapid tab switching does. Usage: stop gdm, then run `planestorm [seconds] [max_overlays]`.
+
+Each frame it:
+- allocates fresh dumb buffers;
+- enables a random set of planes, some scaled, sized up to the mixer width and beyond;
+- commits non-blocking;
+- frees the previous frame's buffers.
+
+Fills are fixed dark grey (`0x202020` primary, `0x282828` overlays), so the panel does not flash.
+
+*Symptom.* After about 40 frames, every commit failed with `-E2BIG`:
 
     dpu_core_perf_crtc_check: exceeds bandwidth: 16872452kb > 16600000kb
 
-The value stayed the same whatever the frame contained. Even a primary-only modeset was rejected. With `drm.debug=0x10`, one primary-only frame showed:
+The number stayed the same whatever the frame held. Even a primary-only modeset was rejected. `drm.debug=0x10` on one primary-only frame showed:
 
     dpu_core_perf_crtc_check: crtc=91 clk_rate=760435200 core_ib=800000 core_ab=3476276
     dpu_core_perf_aggregate:  crtc=91 bw=16872451200
 
-The frame being checked needs 3.48 GB/s (2944 × 2050 × 120 Hz × 4 B × 1.2), yet the limit was compared against 16.87 GB/s. `dpu_core_perf_crtc_check()` writes the new state's needs into the new state's `new_perf`. But `dpu_core_perf_aggregate()` sums `tmp_crtc->state`, the committed state, which during atomic check is the previous frame. Mainline master still does this.
+That frame needs 3.48 GB/s: 2944 × 2050 × 120 Hz × 4 B × 1.2 (the inefficiency factor). The check compared 16.87 GB/s against the 16.6 GB/s limit (`max_bw_high`).
 
-Two effects:
-1. A frame above the hardware limit passes whenever the previous frame was small, and is committed. The display engine then demands more bandwidth than the bus can supply.
-2. Once such a frame is committed, every later commit is rejected with `-E2BIG` until the CRTC is reset, so the compositor's output freezes.
+*Cause.* The DPU perf code reads the previous frame's numbers in three places (`drivers/gpu/drm/msm/disp/dpu1/`; mainline master has all three):
 
-The `E2BIG` seen with `dpu_use_virtual_planes=0` (ml12n) went through the same check.
+1. **Plane numbers are computed too late.** `plane_fetch_bw` and `plane_clk` are filled only in `dpu_plane_sspp_atomic_update()` (`dpu_plane.c`), which runs at commit time. During `atomic_check` the new plane state holds the values copied from that plane's last commit. A newly enabled plane counts as 0, and a resized plane counts at its old size.
+2. **Clock uses committed planes.** `_dpu_core_perf_calc_clk()` (`dpu_core_perf.c`) walks `drm_atomic_crtc_for_each_plane(plane, crtc)`, the planes currently on the CRTC, and reads `plane->state`, which is the committed state.
+3. **The limit check sums committed CRTC states.** `dpu_core_perf_crtc_check()` writes the new frame's needs into the new CRTC state. But `dpu_core_perf_aggregate()` sums `tmp_crtc->state`, the committed state, which during check is the previous frame. The `-E2BIG` decision is therefore made on the previous frame.
 
-**Fix (in tree, to be exported):** `dpu_core_perf_aggregate()` takes the atomic state. During check, each CRTC contributes its new state when it is part of the commit, and its committed state otherwise. The bus-vote path passes `NULL`, because after the swap the committed states are already the new ones. Next: confirm with `planestorm` that over-limit frames are rejected and in-limit frames pass, then repeat the Ctrl+Tab test.
+*Effects.*
+- A frame above the bus limit passes whenever the previous frame was small, and gets committed. `planestorm`'s frame ~40 did exactly this.
+- From then on every commit is checked against that committed over-limit frame and fails with `-E2BIG`, even a modeset to the primary plane alone. The screen freezes. Restarting gdm could not draw a frame either; only a reboot recovered.
+- Bus votes (`core_ab`/`core_ib`) and the core clock are one frame late. On a frame that grows, the hardware fetches more than was voted for until the next commit. This was not observed directly here (ml12m-perf2 pinned the votes and still hung).
+- The `-E2BIG` with `dpu_use_virtual_planes=0` (ml12n) went through the same check.
+
+*Not proven.* Whether this causes the whole-system hang is not shown. The over-limit frame that `planestorm` committed did not hang the hardware, and the system stayed responsive over serial. The system hang has no `exceeds bandwidth` line before it. This bug explains display freezes, not CPU stalls.
+
+*Also seen, not fixed.* `dpu_crtc_atomic_check()` calls `atomic_inc(&bandwidth_ref)` before `dpu_core_perf_crtc_check()`, including for checks that then fail or are TEST_ONLY. The matching decrement is on frame-done and disable, so references may leak. This needs reading before any change.
+
+*Upstream.* A search reported a commit "drm/msm/dpu: compute the CRTC bandwidth from the state being checked" (480ba24). Master as fetched on 2026-12-19 still reads `tmp_crtc->state` in the aggregate, and still computes the plane numbers only at update time.
+
+*Fix (in tree, to be exported as one patch):*
+- `dpu_plane_calc_perf(plane_state, mode)` computes `plane_fetch_bw` and `plane_clk` from the pipe configuration. `dpu_crtc_atomic_check()` calls it for each new plane state on the CRTC after the planes are assigned. `dpu_plane_sspp_atomic_update()` no longer computes them.
+- `_dpu_core_perf_calc_clk()` walks the planes of the CRTC state being checked (`drm_atomic_crtc_state_for_each_plane_state`).
+- `dpu_core_perf_aggregate()` takes the atomic commit. During check, each CRTC contributes its new state if it is in the commit and its committed state otherwise. The bus-vote path passes `NULL`, because after the swap the committed states are the new ones.
+
+*Verify next.* Run `planestorm` on the fixed kernel. Over-limit frames should be rejected, in-limit frames should pass, and there should be no stuck `-E2BIG`. Then repeat the Ctrl+Tab test.
 
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
