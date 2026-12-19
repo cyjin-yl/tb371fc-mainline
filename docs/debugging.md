@@ -257,6 +257,24 @@ Timeline after the console marker:
 
 CPU 7 (the prime core, alone in its cluster) is now the CPU that dies in most rounds with a usable trace (ml12h, ml12k, ml12l, ml12l-cap, ml12m-120). Next: take CPU 7 offline at runtime before login. If the freeze goes away, the fault is in CPU 7's own power/idle/frequency path.
 
+**ml12m-nocpu7: CPU 7 is not the cause.** CPU 7 was taken offline at runtime (`psci: CPU7 killed`). The user restored their Firefox tabs and switched tabs rapidly with Ctrl+Tab, which froze the tablet at once. Nothing reached the console after the marker. Rapid Ctrl+Tab in Firefox is the fastest repro so far.
+
+**ml12m-gpuon: GPU runtime PM is not the cause, and the SMMU shows up.** `3d00000.gpu` and `3d6a000.gmu` were held active with `power/control=on`. Ctrl+Tab froze it again. This time the RCU stall dump fired: CPU 1 stalled, and the grace-period kthread was starved on CPU 3. Neither CPU answered the NMI.
+
+The ftrace buffer was dumped, and every CPU's last event was a completed access (`pa.py`):
+
+| CPU | Last event | Time |
+|---|---|---|
+| 1, 3, 4, 5 | `qcom_smmu_tlb_sync` (write TLBSYNC, poll TLBSTATUS until 0) | 117.2–117.5 s |
+| 2 | GPU `fenced_write` | 117.4 s |
+| 6 | `a6xx_gpu_busy` (devfreq) | 117.4 s |
+| 7 | `sugov`, RPMh/L3 | 118.1 s |
+| 0 | DPU interrupts | until 138 s |
+
+So seven of eight CPUs went quiet within one second, and four of them had just synced TLBs. The two context banks synced sit at offsets 0x887f0 and 0x907f0 of one ioremap. That matches the apps SMMU (0x15000000, 1 MiB, context banks from +0x80000) as context banks 8 and 16, to be confirmed with `/proc/vmallocinfo`. There were no SMMU fault messages.
+
+Rapid tab switching maps and unmaps many buffers, and each unmap syncs the TLB. New lead: an apps SMMU TLB invalidation stalls a client (display fetch) or the bus while the display is scanning out, and CPUs then die on their next access. Next: identify which devices own context banks 8 and 16, then compare with how the stock kernel configures the apps SMMU.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
