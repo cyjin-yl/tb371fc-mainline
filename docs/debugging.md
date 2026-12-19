@@ -218,7 +218,7 @@ What has been ruled out so far: camera, audio, GPU, temperature, power-delivery 
 
 So re-initialising the SD card after suspend fails with a CRC/tuning error. Until that is fixed, hang tests mask `sleep.target` and `suspend.target` on the card (debug only).
 
-**Virtual planes cannot be turned off on this panel (ml12n, 2026-12-20).** With `msm.dpu_use_virtual_planes=0`, every gnome-shell page flip failed with `drmModeAtomicCommit: E2BIG`, and the session stayed black. The panel is 2944 pixels wide, beyond one layer mixer (2560), so the CRTC uses two mixers. A full-screen plane then needs one pipe per half. The fixed mapping can only do that with parallel multirect on one SSPP, which the buffers in use do not allow, so the commit fails. Virtual planes give each half its own SSPP.
+**Virtual planes cannot be turned off on this panel (ml12n, 2026-12-19).** With `msm.dpu_use_virtual_planes=0`, every gnome-shell page flip failed with `drmModeAtomicCommit: E2BIG`, and the session stayed black. The panel is 2944 pixels wide, beyond one layer mixer (2560), so the CRTC uses two mixers. A full-screen plane then needs one pipe per half. The fixed mapping can only do that with parallel multirect on one SSPP, which the buffers in use do not allow, so the commit fails. Virtual planes give each half its own SSPP.
 
 **What Android's SDE does (live DT, read-only):**
 - **Line widths.** `qcom,sde-sspp-linewidth = 4096`, `qcom,sde-mixer-linewidth = 2560`, `qcom,sde-dsc-linewidth = 2048`.
