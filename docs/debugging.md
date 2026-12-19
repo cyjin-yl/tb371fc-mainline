@@ -91,6 +91,15 @@ Two practical notes:
 - **Memory map, checked against Android's live tree.** Android never maps two fixed regions that 7.3 uses as RAM: `res_xbl_uefi_log` (0x80880000, 80 KiB) and `boot_log` (0xb0000000, 512 KiB). Both are bootloader log buffers and are being added for parity. Android's other hole, 0xffc00000 (128 KiB), is its dynamically placed `mailbox_region`, not firmware memory. a650 does not enable IFPC, so the GMU power collapse is not involved.
 - **Next: ml12c.** The same kernel with the GPU and GMU nodes disabled (the desktop renders with llvmpipe), under the same load. If it does not hang, the GPU path (LLCC slices, SMMU, GMU bandwidth votes) is next.
 
+**ml12c: GPU off, still hangs (2026-12-19).** With the GPU and GMU nodes disabled (llvmpipe desktop), the system hung about 3 s after the I/O stress started (Wi-Fi download plus a 4 GB SD write). The hang was silent: no RCU report, and the USB shell was dead. The last console line was `dpu_encoder_frame_done_timeout`. The GPU is therefore not required. The pattern across all runs:
+- display off + stress: clean;
+- display scanning + session activity + DMA-heavy I/O: hang;
+- several CPUs lost on ordinary memory accesses.
+
+That points at the SoC interconnect starving or deadlocking under concurrent DMA. Ruled out by reading the source: 7.3 programs no NoC QoS on sm8250, and the LLCC slice table is unchanged from 6.12 (`need_llcc_cfg` only became `skip_llcc_cfg`, with the same effect).
+
+Next, ml12d enables the interconnect debugfs test client, which is debug only and not part of the series. It will read `interconnect_summary` under load, then pin the DDR and NoC votes at maximum and rerun the load. Remaining 7.3-vs-6.12 diffs to inspect: `sdhci-msm` (266 changed lines), `rpmhpd` (268) and the sm8250 interconnect provider (738).
+
 **ml12: name the device.** `CONFIG_TRACE_MMIO_ACCESS` records every `readl`/`writel` through the `rwmmio` trace events. ml12 boots with `trace_event=rwmmio:* trace_buf_size=64K rcupdate.rcu_cpu_stall_ftrace_dump=1`. When RCU reports the stall it dumps the trace buffer; the stuck CPU's last `rwmmio_read` without a matching `rwmmio_post_read` gives the register address and the calling function. The small per-CPU buffer keeps the dump short over the USB console. Tracing costs throughput, so it stays off the release cmdline.
 
 **Noise, fixed: q6afe "Unknown cmd 0x100f6".** 0x100f6 is the acknowledgement of `AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST`, which `q6afe_unvote_lpass_core_hw()` sends without waiting when audio goes idle. The callback did not list it, so every idle logged an error. The patch accepts the acknowledgement. It is unrelated to the hang, but an MMIO to the LPASS codec macros after this unvote is on the ml12 watch list.
