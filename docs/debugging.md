@@ -359,6 +359,14 @@ Next: repeat the Firefox Ctrl+Tab test on ml12r.
 
 Nothing more was printed after that. The serial root shell stopped answering, and no `exceeds bandwidth` line came before the hang. The hang pattern is unchanged: the video interface stops delivering vblank, then the whole SoC wedges. The perf fix stays in the series because it fixes real display freezes, but the hang must be looked for elsewhere in the display path.
 
+*SD card after repeated hard power-offs (2026-12-20).* All checks were clean:
+- From Android, `fsck.exfat` 1.2.3 (check only) on the exFAT boot partition found no errors.
+- In Fedora (ml12r2), `btrfs device stats /` showed 0 for write, read, flush, corruption and generation errors.
+- A read-only `btrfs scrub start -B -r /` read 7.42 GiB in 2 min 15 s at 56 MiB/s and found no errors.
+- dmesg had no mmc I/O errors and no btrfs csum or other errors.
+
+The many forced resets have not damaged the card, and btrfs's copy-on-write held up.
+
 *Why frames exceed the limit, and compression.*
 - The limit is the same as Android's. The stock DT has `qcom,sde-max-bw-high-kbps = 16600000` and `qcom,sde-max-bw-low-kbps = 13700000`.
 - The desktop already uses Qualcomm UBWC compression. In the debugfs state, gdm's primary plane is XR30 with modifier `0x0500000000000001` (`DRM_FORMAT_MOD_QCOM_COMPRESSED`), picked by mutter and Mesa.
