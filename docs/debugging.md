@@ -9,6 +9,7 @@ The tablet has no reachable UART, and stock Android reserves no `ramoops` region
 - The gadget has two ACM functions. `GS0` is the debug shell; `GS1` carries only the kernel console (`console=ttyGS1` in [`configs/cmdline.txt`](../configs/cmdline.txt)).
 - `CONFIG_U_SERIAL_CONSOLE=y` alone does not register a console. u_serial attaches one only when the configfs attribute asks for it, so [`boot/init`](../boot/init) writes `1` to `functions/acm.GS1/console` before linking the function. Without it `console=ttyGS1` silently registers nothing.
 - On the host, a small logger reads the `-if02` port of the tablet's `/dev/serial/by-id` entry and prefixes each line with the host time. The console replays the log buffer when it attaches, so boot messages arrive too.
+- The console FIFO in u_serial is 8 KiB, and what does not fit is dropped (`[missed N bytes]`). A stall's ftrace dump is megabytes printed in a fraction of a second; the first ml12 dump lost 1.9 MB, including the stuck CPU's newest events. The `u_serial.console_buf_kb=` parameter (series patch) enlarges the FIFO for debug boots (ml12b: 4096). After a hang, wait about two minutes before forcing a restart, so the FIFO drains.
 - The log contains the bootloader command line and with it the serial number. Keep it on the host; commit only filtered excerpts.
 
 ## Debug options stay built in
@@ -78,6 +79,8 @@ Two practical notes:
 - Several hangs were silent: no stall report at all, the screen simply froze. They came under heavy I/O (Flathub installs, downloads, SD writes).
 - ml11n added `cpuidle.off=1` and still hung. The RCU stall report named CPU 3, and `Sending NMI from CPU 7 to CPUs 3` ended with "these CPUS still haven't responded to the NMI".
 - A CPU that is not idle and does not take a pseudo-NMI is stuck inside one instruction: a bus (MMIO) access that never completes, or a firmware call. It is not a lock or a loop with interrupts masked. cpuidle is refuted too.
+
+**ml12, first hang (2026-12-19).** CPU 7 stalled and did not answer the pseudo-NMI. CPU 6, waiting on a cross-call to it, reported a soft lockup. The grace period began at about 302.0 s, about 1 s after the four amplifiers started (300.99 s, one start, likely a notification sound). The ml10a login hang also followed an amplifier start by about 2 s; ml11n had no amplifier start in the two minutes before its stall. The ftrace dump arrived but lost its newest 1.9 MB through the console FIFO (above). ml12b repeats the test with a 4 MiB FIFO and 32 KiB per-CPU trace buffers.
 
 **ml12: name the device.** `CONFIG_TRACE_MMIO_ACCESS` records every `readl`/`writel` through the `rwmmio` trace events. ml12 boots with `trace_event=rwmmio:* trace_buf_size=64K rcupdate.rcu_cpu_stall_ftrace_dump=1`. When RCU reports the stall it dumps the trace buffer; the stuck CPU's last `rwmmio_read` without a matching `rwmmio_post_read` gives the register address and the calling function. The small per-CPU buffer keeps the dump short over the USB console. Tracing costs throughput, so it stays off the release cmdline.
 
