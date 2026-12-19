@@ -351,6 +351,14 @@ That frame needs 3.48 GB/s: 2944 × 2050 × 120 Hz × 4 B × 1.2 (the inefficien
 
 Next: repeat the Firefox Ctrl+Tab test on ml12r.
 
+*Why frames exceed the limit, and compression.*
+- The limit is the same as Android's. The stock DT has `qcom,sde-max-bw-high-kbps = 16600000` and `qcom,sde-max-bw-low-kbps = 13700000`.
+- The desktop already uses Qualcomm UBWC compression. In the debugfs state, gdm's primary plane is XR30 with modifier `0x0500000000000001` (`DRM_FORMAT_MOD_QCOM_COMPRESSED`), picked by mutter and Mesa.
+- Mainline's `_dpu_plane_calc_bw()` counts the uncompressed size (`src_w × vtotal × fps × bpp`, times a downscale factor). It does not divide by a compression ratio. The estimate is therefore conservative: a frame that would fit is sometimes rejected, and the compositor then composes it on the GPU.
+- A full-screen layer at 120 Hz costs about 3.5 GB/s. Mutter normally scans out a single plane, so the desktop rarely gets near the limit.
+- `planestorm` deliberately uses linear dumb buffers, up to 7 large overlays and downscaling, so it reaches the limit at about 5 large layers.
+- Android behaves the same way. Its hardware composer test-commits a layer layout and falls back to GPU composition when the driver rejects it.
+
 **ml12f: no cpufreq at all, still hangs (2026-12-19).** Removing `interconnects` from the CPU nodes made the CPU OPP tables invalid: their `opp-peak-kBps` has no path left ("opp key field not found"). qcom-cpufreq-hw then failed to register, and the CPUs stayed at the bootloader frequency. The run had the desktop session plus eight busy-loops at about 50 °C. CPU 2 stalled after about 7 minutes. So DVFS, L3/DDR votes from cpufreq and temperature are all refuted; at lower clocks it only took longer.
 
 ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happen … Possible timer handling issue`, and the victim always shows `0 ticks this GP`. A CPU that takes no timer tick, no IPI and no pseudo-NMI may still be executing, just deaf to interrupts. The other CPUs then hang on cross-calls to it (the soft lockup in `smp_call_function_single` seen on ml12).
