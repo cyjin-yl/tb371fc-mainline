@@ -652,6 +652,9 @@ Two test images follow from this:
     - Firefox tab switching plus reclaim froze in seconds.
   - Freezes come faster as the GPU and display get busier. Working hypothesis: under reclaim, GPU or display buffers end up on physical pages that a device access then wedges on (XPU or protected memory, bus error), reached through the SMMU. That would also explain why the stuck CPU and its last access vary.
   - Next: the same run with Firefox using software rendering.
+- Firefox with software rendering (`LIBGL_ALWAYS_SOFTWARE=1`, `MOZ_WEBRENDER_SOFTWARE=1`; Firefox held no `renderD` fd), tab cycle plus memstress: froze about 1 s after the start, at free 463 MB. Firefox's own GPU use is not needed.
+- Battery current at the last heartbeat before each freeze ranged from 745 mA (the idle-Firefox freeze) to 2.47 A. Across 1169 heartbeats the median is 978 mA and p95 1.71 A. Current or supply droop is not the trigger, at the 1 s sampling available.
+- Next: gdm stopped, headless Firefox tab cycle plus memstress (no display or compositor at all).
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
