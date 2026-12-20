@@ -27,7 +27,8 @@ while [ $(date +%s) -lt $end ]; do
   sleep 5
 done
 if [ -z "$up" ]; then
-  log "no shell with wdtd armed in 300 s"
+  log "no shell with wdtd armed in 300 s: sysrq reboot through whatever shell answers"
+  timeout 10 python3 tb.py sh "echo b > /proc/sysrq-trigger" 3 > /dev/null 2>&1
   wait_android 300 && result skip; result stuck
 fi
 log "up: $(echo "$o" | grep -o 'K=[^ ]*')"
