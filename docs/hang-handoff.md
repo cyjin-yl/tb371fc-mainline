@@ -34,8 +34,6 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 
 - The freeze needs many processes loading every core together with heavy memory activity.
 - **Synthetic reproducer found (14:34):** `memstress.py 150 240 churn`, then `tlbstorm.py` plus `membw.py` together, with gdm stopped, freezes at once. See debugging.md, "all1". Next: split tlbstorm from membw.
-  - If it freezes: the CPU, cache, interconnect or DDR path under all-core memory traffic. Then compare with fewer cores and with big cores only.
-  - If it survives: add memstress on top, then try a non-Firefox multi-process load.
 
 ## Restore when done
 
