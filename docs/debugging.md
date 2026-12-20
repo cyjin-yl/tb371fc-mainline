@@ -556,6 +556,36 @@ Results:
   - nothing after that.
 - The stuck CPU in ml12u2 r1 had no arch_timer or GIC accesses in its last events, so this is not a universal last step. GIC/broadcast-timer interrupt migration during shutdown is noted as a lead.
 
+*ml12y (2026-12-20): reserving 0xffc00000 as no-map does not help.*
+- Linux maps `0xffc00000-0xffc1ffff`, Android does not. The stock DTB shows this is Android's dynamically placed `mailbox_region` (no-map, 0x20000, 0x400000 alignment), not a fixed hole.
+- ml12y adds a no-map reservation there. It hung about one minute into the tab cycle: the USB serial vanished, then the tablet reset to Android. Ruled out.
+
+*Whole-tree DTB comparison with Android: the remaining hardware differences.*
+The running Android DTB was compared node by node with the 7.3.9 DTB. Binding-syntax differences aside, these differ in hardware behaviour:
+- SMMU:
+  - Android's apps_smmu and kgsl_smmu have no `dma-coherent`; mainline marks both coherent.
+  - Android does not put sdhc_2 or UFS behind apps_smmu; mainline does (SID 0x4a0 for SD).
+  - Android sets `qcom,skip-init` and per-SID ACTLR values; mainline has neither.
+- Interconnect votes missing in mainline but present in Android:
+  - sdhc_2: SDCC2→EBI and CPU→SDCC2 (config NoC);
+  - MDSS: CPU→DISPLAY_CFG (config NoC register path);
+  - PCIe0: PCIe→EBI and CPU→PCIE_0_CFG;
+  - both SMMUs have their own bus votes (mainline's arm-smmu has no interconnect support, so this one cannot be mirrored in DT).
+- SD power: Android keeps vmmc/vqmmc (l9c, l6c) in HPM and always on (`qcom,vdd-always-on`, `restore-after-cx-collapse`, `pwr-gpios` GPIO 75). Mainline allows LPM via `regulator-allow-set-load`. GPIO 75 is already output-high from the bootloader under mainline.
+- Display: Android has refgen `proxy-consumer-enable` and `regulator-enable-ramp-delay = <5>`, no MDSS reset, and a separate display RSC.
+
+Two test images follow from this:
+- **ml12z**: only the sdhc_2 votes (`sdhc-ddr`, `cpu-sdhc`) plus `opp-peak-kBps`/`opp-avg-kBps` in its OPP table. The votes show up in `interconnect_summary` (`xm_sdc2`, `qhs_sdc2`).
+- **ml13, "Android-aligned"**: ml12z plus all the other safe differences at once:
+  - no `dma-coherent` on either SMMU;
+  - MDSS `cpu-cfg` vote, no MDSS reset;
+  - PCIe0 `pcie-mem` and `cpu-pcie` votes;
+  - l9c/l6c always on, HPM only;
+  - refgen always on with a 5 µs ramp delay.
+
+  If ml13 stops the hang, bisect its changes. Taking SD and UFS out of the SMMU is the riskiest change (the root filesystem is on SD) and is tested last, alone.
+- Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
