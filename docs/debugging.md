@@ -724,6 +724,12 @@ Two test images follow from this:
 - **Repeat of the surviving sequence (ml12u, boot, `modprobe -r coresight_cpu_debug`, split B), 15:55:42, cap 3%:** froze within a second. **The earlier survival does not reproduce, and coresight_cpu_debug is not the cause** (loaded, removed, or never bound: all three freeze). The ml12u+ results stand as tests of the original freeze after all.
   - Uptime is not the difference either. The survival started membw at uptime 274 s. The reload test froze at 576 s. A run with the module unloaded, gdm stopped and membw started at uptime 392 s (16:03:59, cap 1%) froze within a second.
   - That leaves the one survival as an outlier (about 1 in 15 runs). The freeze reproduces reliably on 7.3 and never on 6.12. **Next, on a charged battery: bisect the kernel between 6.12 and 7.3 with split B** (same DTB family; each step about 15 min of build time on the workstation).
+- **Kernel bisect setup (16:20):** mainline history v6.12..v7.3 (163,807 commits, about 18 steps) was fetched into the 7.3.9 tree with `--shallow-since=2024-11-10`, and the worktree `linux-bisect` was created from it.
+  - Each step is built and packed by `tools/bisect-step.sh`. It runs the vanilla commit plus the minimal boot set taken from the series import: the sdhci-msm SD redriver GPIO and the SDCC2 150 MHz frequency-table entry.
+  - Every step uses the fixed ml19 DTB (built from 7.3, cpu-debug off) and the ml12u cmdline. The config is ml12u's `.config` plus `olddefconfig`.
+  - Build: `SRC=linux-bisect OUT=out-bisect` (mlbuild/mlpack now take both). The 7.3.9 tree and `out/` are untouched.
+  - Test per step: boot, wait for the serial shell, stop gdm (if a display comes up), run split B. Good means the heartbeat survives 60 s after membw starts; bad means it freezes.
+  - Endpoints are checked first: vanilla v7.3 must freeze and vanilla v6.12 must survive with this DTB and boot set.
 - No-swap run (`swapoff -a`, SwapFree 0; churn, then `membw.py 32 200` on all CPUs): froze within a second of membw starting (14:50:15, free 152 MB). **zram and swap are not involved**; page-cache reclaim alone is enough.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 

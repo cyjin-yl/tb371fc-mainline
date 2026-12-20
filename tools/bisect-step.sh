@@ -1,0 +1,20 @@
+#!/bin/bash
+# bisect-step.sh [NAME]: build the commit checked out in linux-bisect with the
+# minimal boot set (SD redriver GPIO, SDCC2 150 MHz) and pack it with the
+# ml19 DTB (cpu-debug off) and the ml12u cmdline. Leaves the tree clean.
+set -euo pipefail
+M=/tank/hot/tb371fc-work/mainline; S=$M/linux-bisect
+cd $S
+SHA=$(git rev-parse --short=12 HEAD); NAME=${1:-bs-$SHA}
+echo "$(date +%T) step $NAME at $(git describe --tags HEAD 2>/dev/null || echo $SHA)"
+git apply $M/bisect-boot.patch
+trap 'cd $S && git checkout -q -- drivers/mmc/host/sdhci-msm.c drivers/clk/qcom/gcc-sm8250.c' EXIT
+mkdir -p $M/out-bisect
+cp $M/out/.config $M/out-bisect/.config
+export SRC=linux-bisect OUT=out-bisect
+$M/mlbuild.sh olddefconfig > $M/build-$NAME.log 2>&1
+$M/mlbuild.sh Image modules >> $M/build-$NAME.log 2>&1 || { echo "BUILD-FAIL $NAME"; tail -5 $M/build-$NAME.log; exit 1; }
+cd $M
+FIRMWARE=$M/fw-ml6 ./mlpack.sh $NAME dtb-ml19-nodbg.dtb cmdline-ml12u.txt
+rm -rf $M/inst-$NAME
+echo "$(date +%T) STEP-DONE $NAME"
