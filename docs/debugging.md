@@ -655,6 +655,13 @@ Two test images follow from this:
 - Firefox with software rendering (`LIBGL_ALWAYS_SOFTWARE=1`, `MOZ_WEBRENDER_SOFTWARE=1`; Firefox held no `renderD` fd), tab cycle plus memstress: froze about 1 s after the start, at free 463 MB. Firefox's own GPU use is not needed.
 - Battery current at the last heartbeat before each freeze ranged from 745 mA (the idle-Firefox freeze) to 2.47 A. Across 1169 heartbeats the median is 978 mA and p95 1.71 A. Current or supply droop is not the trigger, at the 1 s sampling available.
 - Next: gdm stopped, headless Firefox tab cycle plus memstress (no display or compositor at all).
+- Headless (gdm stopped, gnome-shell gone, `firefox --headless --marionette` with 18 tabs, tab cycle plus memstress 150 240): froze about 3 s after the start.
+  - At the last heartbeat free was 96 MB and the current 2.0 A.
+  - **Display, compositor and GPU are not needed.**
+  - What separates freezing from surviving runs is now load shape:
+    - single-threaded memstress survives even at swap exhaustion (ms2);
+    - Firefox's many processes loading every core, together with reclaim, freeze in seconds.
+  - Next: `tools/membw.py`, one memory-streaming worker pinned to each CPU, without memory pressure. If that freezes, the fault is in the CPU/cache/interconnect/DDR path under all-core memory traffic. If it survives, add reclaim on top.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
