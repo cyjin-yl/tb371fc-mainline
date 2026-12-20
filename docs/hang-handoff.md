@@ -89,3 +89,5 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
   2. A big-core control: v7.3.9 with CPUs 4–7 offline (or `maxcpus=4`), running the same reproducer.
   3. Revert the found commit on top of the series and confirm 4/4 good.
 - If a run says `stuck`: look at the screen, hold the power key, and the next test prints the wdtd dump's reason (`DUMP` lines).
+
+02:02 (12-21): bisect step 2, **aece5f74f1e4 (7.3.3): bad** at 01:52:32, 48 s after membw. This time the console stream also stopped at the membw mark (01:51:44), and **wdtd v3 did not reset the board**: after 10 min it was still in Fedora with the serial ports enumerated. A person is needed. Battery was 24 % at the start: with the gate gone, check the charge before long runs. Next bisect step: v7.3..aece5f74f1e4.
