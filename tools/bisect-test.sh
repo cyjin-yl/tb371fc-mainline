@@ -41,6 +41,10 @@ if [ -z "$up" ]; then
   wait_android 300 && result skip; result stuck
 fi
 log "up: $(echo "$o" | grep -o 'K=[^ ]*')"
+# report what wdtd saw before the last reset (reason and USB state only; the dump
+# itself stays on the card), then mark the dumps as read
+d=$(timeout 12 python3 tb.py sh 'for f in /var/log/wdtd-dump-*.txt; do [ -e "$f" ] || continue; echo "DUMP $(basename $f) $(head -2 $f | tr "\n" " ")"; grep -a -i -E "dwc3|udc|gadget|usb [0-9]|typec|ps5169|pm8150b|vbus" $f | tail -5 | cut -c1-160 | sed "s/^/DUMPL /"; mv $f $f.seen; done' 8 2>/dev/null | grep -a -E '^DUMP' | sed -E 's/[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}/<mac>/g; s/[A-Z0-9]{12,}/<id>/g')
+[ -n "$d" ] && echo "$d" | while read -r l; do log "$l"; done
 # keep the board's tb-wdtd at the version in wdtd.py here (heartbeat + pty checks)
 want=$(md5sum < wdtd.py | cut -c1-32)
 have=$(timeout 12 python3 tb.py sh "md5sum < /usr/local/sbin/tb-wdtd.py" 6 2>/dev/null | grep -o '[0-9a-f]\{32\}' | head -1)
