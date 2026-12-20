@@ -59,3 +59,6 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 - **Overnight, unattended (running since 17:49):** freezes now reset themselves through `tb-wdtd` (verified 17:41–17:43: freeze → reset → Android, no button). `bisect-run.sh` loops build → live-boot → split B → `git bisect good/bad/skip`. Progress: `mainline/bisect-run.log`. Stops only on "stuck" (board not back in Android) or once it finds the first bad commit.
 - Endpoint image bs-v7.3 was rebuilt at 17:49 with btrfs kept (the root filesystem).
 - **18:07: vanilla v7.3 with the trimmed config does not freeze** (2 of 2 survived). The commit bisect is parked; `variants.sh` now tests what the trim removed, starting with DRM (`mainline/variant.log`).
+
+18:50: the series kernel froze 3 of 3 (ml20 ×2 with msm blacklisted, ml19 ×1). The display stack is ruled out. The ml19 freeze at 18:44 was **not** reset by tb-wdtd: the screen kept scrolling, so the check kept passing. The board needs a manual power-button reset. Fix wdtd to also check the heartbeat age and a pty round trip before the next unattended run. bs-v7.3-full (vanilla, untrimmed) is still building.
+
