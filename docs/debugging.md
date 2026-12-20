@@ -489,6 +489,12 @@ Results:
 - With the root filesystem gone, userspace wedged while the kernel kept running: the lock screen reported "authentication error", the serial root shell did not even echo, and Firefox could not start. This looks like a soft lockup but is the known SD-after-s2idle bug.
 - For hang tests: mask the sleep targets and disable the screen lock in the test session (`systemctl mask sleep.target suspend.target`, `gsettings set org.gnome.desktop.screensaver lock-enabled false`, and idle-delay 0).
 
+*ml12u8 r10 (2026-12-20): all cpuidle states disabled (WFI only, no CPU or cluster power collapse), still hangs.*
+- Silent hang 0.53 s after the start marker. The last streamed events were GPU runtime-resume calls.
+- PSCI idle and power collapse are ruled out.
+- Firefox pitfall: after several hard resets during startup, Firefox shows "Open Firefox in Troubleshoot Mode?". Every new launch then hands over to the instance holding that dialog and exits with status 0. Set `MOZ_DISABLE_AUTO_SAFE_MODE=1`. Never choose "Refresh Firefox", which resets the profile; Troubleshoot Mode also disables hardware acceleration and would change the repro.
+- Next suspect: the iris video decoder. The tab set includes video sites, and the user's early repros involved switching videos. Its firmware runs on the video core under TZ control, which could explain a bus or secure-side wedge that defeats the watchdog. Test: unbind or unload iris, then repeat.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
