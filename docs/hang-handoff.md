@@ -66,3 +66,7 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 19:30: bs-v7.3-full run 1 is invalid. An unexplained orderly poweroff ended it at 19:14:33 without a freeze, and the watchdog brought the board back to Android. testprep.sh now ignores the power key and stops upower (runtime only). `bs-v7.3-full2` (a rerun) is queued after the sound, media and wireless variants. bs-v7.3-snd is building.
 
 20:01: vanilla v7.3 trimmed + SOUND: good 2/2 (19:35, 19:40). + MEDIA_SUPPORT: good 2/2 (19:48, 19:53). Sound and media are not the trigger on their own. Wireless (WLAN, cfg80211, mac80211, BT) is building, then the full-config rerun.
+
+20:33: vanilla v7.3 trimmed + wireless (WLAN, cfg80211, mac80211, BT): good 2/2 (20:07, 20:12). **Vanilla v7.3 with the full series config (bs-v7.3-full2): run 1 good (20:29).** So the config is not the trigger; the code is. It is either the stable updates from 7.3 to 7.3.9 or the board series on top of 7.3.9. Queued next (`variants2.sh`, which adds a git-ref column):
+- `ser-trim`: series HEAD 0b1727cee0f with the trimmed config. Bad means a series patch or the stable updates.
+- `st-v7.3.9`: vanilla v7.3.9 trimmed. Bad means the stable updates; good puts it on the series patches, and the next step is bisecting the 23 series commits.
