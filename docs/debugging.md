@@ -669,7 +669,14 @@ Two test images follow from this:
 - tlb1 (`tlbstorm.py 180 64`, gdm stopped): ran the full 3 min, about 350k munmaps per process, at about 1.65 A. No hang.
 - tlb2 (`tlbstorm.py 240 64` plus `memstress.py 150 240`): over 2 min at free about 126 MB with no hang.
   - In the memstress hold phase only existing pages are re-touched; nothing new is allocated. So free sits at the watermark but reclaim barely runs. Firefox, by contrast, allocates all the time.
-  - `memstress.py` gained a `churn` mode: in the hold phase it frees one 64 MiB chunk and faults in a fresh one in a loop, keeping kswapd and direct reclaim running. Next runs: churn alone, then churn plus tlbstorm.
+  - `memstress.py` gained a `churn` mode: in the hold phase it faults in a fresh 64 MiB chunk and then frees an old one, in a loop. Every round dips below the watermark, so kswapd and direct reclaim keep running (here mostly page cache).
+- churn2 (`memstress.py 150 180 churn` alone, gdm stopped): free around 130–220 MB for about 2 min with no hang.
+- **all1, a synthetic reproducer without Firefox, display or GPU:**
+  - started `memstress.py 150 240 churn`, then 25 s later `tlbstorm.py 200 64` and `membw.py 32 200` together;
+  - the heartbeat stopped the same second the two loads started (14:34:41), at free 138 MB and 0.86 A;
+  - silent freeze.
+  - So the trigger is **continuous reclaim plus many-process all-core load**. Each alone survives, and tlbstorm plus non-churning memstress survived.
+  - Next: split it: churn plus tlbstorm, and churn plus membw.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.

@@ -7,7 +7,9 @@ then exits.  No GPU, display or Firefox involved: run it with gdm stopped.
 
 Usage: memstress.py [free_target_MiB=150] [hold_s=180] [churn]
 
-With "churn", the hold phase keeps freeing one chunk and faulting in a new one.
+With "churn", the hold phase keeps faulting in a new chunk and then freeing an old
+one, so allocation at the watermark keeps kswapd and direct reclaim
+running, as a browser does.
 """
 import mmap, sys, time
 
@@ -39,12 +41,13 @@ end = time.time() + hold
 i = 0
 while time.time() < end:
     if churn and chunks:
-        # Free one chunk and fault in a fresh one: steady allocation at the
-        # watermark keeps kswapd and direct reclaim running, as a browser does.
+        # Fault the new chunk in before freeing the old one, so every round
+        # dips below the watermark and has to reclaim (swap) about 64 MiB.
         i = (i + 1) % len(chunks)
+        m = mmap.mmap(-1, CH)
+        touch(m)
         chunks[i].close()
-        chunks[i] = mmap.mmap(-1, CH)
-        touch(chunks[i])
+        chunks[i] = m
         mi = meminfo()
         if i == 0:
             print('MEMSTRESS churn free=%dM avail=%dM swapfree=%dM' % (mi['MemFree'], mi['MemAvailable'], mi['SwapFree']), flush=True)
