@@ -62,3 +62,5 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 
 18:50: the series kernel froze 3 of 3 (ml20 ×2 with msm blacklisted, ml19 ×1). The display stack is ruled out. The ml19 freeze at 18:44 was **not** reset by tb-wdtd: the screen kept scrolling, so the check kept passing. The board needs a manual power-button reset. Fix wdtd to also check the heartbeat age and a pty round trip before the next unattended run. bs-v7.3-full (vanilla, untrimmed) is still building.
 
+
+19:30: bs-v7.3-full run 1 is invalid. An unexplained orderly poweroff ended it at 19:14:33 without a freeze, and the watchdog brought the board back to Android. testprep.sh now ignores the power key and stops upower (runtime only). `bs-v7.3-full2` (a rerun) is queued after the sound, media and wireless variants. bs-v7.3-snd is building.
