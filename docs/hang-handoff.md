@@ -36,6 +36,7 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 - **Synthetic reproducer found (14:34):** `memstress.py 150 240 churn`, then `tlbstorm.py` plus `membw.py` together, with gdm stopped, freezes at once. See debugging.md, "all1". Split done: churn plus membw freezes at once (concurrent direct reclaim on all CPUs); churn plus tlbstorm does not. Next: swapoff, little vs big cores, and the 6.12 image r52.
 - **6.12 control (14:57):** the 6.12 image r52 survives the same synthetic load that freezes 7.3.9 within a second. It is a 6.12 → 7.3 regression; next is bisecting (config/DT first, then kernel commits).
 - **Pseudo-NMI ruled out (ml17, 15:08).** Next: diff bound drivers and modules between r52 and ml12u and blacklist the extras in batches; then a 6.12 → 7.3 kernel bisect.
+- **Lead (15:27):** with `coresight_cpu_debug` unloaded at runtime, the synthetic reproducer runs (over 1.5 min, plus tlbstorm) where it froze within 1 s before. 6.12 never loads that driver. Next: confirm with the Firefox reproducer, then a proper fix (disable the cpu-debug nodes or the driver for this board).
 
 ## Restore when done
 
