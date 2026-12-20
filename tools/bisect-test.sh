@@ -41,6 +41,19 @@ if [ -z "$up" ]; then
   wait_android 300 && result skip; result stuck
 fi
 log "up: $(echo "$o" | grep -o 'K=[^ ]*')"
+# keep the board's tb-wdtd at the version in wdtd.py here (heartbeat + pty checks)
+want=$(md5sum < wdtd.py | cut -c1-32)
+have=$(timeout 12 python3 tb.py sh "md5sum < /usr/local/sbin/tb-wdtd.py" 6 2>/dev/null | grep -o '[0-9a-f]\{32\}' | head -1)
+if [ "$have" != "$want" ]; then
+  timeout 10 python3 tb.py sh ": > /root/wdtd.b64" 4 > /dev/null 2>&1
+  for c in $(base64 -w1500 wdtd.py); do
+    timeout 10 python3 tb.py sh "echo $c >> /root/wdtd.b64" 4 > /dev/null 2>&1
+  done
+  o=$(timeout 15 python3 tb.py sh "base64 -d /root/wdtd.b64 > /root/wdtd.py && md5sum < /root/wdtd.py | cut -c1-32 | grep -qx $want && cp /root/wdtd.py /usr/local/sbin/tb-wdtd.py && systemctl restart tb-wdtd && sleep 2 && echo W2=\$(systemctl is-active tb-wdtd)" 10 2>/dev/null)
+  case "$o" in *W2=active*) log "wdtd updated";; *) log "wdtd update failed: sysrq reboot"
+    timeout 10 python3 tb.py sh "echo b > /proc/sysrq-trigger" 3 > /dev/null 2>&1
+    wait_android 300 && result skip; result stuck;; esac
+fi
 sleep 20
 timeout 50 python3 tb.py run testprep.sh 40 > /dev/null 2>&1
 timeout 15 python3 tb.py sh "systemctl stop gdm; echo TBMARK-bisect-$N > /dev/kmsg; systemd-run --unit tbx-ms python3 /root/memstress.py 150 300 churn" 8 > /dev/null 2>&1
