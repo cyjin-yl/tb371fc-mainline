@@ -80,3 +80,12 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 01:10 (12-21): the console of st-v7.3.9 run 2 shows a **real CPU hang**: CPU 6 stopped about 0.2 s after membw and did not answer a pseudo-NMI for 10 s, while CPU 7 (kswapd, in zram) answered at once. An outside review (Gemini, relayed by the user) ranks `5cac0245ebe` mm/vmscan (TLB flush before unlocking the folio, after 7.3.5) first, then arm64 contpte and the page_alloc/shmem changes in 7.3–7.3.5. Detail and the full list are in debugging.md. The bisect's first midpoint (653f4e2491cc, 7.3.5) splits those two groups. After the bisect: v7.3.9 with `5cac0245ebe` reverted as a cross-check, and rerun any good node the end result looks doubtful on.
 
 01:15 (12-21): bisect step 1, **653f4e2491cc (7.3.5): bad** at 01:06, 44 s after membw. This time the shell still answered, but the heartbeat was 127 s old. So the trigger is between v7.3 and 7.3.5. That **rules out the outside review's top pick, `5cac0245ebe`** (after 7.3.5). Its 7.3–7.3.5 group remains: arm64 contpte, page_alloc, shmem_writeout, slub. Step 2: aece5f74f1e4.
+
+01:20 (12-21): handoff.
+- Running: the stable bisect (`bisect-run.sh`, GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 GOOD_RUNS=4). Range v7.3..653f4e2491cc. Step 2 is aece5f74f1e4 (building). Progress is in `mainline/bisect-run.log`; each run is in `test-bs-<sha>-<n>.out`.
+- Signature (both hangs read from the console): a big core (CPU 6 or 7) stops about 0.1–0.2 s after membw and ignores the pseudo-NMI. USB stays up. Candidates are in debugging.md: `b57cfd4da47`, the page_alloc trio, `1a0b5660087` and `f53ee5a6546` for 7.3.2–7.3.5; `f237a79af83` and `2465a3c31b3` for 7.3–7.3.2.
+- After the bisect:
+  1. If the end commit looks unrelated, rerun its good parent a few more times (a misjudged step is likely about 30 % of the time).
+  2. A big-core control: v7.3.9 with CPUs 4–7 offline (or `maxcpus=4`), running the same reproducer.
+  3. Revert the found commit on top of the series and confirm 4/4 good.
+- If a run says `stuck`: look at the screen, hold the power key, and the next test prints the wdtd dump's reason (`DUMP` lines).
