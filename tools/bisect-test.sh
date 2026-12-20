@@ -1,0 +1,52 @@
+#!/bin/bash
+# bisect-test.sh NAME: live-boot img-NAME, run split B, and print
+#   RESULT good   heartbeat alive 150 s after membw (board rebooted to Android by sysrq)
+#   RESULT bad    heartbeat stopped (wdtd stops feeding; qcom_wdt resets to Android)
+#   RESULT skip   the image never came up, but the board found its way back to Android
+#   RESULT stuck  the board is not back in Android: a person is needed
+# Run as root from tablet-sd-rescue (tb.py, live-boot.sh, adbc on port 5038).
+set -u
+cd /tank/hot/tb371fc-work/tablet-sd-rescue
+M=/tank/hot/tb371fc-work/mainline; N=$1; IMG=$M/img-$N/tb371fc-$N.img
+log() { echo "$(date +%T) $*"; }
+adb_state() { timeout 5 env ADB_PORT=5038 HOME=/root ./adbc get-state 2>/dev/null; }
+wait_android() { local end=$(( $(date +%s) + $1 ))
+  while [ $(date +%s) -lt $end ]; do [ "$(adb_state)" = device ] && return 0; sleep 5; done; return 1; }
+result() { log "RESULT $1"; echo "RESULT $1"; exit 0; }
+cat > hbage.sh <<'H'
+a=$(cut -d. -f1 /proc/uptime); b=$(dmesg | grep TB-BAT | tail -1 | sed -E 's/^\[ *([0-9]+)\..*/\1/'); echo "HB $((a-${b:-0}))"
+H
+wait_android 600 || { log "not in Android before the test"; result stuck; }
+log "live-boot $N"
+env ADB_PORT=5038 bash live-boot.sh $N $IMG > live-$N.out 2>&1
+grep -q "card ready" live-$N.out || { log "live-boot failed: $(tail -1 live-$N.out)"; result stuck; }
+end=$(( $(date +%s) + 300 )); up=
+while [ $(date +%s) -lt $end ]; do
+  o=$(timeout 12 python3 tb.py sh 'echo "W=$(systemctl is-active tb-wdtd) K=$(uname -r)"' 6 2>/dev/null)
+  case "$o" in *W=active*) up=1; break;; esac
+  sleep 5
+done
+if [ -z "$up" ]; then
+  log "no shell with wdtd armed in 300 s"
+  wait_android 300 && result skip; result stuck
+fi
+log "up: $(echo "$o" | grep -o 'K=[^ ]*')"
+sleep 20
+timeout 50 python3 tb.py run testprep.sh 40 > /dev/null 2>&1
+timeout 15 python3 tb.py sh "systemctl stop gdm; echo TBMARK-bisect-$N > /dev/kmsg; systemd-run --unit tbx-ms python3 /root/memstress.py 150 300 churn" 8 > /dev/null 2>&1
+sleep 25
+timeout 15 python3 tb.py sh "echo TBMARK-bisect-$N-bw > /dev/kmsg; systemd-run --unit tbx-bw python3 /root/membw.py 32 200" 8 > /dev/null 2>&1
+log "membw started"
+t0=$(date +%s); fails=0; res=good
+while [ $(( $(date +%s) - t0 )) -lt 150 ]; do
+  age=$(timeout 14 python3 tb.py run hbage.sh 8 2>/dev/null | grep -o 'HB [0-9-]*' | tail -1 | cut -d' ' -f2)
+  if [ -z "$age" ] || [ "$age" -gt 15 ]; then fails=$((fails+1)); log "stall ${age:-noanswer}"; else fails=0; fi
+  [ $fails -ge 2 ] && { res=bad; break; }
+  sleep 5
+done
+log "after $(( $(date +%s) - t0 )) s: $res"
+if [ $res = good ]; then
+  timeout 10 python3 tb.py sh "sync; echo b > /proc/sysrq-trigger" 3 > /dev/null 2>&1
+  wait_android 400 && result good; result stuck
+fi
+wait_android 600 && result bad; result stuck

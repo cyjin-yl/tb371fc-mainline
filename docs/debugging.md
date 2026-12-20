@@ -729,6 +729,11 @@ Two test images follow from this:
   - It feeds the watchdog only after a liveness check: fork+exec `/bin/true`, fault in 4 MiB of fresh anonymous memory, write `/run/wdtd.stamp`, all within 5 s.
   - Test on ml12u (split B): the heartbeat stopped 19 s after membw (17:41:38); the board reset by itself 40–80 s later and was back in Android with adb at 17:43:08. No button press was needed.
   - With wdtd running, the freeze came about 19 s after membw instead of within 1 s.
+- **Unattended bisect loop (17:45):** `tools/bisect-run.sh` (build user) drives `tools/bisect-step.sh` (build and pack) and `tools/bisect-test.sh` (root: live-boot, split B, classify).
+  - Each test waits until `tb-wdtd` is active on the booted kernel, stops gdm, runs churn plus membw, and polls the heartbeat age every ~5 s for 150 s.
+  - Results: two stale or unanswered polls mean **bad** (the watchdog brings the board back to Android). A full 150 s means **good**, followed by a sysrq reboot to Android. If the image never comes up it is **skip**. If the board doesn't return to Android it is **stuck**, and the loop stops for a person.
+  - A survival must repeat (two runs) because of the one unexplained survival. Endpoints are confirmed first: v7.3 must be bad, v6.12 good. Otherwise the loop stops.
+  - Log: `mainline/bisect-run.log`; per-test output `test-<name>-<run>.out`.
 - **Kernel bisect setup (16:20):** mainline history v6.12..v7.3 (163,807 commits, about 18 steps) was fetched into the 7.3.9 tree with `--shallow-since=2024-11-10`, and the worktree `linux-bisect` was created from it.
   - Each step is built and packed by `tools/bisect-step.sh` from the **vanilla** commit, with no patches. The series' SD changes (redriver power GPIO, SDCC2 150 MHz) have no effect with this DTB: no `redriver-power-gpios` property and no 150 MHz OPP. The redriver patch also does not apply to 6.12.
   - Every step uses the fixed ml19 DTB (built from 7.3, cpu-debug off) and the ml12u cmdline. The config is ml12u's `.config`, trimmed for build speed (no debug info, DRM, sound, media, Wi-Fi or Bluetooth: all ruled out), plus `olddefconfig`. A full-config step took over 30 min.
