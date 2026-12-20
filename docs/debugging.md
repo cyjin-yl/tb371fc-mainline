@@ -511,6 +511,16 @@ Results:
 - Fix: `tbready.sh` now writes a marker to `/dev/kmsg` and fails loudly unless the marker shows up in `console.log`.
 - `console.log` had grown to 350 MB from the event streams; it was rotated and compressed.
 
+*ml12u10 r12 (2026-12-20): GPU kept powered (`power/control=on`) with devfreq min 400 MHz, as on Android; still hangs.*
+- The system hung while Firefox was starting (uptime 63 s), before tab cycling. The heartbeat and the event stream stopped within 2 s of each other. The last events were bwmon votes.
+- GPU runtime PM and low GPU clocks are ruled out.
+- Is it just OOM? Unlikely:
+  - The hardware watchdog is fed by systemd from userspace. Under memory thrash it would starve and the SoC would reset after 15 s; it never resets.
+  - The device has 8 GB of RAM plus 4 GB of zram.
+  - ml12u2 r1 showed a CPU stuck with interrupts masked.
+  - ml12u9 froze on an idle desktop without Firefox.
+- To settle it, the heartbeat now also logs MemAvailable, SwapFree and memory PSI (`/run/tbhb.sh`, started by `testprep.sh`).
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
