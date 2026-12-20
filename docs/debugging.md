@@ -727,7 +727,7 @@ Two test images follow from this:
 - **THP off (ml12u, `transparent_hugepage/enabled=never` and `defrag=never` at runtime, split B), 16:30:40:** froze within a second. Both kernels default to THP `always` with defrag `madvise`, so **THP is ruled out**.
 - **Kernel bisect setup (16:20):** mainline history v6.12..v7.3 (163,807 commits, about 18 steps) was fetched into the 7.3.9 tree with `--shallow-since=2024-11-10`, and the worktree `linux-bisect` was created from it.
   - Each step is built and packed by `tools/bisect-step.sh`. It runs the vanilla commit plus the minimal boot set taken from the series import: the sdhci-msm SD redriver GPIO and the SDCC2 150 MHz frequency-table entry.
-  - Every step uses the fixed ml19 DTB (built from 7.3, cpu-debug off) and the ml12u cmdline. The config is ml12u's `.config` plus `olddefconfig`.
+  - Every step uses the fixed ml19 DTB (built from 7.3, cpu-debug off) and the ml12u cmdline. The config is ml12u's `.config`, trimmed for build speed (no debug info, DRM, sound, media, Wi-Fi or Bluetooth: all ruled out), plus `olddefconfig`. A full-config step took over 30 min.
   - Build: `SRC=linux-bisect OUT=out-bisect` (mlbuild/mlpack now take both). The 7.3.9 tree and `out/` are untouched.
   - Test per step: boot, wait for the serial shell, stop gdm (if a display comes up), run split B. Good means the heartbeat survives 60 s after membw starts; bad means it freezes.
   - Endpoints are checked first: vanilla v7.3 must freeze and vanilla v6.12 must survive with this DTB and boot set.

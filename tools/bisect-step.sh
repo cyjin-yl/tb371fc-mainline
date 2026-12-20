@@ -1,7 +1,8 @@
 #!/bin/bash
 # bisect-step.sh [NAME]: build the commit checked out in linux-bisect with the
 # minimal boot set (SD redriver GPIO, SDCC2 150 MHz) and pack it with the
-# ml19 DTB (cpu-debug off) and the ml12u cmdline. Leaves the tree clean.
+# ml19 DTB (cpu-debug off) and the ml12u cmdline, with a trimmed config.
+# Leaves the tree clean.
 set -euo pipefail
 M=/tank/hot/tb371fc-work/mainline; S=$M/linux-bisect
 cd $S
@@ -11,6 +12,12 @@ git apply $M/bisect-boot.patch
 trap 'cd $S && git checkout -q -- drivers/mmc/host/sdhci-msm.c drivers/clk/qcom/gcc-sm8250.c' EXIT
 mkdir -p $M/out-bisect
 cp $M/out/.config $M/out-bisect/.config
+# Trim for build speed: drop debug info and the subsystems already ruled out
+# (display/GPU, audio, camera, Wi-Fi, Bluetooth). Keep exFAT + ext4 + loop for the root.
+$S/scripts/config --file $M/out-bisect/.config -d DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
+  -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_DWARF5 -e DEBUG_INFO_NONE -d DRM -d SOUND \
+  -d MEDIA_SUPPORT -d WLAN -d BT -d CFG80211 -d MAC80211 -d BTRFS_FS -d NFS_FS \
+  -e EXFAT_FS -e EXT4_FS -e BLK_DEV_LOOP
 export SRC=linux-bisect OUT=out-bisect
 $M/mlbuild.sh olddefconfig > $M/build-$NAME.log 2>&1
 $M/mlbuild.sh Image modules >> $M/build-$NAME.log 2>&1 || { echo "BUILD-FAIL $NAME"; tail -5 $M/build-$NAME.log; exit 1; }
