@@ -1,15 +1,12 @@
 #!/bin/bash
-# bisect-step.sh [NAME]: build the commit checked out in linux-bisect with the
-# minimal boot set (SD redriver GPIO, SDCC2 150 MHz) and pack it with the
-# ml19 DTB (cpu-debug off) and the ml12u cmdline, with a trimmed config.
-# Leaves the tree clean.
+# bisect-step.sh [NAME]: build the vanilla commit checked out in linux-bisect
+# (no patches: the series' SD patches are inert with this DTB) and pack it
+# with the ml19 DTB (cpu-debug off) and the ml12u cmdline, trimmed config.
 set -euo pipefail
 M=/tank/hot/tb371fc-work/mainline; S=$M/linux-bisect
 cd $S
 SHA=$(git rev-parse --short=12 HEAD); NAME=${1:-bs-$SHA}
 echo "$(date +%T) step $NAME at $(git describe --tags HEAD 2>/dev/null || echo $SHA)"
-git apply $M/bisect-boot.patch
-trap 'cd $S && git checkout -q -- drivers/mmc/host/sdhci-msm.c drivers/clk/qcom/gcc-sm8250.c' EXIT
 mkdir -p $M/out-bisect
 cp $M/out/.config $M/out-bisect/.config
 # Trim for build speed: drop debug info and the subsystems already ruled out
@@ -19,7 +16,7 @@ $S/scripts/config --file $M/out-bisect/.config -d DEBUG_INFO_DWARF_TOOLCHAIN_DEF
   -d MEDIA_SUPPORT -d WLAN -d BT -d CFG80211 -d MAC80211 -d BTRFS_FS -d NFS_FS \
   -d KVM -d VIRTUALIZATION -d NETFILTER -d BRIDGE -d WIREGUARD -d NET_SCHED -d CAN \
   -d NFC -d MTD -d UBIFS_FS -d XFS_FS -d F2FS_FS -d NTFS3_FS -d STAGING -d ATA \
-  -d USB_SERIAL -d USB_NET_DRIVERS -d RC_CORE -d INPUT_JOYSTICK -d INPUT_TABLET \
+  -d USB_SERIAL -d USB_NET_DRIVERS -d RC_CORE -d INPUT_JOYSTICK -d INPUT_TABLET -d ETHERNET \
   -e EXFAT_FS -e EXT4_FS -e BLK_DEV_LOOP
 export SRC=linux-bisect OUT=out-bisect
 $M/mlbuild.sh olddefconfig > $M/build-$NAME.log 2>&1
