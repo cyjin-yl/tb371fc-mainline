@@ -49,7 +49,7 @@ if [ "$have" != "$want" ]; then
   for c in $(base64 -w1500 wdtd.py); do
     timeout 10 python3 tb.py sh "echo $c >> /root/wdtd.b64" 4 > /dev/null 2>&1
   done
-  o=$(timeout 15 python3 tb.py sh "base64 -d /root/wdtd.b64 > /root/wdtd.py && md5sum < /root/wdtd.py | cut -c1-32 | grep -qx $want && cp /root/wdtd.py /usr/local/sbin/tb-wdtd.py && systemctl restart tb-wdtd && sleep 2 && echo W2=\$(systemctl is-active tb-wdtd)" 10 2>/dev/null)
+  o=$(timeout 15 python3 tb.py sh "base64 -d /root/wdtd.b64 > /root/wdtd.py && md5sum < /root/wdtd.py | cut -c1-32 | grep -qx $want && command cp -f /root/wdtd.py /usr/local/sbin/tb-wdtd.py && systemctl restart tb-wdtd && sleep 2 && echo W2=\$(systemctl is-active tb-wdtd)" 10 2>/dev/null)
   case "$o" in *W2=active*) log "wdtd updated";; *) log "wdtd update failed: sysrq reboot"
     timeout 10 python3 tb.py sh "echo b > /proc/sysrq-trigger" 3 > /dev/null 2>&1
     wait_android 300 && result skip; result stuck;; esac
