@@ -715,6 +715,9 @@ Two test images follow from this:
   - **Consequence:** every synthetic-reproducer freeze and every "ruled out" result from ml12u onward (ml12y–ml17, the cluster split, no-swap, 6.12 against 7.3) was measured with this driver loaded. Those runs tested the cpu-debug freeze, not the original hang.
   - The original Firefox hang predates ml12u (ml12c–ml12t had no cpu-debug nodes), so it has another cause or a rarer path to the same stall. Next: ml19 = ml12u DTB with the 8 nodes `status = "disabled"`, then rerun both the Firefox tab cycle and the synthetic reproducer.
   - ml18 (MMIO broadcast timer disabled in DT) is packed but parked; it still has the cpu-debug nodes.
+- **ml19 (ml12u DTB with the 8 cpu-debug nodes disabled, driver never bound):** churn, then `membw.py 32 200` and `tlbstorm.py 150 64` started together at 15:37:05 (cap 7%). The heartbeat stopped at once and the serial shell went silent. **Not having the driver at all does not prevent the freeze.**
+  - The only surviving 7.3 run had the driver probed at boot and then removed. Probe leaves per-CPU state behind (it clears each core's OS lock through MMIO and can set EDPRCR), and removal does not restore it.
+  - Open: was that survival due to the leftover probe state, or to luck and starting tlbstorm later? Next: on ml19, run the exact split-B order (churn, then membw alone); then `modprobe` and `modprobe -r` the driver and repeat.
 - No-swap run (`swapoff -a`, SwapFree 0; churn, then `membw.py 32 200` on all CPUs): froze within a second of membw starting (14:50:15, free 152 MB). **zram and swap are not involved**; page-cache reclaim alone is enough.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
