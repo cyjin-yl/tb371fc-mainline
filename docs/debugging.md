@@ -685,6 +685,7 @@ Two test images follow from this:
   1. after `swapoff -a` (is zram involved?);
   2. membw on the little cores 0–3 only, then the big cores 4–7 only (`membw.py` now takes a CPU list);
   3. the 6.12 image r52 (`claude-dev/img-r52`). It cannot light the panel but runs headless over serial. A pass there means a 6.12 to 7.3 regression that can be bisected.
+- No-swap run (`swapoff -a`, SwapFree 0; churn, then `membw.py 32 200` on all CPUs): froze within a second of membw starting (14:50:15, free 152 MB). **zram and swap are not involved**; page-cache reclaim alone is enough.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
