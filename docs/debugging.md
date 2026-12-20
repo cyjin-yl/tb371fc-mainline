@@ -748,6 +748,10 @@ Two test images follow from this:
   - Results: two stale or unanswered polls mean **bad** (the watchdog brings the board back to Android). A full 150 s means **good**, followed by a sysrq reboot to Android. If the image never comes up it is **skip**. If the board doesn't return to Android it is **stuck**, and the loop stops for a person.
   - A survival must repeat (two runs) because of the one unexplained survival. Endpoints are confirmed first: v7.3 must be bad, v6.12 good. Otherwise the loop stops.
   - Log: `mainline/bisect-run.log`; per-test output `test-<name>-<run>.out`.
+  - **Endpoint v7.3, vanilla + trimmed config: both runs survived** the full 150 s (18:01, 18:06) under real pressure (free about 100 MB, shmem 6.6 GB, up to 1.9 A). The loop stopped as designed ("endpoint v7.3 is good").
+    - So the freeze is not in core kernel history: it needs something the trim removed or the board series adds.
+    - Prime suspect: **the msm DRM/display stack**. Every "display ruled out" run only stopped gdm, so the DRM driver and panel stayed up. The 6.12 control never lit the panel at all.
+    - `tools/variants.sh` builds and tests config variants on v7.3 (`tools/variants.txt`): DRM back (started 18:06), then the full config, then sound, media, and wireless one at a time. Log: `mainline/variant.log`.
   - First attempt (17:45): bs-v7.3 stopped in the ramdisk ("alive" loop). The root is **btrfs** (`PARTLABEL=fedora-root`), and the trim had dropped `BTRFS_FS`. With btrfs kept as a module, bs-v7.3 was rebuilt (17:49) and the loop restarted after it. The board was returned to Android with sysrq through the ramdisk shell.
 - **Kernel bisect setup (16:20):** mainline history v6.12..v7.3 (163,807 commits, about 18 steps) was fetched into the 7.3.9 tree with `--shallow-since=2024-11-10`, and the worktree `linux-bisect` was created from it.
   - Each step is built and packed by `tools/bisect-step.sh` from the **vanilla** commit, with no patches. The series' SD changes (redriver power GPIO, SDCC2 150 MHz) have no effect with this DTB: no `redriver-power-gpios` property and no 150 MHz OPP. The redriver patch also does not apply to 6.12.

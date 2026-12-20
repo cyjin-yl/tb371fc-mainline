@@ -58,4 +58,4 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 - A full-config step took over 30 min; the trimmed one takes about 25–35 min while the workstation is busy.
 - **Overnight, unattended (running since 17:49):** freezes now reset themselves through `tb-wdtd` (verified 17:41–17:43: freeze → reset → Android, no button). `bisect-run.sh` loops build → live-boot → split B → `git bisect good/bad/skip`. Progress: `mainline/bisect-run.log`. Stops only on "stuck" (board not back in Android) or once it finds the first bad commit.
 - Endpoint image bs-v7.3 was rebuilt at 17:49 with btrfs kept (the root filesystem).
-
+- **18:07: vanilla v7.3 with the trimmed config does not freeze** (2 of 2 survived). The commit bisect is parked; `variants.sh` now tests what the trim removed, starting with DRM (`mainline/variant.log`).
