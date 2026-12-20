@@ -592,6 +592,10 @@ Two test images follow from this:
   - RCU also reported "timer wakeup didn't happen … possible timer handling issue on cpu=3".
   - The hangwatch self-rescue restarted the tablet 45 s later.
   - Reading: the hang follows an SMMU unmap under memory pressure. That fits the coherent page-table walk (`dma-coherent` on the SMMUs, which Android does not set), which ml13 removes.
+- ml13 result: it hung too, about 10 s into the tab cycle, faster than any earlier image.
+  - All changes were checked as applied: no `coherent` on apps_smmu, MDSS `cpu-cfg` present, PCIe up.
+  - The console stopped mid-stream at 76.8 s with no RCU stall or hangwatch report. MemAvailable had fallen from 2.6 GB to 1.7 GB in five seconds, CMA 37 MB free, PSI 0.
+  - So aligning the DTB with Android does not fix the hang. The SMMU `dma-coherent`, the config-NoC votes, the SD regulator modes and the MDSS reset are ruled out as the cause, at least as a set.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
