@@ -458,6 +458,15 @@ Results:
   - Nothing after that.
 - Next test: limit the DDR maximum (bwmon OPP ceiling) and check whether the hang goes away. That would point at DDR DVFS to its top level under display+GPU load, for example a dependency rail that is not raised along with it.
 
+*ml12v (2026-12-20): DDR capped at 2092 MHz (top bwmon OPP removed from both bwmon tables), still hangs.*
+- Hung 0.5 s after the start marker. `crtc91 event 1 overflow` appeared at once.
+- The last event was again the LLCC bwmon interrupt changing the DDR vote, this time to peak 7216000 kBps (1804 MHz), followed by nothing.
+- So the top DDR level is not the cause. In both streamed hangs, though, the last thing that happened was a DDR frequency change requested by the LLCC bwmon during display+GPU activity.
+- Stream filter update: `icc_set_bw_end` and `rpmh_send_msg` from schedutil (CPU L3/DDR votes) produce thousands of events per second and jam the serial shell. Disable them and use `icc_set_bw` filtered on `dev ~ "*pmu*" || dev ~ "ae0*" || dev ~ "3d*"`.
+- Pitfall: `systemd-run --user -M ezra@ … firefox` started exiting within a second, with no output, after several hard resets. Starting it as a system unit with `--uid=ezra` and explicit `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` and `DBUS_SESSION_BUS_ADDRESS` works.
+- Pitfall: a redroid container on the workstation also shows up in `adb devices`. A bare `adb get-state` can report "device" while the tablet is frozen in Fedora. Always go through `adbc`, which passes `-s`.
+- Next, ml12w: the LLCC bwmon table holds only the top OPP, so it always votes the same value and DDR is not switched by bwmon at all.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
