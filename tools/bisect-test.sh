@@ -21,7 +21,7 @@ H
 wait_android 600 || { log "not in Android before the test"; result stuck; }
 # Fedora drains the battery under the stress test even on USB power (about 20 %/h),
 # and a hung board then dies flat: charge in Android to MIN_BAT first (up to 3 h)
-MIN_BAT=${MIN_BAT:-40}; end=$(( $(date +%s) + 10800 ))
+MIN_BAT=${MIN_BAT:-30}; end=$(( $(date +%s) + 10800 ))
 while :; do
   lvl=$(timeout 10 env ADB_PORT=5038 HOME=/root ./adbc shell dumpsys battery 2>/dev/null | sed -n 's/^ *level: *//p' | tr -d '\r')
   [ -n "$lvl" ] && [ "$lvl" -ge "$MIN_BAT" ] && break

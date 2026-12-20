@@ -57,7 +57,7 @@ The board must come back by itself, or an overnight queue stops at the first han
 
    Before it stops feeding, it writes `dmesg`, meminfo and memory PSI to `/var/log/wdtd-dump-*.txt` and syncs. Those files are device-local: never commit them. Requires `RuntimeWatchdogSec=0` for systemd, because the watchdog device can be opened only once.
 2. **A poweroff that hangs** still ends in a watchdog reset, because the watchdog is never stopped ("watchdog did not stop").
-3. **Battery:** Fedora under this load drains the battery even on USB power (about 20 % an hour), and a board hung in Fedora dies flat. `bisect-test.sh` therefore waits in Android until the battery is at least `MIN_BAT` (default 40 %), for up to 3 hours, before it boots a test.
+3. **Battery:** Fedora under this load drains the battery even on USB power (about 20 % an hour), and a board hung in Fedora dies flat. `bisect-test.sh` therefore waits in Android until the battery is at least `MIN_BAT` (default 30 %), for up to 3 hours, before it boots a test.
 
 Why each layer exists (each one was learned from a failure):
 - systemd feeding the watchdog from PID 1 never reset the board: PID 1 kept running.
