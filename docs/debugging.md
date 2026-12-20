@@ -439,6 +439,12 @@ Results:
 - Logs are not lost by a reset: the console streams over USB serial to the workstation as it is printed.
 - Workstation helpers in `tablet-sd-rescue/`: `tbready.sh` polls the serial shell every 3 s until the GNOME session is up, and `tbwatch.sh` logs when the console goes quiet and when it comes back.
 
+*ml12u5 (2026-12-20): silent hang with battery logging; battery ruled out.*
+- A `tb-bat` unit wrote the mm8013 gauge's capacity, voltage and current to kmsg every 0.5 s.
+- The system hung about 25 s into tab cycling, with no console output. At the last sample the battery was at 68 % and 3.927 V and charging. The lowest voltage during the load burst at Firefox start was 3.872 V.
+- So a low battery is not the cause: the hang happens with a healthy, charging battery. A sub-millisecond droop cannot be excluded at this sampling rate, but the PMIC would then normally log a reset reason.
+- Pitfall: after a workstation reboot, `conlog.py` (the console logger) and `tbwatch.sh` are not running and `/tmp` is empty. Restart both before testing, and keep run scripts in `tablet-sd-rescue/` (for example `ffrun.sh`), not in `/tmp`.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
