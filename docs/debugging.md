@@ -642,6 +642,16 @@ Two test images follow from this:
     - memory pressure makes kswapd busy, so schedutil raises clocks;
     - CPU voltage on SM8250 is set by the OSM/EPSS firmware behind cpufreq-hw, not by the RPMh rails tested earlier.
   - Next: pin every cpufreq policy at a fixed mid frequency (no transitions) and run the fast reproducer.
+- CPU pinned (ml12u; every policy on the performance governor, capped at a mid frequency: 1171.2 / 1478.4 / 1747.2 MHz):
+  - cpupin1, desktop plus memstress 150 180: ran the full 3 min with free around 80 MB. No hang.
+  - cpupin2, Firefox tab cycle plus memstress 150 240: froze about 3 s after the start, at free 106 MB.
+  - **CPU DVFS is ruled out**; cpupin1 surviving was luck or lower load.
+  - Pattern so far:
+    - reclaim without display or GPU never froze;
+    - desktop plus reclaim froze in about 2 min;
+    - Firefox tab switching plus reclaim froze in seconds.
+  - Freezes come faster as the GPU and display get busier. Working hypothesis: under reclaim, GPU or display buffers end up on physical pages that a device access then wedges on (XPU or protected memory, bus error), reached through the SMMU. That would also explain why the stuck CPU and its last access vary.
+  - Next: the same run with Firefox using software rendering.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
