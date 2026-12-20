@@ -602,6 +602,14 @@ Two test images follow from this:
   - Next control: `tools/memstress.py` with gdm stopped (no display, GPU or Firefox load). It pushes MemFree below 150 MB, so kswapd reclaims, and holds for 3 minutes.
     - If that freezes, the fault is in memory or MM, not GPU/DPU/SMMU.
     - If it survives, the next cuts are a headless tab cycle and taking sdhc_2 out of the SMMU.
+- Pure memory-pressure control on ml12u (gdm stopped, no GPU/display/Firefox load), with `tools/memstress.py`:
+  - ms1 (stop at free < 150 MB, hold 3 min): free stayed around 70–100 MB, kswapd reclaimed, zram swapped about 60 MB. No hang. This is lower than the 200–300 MB at which ml13 and ml14 froze.
+  - ms2 (stop at free < 40 MB, hold 150 s): swap filled to within about 50 MB, MemAvailable 17–35 MB, memory PSI 40–47%. The system thrashed but kept its heartbeat for about 2.5 min.
+    - Then the heartbeat stopped and `watchdog0: pretimeout event` was logged, with systemd's 15 s runtime watchdog no longer petted. The tablet reset.
+    - That is an exhaustion livelock, which the watchdog handled. It is not the silent freeze, where nothing resets.
+  - Reading: memory pressure, kswapd, zram and the physical memory map alone do not cause the freeze. The remaining suspects are what kswapd drives when GPU buffers exist: the msm GEM shrinker (purge/evict, then `iommu_unmap` on the GPU SMMU, which `iommu.strict` does not cover), or the display path.
+  - Side note: here the watchdog did reset the SoC. During the earlier stuck shutdown systemd may already have stopped the watchdog, so that case did not show that the bite is broken.
+  - Next: with the desktop and Firefox up, trigger the shrinker by hand through debugfs `dri/*/shrink` with no memory pressure. Then run the tab cycle with `msm.enable_eviction=0`.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
