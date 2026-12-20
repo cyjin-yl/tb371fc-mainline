@@ -17,6 +17,9 @@ cp $M/out/.config $M/out-bisect/.config
 $S/scripts/config --file $M/out-bisect/.config -d DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
   -d DEBUG_INFO_DWARF4 -d DEBUG_INFO_DWARF5 -e DEBUG_INFO_NONE -d DRM -d SOUND \
   -d MEDIA_SUPPORT -d WLAN -d BT -d CFG80211 -d MAC80211 -d BTRFS_FS -d NFS_FS \
+  -d KVM -d VIRTUALIZATION -d NETFILTER -d BRIDGE -d WIREGUARD -d NET_SCHED -d CAN \
+  -d NFC -d MTD -d UBIFS_FS -d XFS_FS -d F2FS_FS -d NTFS3_FS -d STAGING -d ATA \
+  -d USB_SERIAL -d USB_NET_DRIVERS -d RC_CORE -d INPUT_JOYSTICK -d INPUT_TABLET \
   -e EXFAT_FS -e EXT4_FS -e BLK_DEV_LOOP
 export SRC=linux-bisect OUT=out-bisect
 $M/mlbuild.sh olddefconfig > $M/build-$NAME.log 2>&1
