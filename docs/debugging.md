@@ -618,6 +618,12 @@ Two test images follow from this:
 - ml15 (ml12u, cmdline plus `msm.enable_eviction=0`; `/sys/module/msm/parameters/enable_eviction` reads N): tests whether stopping GEM eviction (swap-out of WILLNEED buffers) avoids the freeze.
   - The purge path for DONTNEED buffers still runs, so a hang here does not clear the shrinker.
   - The cut after that is a debug knob that makes `msm_gem_shrinker_count()` return 0, disabling the shrinker entirely.
+- ml15 result:
+  - The tab cycle alone ran for 4 min without a hang. Free settled around 570–600 MB and never reached the watermark. The fftabs unit then ended as failed (reason not read).
+  - At 13:11:43 `memstress.py 150 300` was started with Firefox still open. The heartbeat stopped within about a second, and the tablet froze silently.
+  - **Fast reproducer:** desktop with Firefox (GPU/KMS buffers live) plus a push toward the reclaim watermark gives a freeze in seconds. The same push with gdm stopped (ms1, ms2 above) does not.
+  - Disabling eviction does not help. Remaining suspects: the shrinker's purge path, or something else kswapd/direct reclaim does while msm buffers are mapped.
+- ml16 (debug patch to `msm_gem_shrinker.c`: module parameter `msm.shrinker_off`, which makes `msm_gem_shrinker_count()` return 0; cmdline `msm.shrinker_off=1`): the same fast reproducer with the msm shrinker fully disabled.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
