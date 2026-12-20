@@ -631,6 +631,17 @@ Two test images follow from this:
     1. desktop without Firefox (only gnome-shell's buffers);
     2. Firefox with software rendering;
     3. gdm stopped and headless Firefox.
+- Cut 1 (ml12u, desktop up, no Firefox, memstress 150 180): froze after about 2 min.
+  - At the freeze free was around 80 MB, CMA 16 MB and swap lightly used. RCU then reported `2-...0`, CPU 2 not answering the NMI, and hangwatch reset the tablet.
+  - Firefox is not needed; the desktop plus reclaim is enough.
+  - CPU 2's last events, at 144.4669 s, ran in `sugov:0`, the schedutil worker for the little cluster that CPU 2 belongs to:
+    - an RPMh TCS trigger (interconnect vote);
+    - then `qcom_osm_l3_set` writing L3 level 0xd. That is the usual top level: 80 such writes in this log, 320 in the previous one.
+    - Nothing came after the L3 write. The CPU was stuck with IRQs enabled and never answered the pseudo-NMI.
+  - The stuck CPU and its last access have differed every time (kswapd after a TLB sync, a DPU worker, the broadcast timer, SDHCI, now cpufreq). A CPU that wedges wherever it happens to be points at the CPU itself rather than one device. CPU voltage and frequency changes under load are now a lead:
+    - memory pressure makes kswapd busy, so schedutil raises clocks;
+    - CPU voltage on SM8250 is set by the OSM/EPSS firmware behind cpufreq-hw, not by the RPMh rails tested earlier.
+  - Next: pin every cpufreq policy at a fixed mid frequency (no transitions) and run the fast reproducer.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
