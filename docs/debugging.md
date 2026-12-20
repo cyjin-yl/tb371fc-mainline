@@ -677,6 +677,14 @@ Two test images follow from this:
   - silent freeze.
   - So the trigger is **continuous reclaim plus many-process all-core load**. Each alone survives, and tlbstorm plus non-churning memstress survived.
   - Next: split it: churn plus tlbstorm, and churn plus membw.
+- Split A (`memstress.py 150 240 churn`, plus `tlbstorm.py 200 64` from 25 s in): over 2 min at free 115–170 MB, swap starting to be used, 1.6–1.75 A. No hang. The TLBI storm is not the trigger.
+- Split B (the same churn run, then tlbstorm stopped and `membw.py 32 200` started): the heartbeat stopped the same second membw started (14:40:30), at free 153 MB. Silent freeze.
+  - membw alone survived 3 min (bw1), and membw with non-churning memstress survived 4 min (bw2). So the freeze is not the memory streaming itself.
+  - It is membw's start-up during active reclaim: eight processes on eight CPUs each fault in and fill a fresh 32 MiB buffer at once. With free at the watermark, that means **concurrent direct reclaim on every CPU**. Firefox spawning and growing content processes does the same.
+- Next, each with the split-B recipe:
+  1. after `swapoff -a` (is zram involved?);
+  2. membw on the little cores 0–3 only, then the big cores 4–7 only (`membw.py` now takes a CPU list);
+  3. the 6.12 image r52 (`claude-dev/img-r52`). It cannot light the panel but runs headless over serial. A pass there means a 6.12 to 7.3 regression that can be bisected.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
