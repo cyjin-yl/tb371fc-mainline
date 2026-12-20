@@ -64,3 +64,5 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 
 
 19:30: bs-v7.3-full run 1 is invalid. An unexplained orderly poweroff ended it at 19:14:33 without a freeze, and the watchdog brought the board back to Android. testprep.sh now ignores the power key and stops upower (runtime only). `bs-v7.3-full2` (a rerun) is queued after the sound, media and wireless variants. bs-v7.3-snd is building.
+
+20:01: vanilla v7.3 trimmed + SOUND: good 2/2 (19:35, 19:40). + MEDIA_SUPPORT: good 2/2 (19:48, 19:53). Sound and media are not the trigger on their own. Wireless (WLAN, cfg80211, mac80211, BT) is building, then the full-config rerun.
