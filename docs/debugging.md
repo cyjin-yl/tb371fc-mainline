@@ -521,6 +521,15 @@ Results:
   - ml12u9 froze on an idle desktop without Firefox.
 - To settle it, the heartbeat now also logs MemAvailable, SwapFree and memory PSI (`/run/tbhb.sh`, started by `testprep.sh`).
 
+*ml12u11 r13 (2026-12-20): not OOM, but memory falls fast before the hang.*
+- The heartbeat logged memory every 2 s:
+  - Opening 18 tabs took MemAvailable from 5.0 GB to 2.8 GB.
+  - During tab cycling it fell about 400 MB every 2 s: 2810 → 2385 → 2026 → 1722 MB.
+  - Then the system hung (about 7 s into cycling).
+- Swap stayed untouched (3787 MB free) and memory PSI stayed at 0. The system was not out of memory.
+- Something allocates about 200 MB/s while tabs switch: GPU/display buffers, CMA, or a leak. The hang happens during that allocation burst.
+- Next round: a 1 s heartbeat with Shmem, CmaFree, AnonPages, Slab, VmallocUsed and MemFree, to see which pool is growing.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
