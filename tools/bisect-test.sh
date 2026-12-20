@@ -7,6 +7,8 @@
 # Run as root from tablet-sd-rescue (tb.py, live-boot.sh, adbc on port 5038).
 set -u
 cd /tank/hot/tb371fc-work/tablet-sd-rescue
+# one test on the board at a time (variants and side tests may overlap)
+exec 8> /run/tb-bisect-test.lock; flock 8
 M=/tank/hot/tb371fc-work/mainline; N=$1; IMG=$M/img-$N/tb371fc-$N.img
 log() { echo "$(date +%T) $*"; }
 adb_state() { timeout 5 env ADB_PORT=5038 HOME=/root ./adbc get-state 2>/dev/null; }
