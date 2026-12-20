@@ -610,6 +610,14 @@ Two test images follow from this:
   - Reading: memory pressure, kswapd, zram and the physical memory map alone do not cause the freeze. The remaining suspects are what kswapd drives when GPU buffers exist: the msm GEM shrinker (purge/evict, then `iommu_unmap` on the GPU SMMU, which `iommu.strict` does not cover), or the display path.
   - Side note: here the watchdog did reset the SoC. During the earlier stuck shutdown systemd may already have stopped the watchdog, so that case did not show that the bite is broken.
   - Next: with the desktop and Firefox up, trigger the shrinker by hand through debugfs `dri/*/shrink` with no memory pressure. Then run the tab cycle with `msm.enable_eviction=0`.
+- ml12u, shrink-trigger run (2026-12-20 13:04): froze before any manual shrink was sent.
+  - Firefox had 18 tabs open and was idle, not cycling. About a minute after it started, free had fallen to 111 MB and CMA to 2 MB, with avail at 2.6 GB.
+  - The only command running was a read of debugfs `dri/0/gem`.
+  - The heartbeat stopped at 13:04:25 and the serial shell returned an I/O error. Silent freeze, no reset.
+  - Again the freeze comes as MemFree reaches the low watermark (kswapd wakes) while GPU/KMS buffers exist.
+- ml15 (ml12u, cmdline plus `msm.enable_eviction=0`; `/sys/module/msm/parameters/enable_eviction` reads N): tests whether stopping GEM eviction (swap-out of WILLNEED buffers) avoids the freeze.
+  - The purge path for DONTNEED buffers still runs, so a hang here does not clear the shrinker.
+  - The cut after that is a debug knob that makes `msm_gem_shrinker_count()` return 0, disabling the shrinker entirely.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
