@@ -698,6 +698,10 @@ Two test images follow from this:
   - 7.3 only: `ARM64_HAFT=y` (the A55/A77 lack FEAT_HAFT, so unused) and **`ARM64_PSEUDO_NMI=y` with `irqchip.gicv3_pseudo_nmi=1` on the cmdline**. ml10a's cmdline did not have it; it was added for NMI backtraces.
   - With pseudo-NMI, `local_irq_disable` masks through the GIC priority mask (ICC_PMR_EL1) instead of PSTATE.DAIF. The freeze signature is a CPU stuck "with IRQs masked" that does not answer the NMI, during heavy reclaim (many IRQ-off sections and IPIs). That matches a PMR/priority-masking problem with this platform's GIC and secure firmware.
   - **ml17**: ml12u with `irqchip.gicv3_pseudo_nmi=1` removed, nothing else changed. Run the split-B reproducer on it.
+- ml17 result: pseudo-NMI confirmed off (not on `/proc/cmdline`; boot log "watchdog: NMI not fully supported"). Churn, then 8-CPU membw: froze within a second of membw starting (last heartbeat 15:08:32, TBMARK at 15:08:33). **Pseudo-NMI is not the cause.**
+- Remaining difference between surviving 6.12 and freezing 7.3: kernel code, plus which drivers are bound and active. The 6.12 image cannot light the panel, so its display stack and possibly others never run. Next:
+  1. compare loaded modules and bound drivers between r52 and ml12u, then blacklist the extra 7.3 ones in batches and rerun the reproducer;
+  2. if that does not isolate it, bisect the kernel between 6.12 and 7.3 with the reproducer.
 - No-swap run (`swapoff -a`, SwapFree 0; churn, then `membw.py 32 200` on all CPUs): froze within a second of membw starting (14:50:15, free 152 MB). **zram and swap are not involved**; page-cache reclaim alone is enough.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
