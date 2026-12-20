@@ -479,6 +479,16 @@ Results:
 - Pitfall: a `firefox --dbus-service` instance (started by the GNOME search provider) makes every new `firefox` hand its command over and exit with status 0 and no output. Kill that instance, or start with `--no-remote`.
 - Next: disable all cpuidle states at runtime (WFI only, so neither the CPUs nor the cluster power-collapse through PSCI). A wedged secure monitor during a PSCI power-down would explain why the watchdog does not reset.
 
+*ml12u7 (2026-12-20, cpuidle off): not a hang but a failed resume from s2idle.*
+- The test never started: Firefox, launched from a system unit, kept exiting silently.
+- While idle, GNOME suspended the system (s2idle; "OOM killer disabled" at 621 s).
+- On resume:
+  - the touch controller failed to reload its firmware (`PM: failed to resume: error -1`);
+  - `mmc0: error -84 doing runtime resume`;
+  - btrfs on the SD root then logged write errors against `<missing disk>`.
+- With the root filesystem gone, userspace wedged while the kernel kept running: the lock screen reported "authentication error", the serial root shell did not even echo, and Firefox could not start. This looks like a soft lockup but is the known SD-after-s2idle bug.
+- For hang tests: mask the sleep targets and disable the screen lock in the test session (`systemctl mask sleep.target suspend.target`, `gsettings set org.gnome.desktop.screensaver lock-enabled false`, and idle-delay 0).
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
