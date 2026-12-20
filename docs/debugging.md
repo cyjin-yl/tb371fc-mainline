@@ -666,6 +666,10 @@ Two test images follow from this:
 - bw2 (`membw.py 64 240` plus `memstress.py 150 240`, gdm stopped): free stayed around 190–350 MB for over 2.5 min with no hang. No swap-out happened, so reclaim was light.
 - What Firefox adds that these lack: many multi-threaded processes that constantly map and unmap memory. On arm64 every such munmap, and every page kswapd unmaps, issues inner-shareable TLBI: DVM broadcast to every core and to DVM-snooping SMMUs, then a DSB. The kswapd CPU in ml12z was stuck right after a TLB sync.
   - Next: `tools/tlbstorm.py`, one process per CPU with two threads looping mmap, touch, munmap. It is a TLBI broadcast storm without memory pressure.
+- tlb1 (`tlbstorm.py 180 64`, gdm stopped): ran the full 3 min, about 350k munmaps per process, at about 1.65 A. No hang.
+- tlb2 (`tlbstorm.py 240 64` plus `memstress.py 150 240`): over 2 min at free about 126 MB with no hang.
+  - In the memstress hold phase only existing pages are re-touched; nothing new is allocated. So free sits at the watermark but reclaim barely runs. Firefox, by contrast, allocates all the time.
+  - `memstress.py` gained a `churn` mode: in the hold phase it frees one 64 MiB chunk and faults in a fresh one in a loop, keeping kswapd and direct reclaim running. Next runs: churn alone, then churn plus tlbstorm.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
