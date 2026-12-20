@@ -114,3 +114,5 @@ Read these in order after any `bad` or `stuck` run. Paths are on the build host.
    It is still open which of the two happens here. Next time, before holding the power key, write down what the screen shows.
 5. **Narrow it down.** Change one thing at a time, and repeat survivals: a bad kernel hangs in only about half the runs. Use `variants.sh` for config, cmdline or tree variants, and `bisect-run.sh` for commit ranges. Notes on reading the results are in [hang-testing.md](hang-testing.md).
 6. **Write it down as you go**: the result, the evidence lines and the next step, here and in debugging.md, then commit and push before the next run.
+
+03:15 (12-21): bisect step 3, **4fd207f60873: good 4/4** (02:53–03:08). The trigger is in 4fd207f60873..aece5f74f1e4: 454 commits left, about 9 steps. Step 4 is a6a8d864fc71.
