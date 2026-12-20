@@ -530,6 +530,17 @@ Results:
 - Something allocates about 200 MB/s while tabs switch: GPU/display buffers, CMA, or a leak. The hang happens during that allocation burst.
 - Next round: a 1 s heartbeat with Shmem, CmaFree, AnonPages, Slab, VmallocUsed and MemFree, to see which pool is growing.
 
+*Memory map comparison with Android (2026-12-20), prompted by an outside review.*
+- Linux's memblock (`node 0: [mem …]` at boot) covers `0xc0000000-0x27fffffff` contiguously. Android's `/proc/iomem` has System RAM `c0000000-ffbfffff` and then `ffc20000-…`.
+- So **`0xffc00000-0xffc1ffff` (128 KiB) is not RAM on Android but is ordinary memory on mainline**. No reserved-memory node covers it.
+- It sits just below 4 GiB, at the top of ZONE_DMA32. In Linux it lies inside an early `reserved` span (`f9800000-ffffffff`: swiotlb, CMA 32 MiB at `0xfd800000`, then early memblock allocations).
+- If the region is guarded by an XPU or the hypervisor, a CPU or DMA access would be stopped at EL2/EL3. That fits every symptom: silent stop, no pseudo-NMI, no watchdog reset.
+- Not proven. Early boot allocations may already touch it without trouble, which would argue against a static lock.
+- The other Android holes are already excluded on mainline:
+  - `0xbbb00000-0xbfffffff` is not in Linux's memory at all.
+  - `0x80860000` and `0x8bf00000` are covered by no-map nodes.
+- Test, image ml12y: the ml12u DT plus a `no-map` node at `0xffc00000` of size `0x20000`.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
