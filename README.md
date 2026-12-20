@@ -40,7 +40,7 @@ On top of that:
 | [`configs/cmdline.txt`](configs/cmdline.txt) | Kernel command line built into the boot image. |
 | [`boot/`](boot/) | Ramdisk contents: `init`, the late module list, and the [firmware manifest](boot/firmware.txt), which gives the source of every file. |
 | [`tools/`](tools/) | Build, ramdisk, image and porting tools. [`tools/migration/`](tools/migration/) keeps the one-shot generator of the first board DT from the 6.12 sources. The DT itself now lives in the series and is edited there. |
-| [`docs/`](docs/) | The import log (each 6.12 change and what became of it), the migration plan, the NPU work, and [debugging](docs/debugging.md) (USB kernel console, open hangs, camera user space). |
+| [`docs/`](docs/) | The import log (each 6.12 change and what became of it), the migration plan, the NPU work, [debugging](docs/debugging.md) (USB kernel console, open hangs, camera user space), and [how to test the hang](docs/hang-testing.md). |
 
 ## Build
 

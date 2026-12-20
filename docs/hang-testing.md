@@ -1,0 +1,113 @@
+# Testing the TB371FC hang: a guide
+
+How to reproduce, judge and narrow down the system hang on the 7.3 kernel, and how to run it unattended. The running log of results is [hang-handoff.md](hang-handoff.md); the detail and the lessons learned are in [debugging.md](debugging.md).
+
+## What you need
+
+- The tablet, with Android on internal storage and Fedora on the SD card. Its USB-C cable goes to the build host (here "the workstation"), which charges the tablet and carries adb and the USB serial ports.
+- On the host, in `tablet-sd-rescue/`:
+  - `live-boot.sh`: writes a test image to `recovery_a` and boots it;
+  - `tb.py`: the serial shell (ttyACM0) and the console log (ttyACM1 → `console.log`);
+  - `adbc`: adb. Use a private adb server port (`ADB_PORT=5038`) so other adb users on the host are not disturbed.
+- From this repo's `tools/`: `bisect-step.sh` (build), `bisect-test.sh` (one judged test), `variants.sh` + `variants.txt` (a queue of build-and-test variants), `wdtd.py` (watchdog feeder), `memstress.py` and `membw.py` (the load).
+
+Rules that keep the tablet safe:
+- Only `recovery_a` is written; `live-boot.sh` checks the partition, backs it up and verifies the AVB footer.
+- Never write other partitions or change the active slot.
+- Never reboot while a package manager runs on the tablet.
+
+## The reproducer (about 30 s)
+
+In Fedora, as root:
+
+1. `systemctl stop gdm`
+2. `systemd-run --unit tbx-ms python3 /root/memstress.py 150 300 churn` (fills about 6.6 GB of shmem and keeps reclaim busy)
+3. After 25 s: `systemd-run --unit tbx-bw python3 /root/membw.py 32 200` (memory bandwidth load on all CPUs)
+
+On a kernel that has the bug, the board "freezes" within about 20 s of step 3. `testprep.sh` sets things up before a run:
+- starts the `TB-BAT` heartbeat: one kernel-log line per second with battery and memory figures;
+- ignores the power key and stops upower for this boot only, so a stray event can't power the board off mid-test.
+
+## Judging a run
+
+`bisect-test.sh NAME` boots `img-NAME`, runs the reproducer and polls the heartbeat's age over the serial shell every 5 s for 150 s:
+
+| Result | Meaning |
+|---|---|
+| `good` | The heartbeat stayed fresh for 150 s. The script reboots the board to Android with sysrq. |
+| `bad` | Two polls in a row were stale or unanswered. |
+| `skip` | The image never came up, but the board got back to Android. |
+| `stuck` | The board did not return to Android: **a person is needed**. |
+
+Repeat before you trust a result:
+- A survival proves little: count a variant as good only after **two** good runs (`variants.sh` does this).
+- A variant that froze even once is bad.
+
+**Caveat (open question): "bad" means the host lost the board, not proof that the kernel stopped.** In some runs only the USB gadget link died: both serial ports went silent in the same second, while the screen (`console=tty0`) kept scrolling kernel messages. When a run goes bad, look at the screen. If text still scrolls, the kernel is alive. Read the wdtd dump (below) after the next boot.
+
+## Recovering without a person
+
+The board must come back by itself, or an overnight queue stops at the first hang. Three layers do this:
+
+1. **tb-wdtd** (`tools/wdtd.py`, installed as `tb-wdtd.service`; `bisect-test.sh` refreshes it on every boot) feeds the qcom hardware watchdog (15 s) only while these all pass:
+   - fork+exec and a fresh anonymous allocation finish within 5 s;
+   - a pty round trip works;
+   - the `TB-BAT` heartbeat is younger than 30 s;
+   - the USB gadget has not been out of `configured` for more than 20 s.
+
+   Before it stops feeding, it writes `dmesg`, meminfo and memory PSI to `/var/log/wdtd-dump-*.txt` and syncs. Those files are device-local: never commit them. Requires `RuntimeWatchdogSec=0` for systemd, because the watchdog device can be opened only once.
+2. **A poweroff that hangs** still ends in a watchdog reset, because the watchdog is never stopped ("watchdog did not stop").
+3. **Battery:** Fedora under this load drains the battery even on USB power (about 20 % an hour), and a board hung in Fedora dies flat. `bisect-test.sh` therefore waits in Android until the battery is at least `MIN_BAT` (default 40 %), for up to 3 hours, before it boots a test.
+
+Why each layer exists (each one was learned from a failure):
+- systemd feeding the watchdog from PID 1 never reset the board: PID 1 kept running.
+- wdtd v1 checked only fork and memory, which still worked in a partial hang.
+- wdtd v2 added the heartbeat and pty checks, but those stayed fine when only USB died.
+- The battery ran flat on a hung board overnight.
+
+## Narrowing it down
+
+Change one thing per variant, and keep the DTB and the cmdline the same across all of them:
+- `dtb-ml19-nodbg.dtb`;
+- `cmdline-ml12u.txt`, or a copy with an added `module_blacklist=` for module tests.
+
+Make one `variants.txt` line per variant: `name|NOTRIM|EXTRA|REF`.
+- `NOTRIM=1` keeps the full config. Otherwise the config is trimmed to a quick build: no debug info, DRM, sound, media, Wi-Fi/BT, KVM, netfilter, etc. BTRFS stays: the root fs is btrfs.
+- `EXTRA` holds `scripts/config` arguments, for example `-m DRM` or `-e SOUND`.
+- `REF` is an optional git ref to check out in the `linux-bisect` worktree.
+
+Then run `variants.sh`: it logs to `variant.log`, skips variants that already have a final result, and stops at `stuck`.
+
+What has been ruled out so far (results in hang-handoff.md):
+
+| Variant | Result | Conclusion |
+|---|---|---|
+| Vanilla v7.3, trimmed | good 2/2 | — |
+| … + DRM | good 2/2 | — |
+| … + sound | good 2/2 | — |
+| … + media | good 2/2 | — |
+| … + Wi-Fi/BT | good 2/2 | — |
+| Vanilla v7.3, full series config | good 2/2 | The config is not the trigger. |
+| Series kernel (7.3.9 + board series), msm blacklisted | bad | The display stack is not needed. |
+| Series HEAD, trimmed | good, then bad | The trigger is in the code. |
+
+Next:
+- vanilla v7.3.9 trimmed (separates the stable updates from the series);
+- then bisect the 23 series commits (`v7.3.9..` series HEAD), starting with the USB-related ones: charger, PS5169 redriver, Type-C.
+
+## When something goes wrong
+
+| Symptom | Cause and fix |
+|---|---|
+| No `/dev/ttyACM0`, `tb.py` gives `OSError: [Errno 5]` | The board is hung, rebooting, in Android, or off. Check adb. |
+| The board is off after a test | Check the battery, then the console log for an orderly poweroff (a stray power-key event). |
+| `stuck` with `/dev/ttyACM0` still present | The board is hung in Fedora and wdtd kept feeding. Look at the screen, hold the power key, then read the wdtd dump. |
+| A step over `tb.py sh` "fails" silently | The serial root shell is interactive: `cp` is `cp -i` and waits on a prompt. Use `command cp -f`. |
+| A build or checkout over ssh dies half-way | Long git operations get killed with the session and leave `index.lock`. Run them under `setsid nohup`. |
+| A test image sits in the ramdisk "alive" loop | The kernel can't mount the root fs. Is `BTRFS_FS` still enabled? |
+| `live-boot.sh` never returns | It returns only when the board is back in Android. Run it in the background and wait for "card ready". |
+| Two tests collide | `bisect-test.sh` holds `/run/tb-bisect-test.lock`. Use it for anything else that drives the board. |
+
+## Privacy
+
+Console logs, dmesg, journals, cmdlines and adb output contain the device serial, MAC addresses and network names. Never commit them. Mask adb output, for example `sed -E 's/[A-Z0-9]{8,}/<serial>/g'`, and quote only the lines you need.

@@ -19,6 +19,15 @@ cat > hbage.sh <<'H'
 a=$(cut -d. -f1 /proc/uptime); b=$(dmesg | grep TB-BAT | tail -1 | sed -E 's/^\[ *([0-9]+)\..*/\1/'); echo "HB $((a-${b:-0}))"
 H
 wait_android 600 || { log "not in Android before the test"; result stuck; }
+# Fedora drains the battery under the stress test even on USB power (about 20 %/h),
+# and a hung board then dies flat: charge in Android to MIN_BAT first (up to 3 h)
+MIN_BAT=${MIN_BAT:-40}; end=$(( $(date +%s) + 10800 ))
+while :; do
+  lvl=$(timeout 10 env ADB_PORT=5038 HOME=/root ./adbc shell dumpsys battery 2>/dev/null | sed -n 's/^ *level: *//p' | tr -d '\r')
+  [ -n "$lvl" ] && [ "$lvl" -ge "$MIN_BAT" ] && break
+  [ $(date +%s) -lt $end ] || { log "battery still ${lvl:-?}% after 3 h"; result stuck; }
+  log "battery ${lvl:-?}%: charging in Android to $MIN_BAT%"; sleep 300
+done
 log "live-boot $N"
 # live-boot.sh returns only once the board is back in Android (LIVE-DONE): run it
 # in the background and wait for "card ready"
