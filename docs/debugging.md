@@ -541,6 +541,12 @@ Results:
   - `0x80860000` and `0x8bf00000` are covered by no-map nodes.
 - Test, image ml12y: the ml12u DT plus a `no-map` node at `0xffc00000` of size `0x20000`.
 
+*Correction: the qcom_wdt bite does not reset this device at all (2026-12-20).*
+- I requested a normal reboot from Fedora (`systemctl reboot`, with `RebootWatchdogSec=30s`), and the shutdown stalled.
+- The console then showed `watchdog0: pretimeout event` at 100 s and again at 118 s. So the bark interrupt reaches Linux, the kernel is alive, and the watchdog is armed. Yet the bite never reset the SoC.
+- A watchdog that never resets is therefore a property of this platform (bite routed to TZ and not acted on, or disabled), not evidence that the secure side is wedged during the hang. Earlier reasoning that relied on "even the watchdog does not reset" is withdrawn.
+- Practical: a hang or a stuck shutdown always needs a long press of the power key.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
