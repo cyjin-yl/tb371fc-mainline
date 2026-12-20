@@ -1,0 +1,5 @@
+bs-v7.3-drm||-m DRM
+bs-v7.3-full|1|
+bs-v7.3-snd||-e SOUND
+bs-v7.3-media||-e MEDIA_SUPPORT
+bs-v7.3-wl||-e WLAN -m CFG80211 -m MAC80211 -m BT
