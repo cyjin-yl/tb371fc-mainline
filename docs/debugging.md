@@ -467,6 +467,18 @@ Results:
 - Pitfall: a redroid container on the workstation also shows up in `adb devices`. A bare `adb get-state` can report "device" while the tablet is frozen in Fedora. Always go through `adbc`, which passes `-s`.
 - Next, ml12w: the LLCC bwmon table holds only the top OPP, so it always votes the same value and DDR is not switched by bwmon at all.
 
+*Android DDR/GPU policy, read from devfreq (2026-12-20).*
+- The LLCC→DDR `bw_hwmon` is capped at 6881 MB/s (about 1804 MHz). DDR levels up to 10437 (2736 MHz) are reachable only through the CPU memlat/compute governors.
+- The GPU (`msm-adreno-tz`) runs between 410 and 683 MHz and never lower.
+- CPU L3 is driven by `mem_latency`.
+
+*ml12w (2026-12-20): LLCC bwmon reduced to a single (top) OPP, so it never switches DDR; still hangs.*
+- The test was run by hand (the user opened tabs and switched). The stream showed no LLCC bwmon DDR votes at all, and the system hung anyway.
+- The last events: GPU runtime suspend from hard-IRQ context, GPU resume/suspend every few ms, a display-controller resume.
+- DDR DVFS is ruled out; the bwmon events before the ml12u6/ml12v hangs were coincidence.
+- Pitfall: a `firefox --dbus-service` instance (started by the GNOME search provider) makes every new `firefox` hand its command over and exit with status 0 and no output. Kill that instance, or start with `--no-remote`.
+- Next: disable all cpuidle states at runtime (WFI only, so neither the CPUs nor the cluster power-collapse through PSCI). A wedged secure monitor during a PSCI power-down would explain why the watchdog does not reset.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
