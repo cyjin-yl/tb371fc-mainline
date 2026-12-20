@@ -505,6 +505,12 @@ Results:
 - Several minutes later the whole system froze on its own, without any further input; the user saw the desktop hang. So a blocked iris teardown does lead to the full hang, just with a delay. That keeps iris a strong suspect.
 - Next: boot with `qcom_iris` in `module_blacklist` (image ml12x) and repeat the Firefox repro.
 
+*ml12x r11 (2026-12-20): `qcom_iris` blacklisted (no `/dev/video*`), still hangs.*
+- The user saw the hang about 40 s into tab cycling. iris is therefore not the cause. The rmmod-then-freeze on ml12u9 was the same underlying fault surfacing elsewhere.
+- No console data for this run: the workstation had rebooted, and the restarted `conlog.py` was not actually running. That was not checked before the test.
+- Fix: `tbready.sh` now writes a marker to `/dev/kmsg` and fails loudly unless the marker shows up in `console.log`.
+- `console.log` had grown to 350 MB from the event streams; it was rotated and compressed.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
