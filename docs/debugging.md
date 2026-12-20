@@ -662,6 +662,10 @@ Two test images follow from this:
     - single-threaded memstress survives even at swap exhaustion (ms2);
     - Firefox's many processes loading every core, together with reclaim, freeze in seconds.
   - Next: `tools/membw.py`, one memory-streaming worker pinned to each CPU, without memory pressure. If that freezes, the fault is in the CPU/cache/interconnect/DDR path under all-core memory traffic. If it survives, add reclaim on top.
+- bw1 (ml12u, gdm stopped, `membw.py 64 180`, eight workers of 64 MiB): ran the full 3 min at about 2.1 A with no hang. All-core memory traffic alone is fine.
+- bw2 (`membw.py 64 240` plus `memstress.py 150 240`, gdm stopped): free stayed around 190–350 MB for over 2.5 min with no hang. No swap-out happened, so reclaim was light.
+- What Firefox adds that these lack: many multi-threaded processes that constantly map and unmap memory. On arm64 every such munmap, and every page kswapd unmaps, issues inner-shareable TLBI: DVM broadcast to every core and to DVM-snooping SMMUs, then a DSB. The kswapd CPU in ml12z was stuck right after a TLB sync.
+  - Next: `tools/tlbstorm.py`, one process per CPU with two threads looping mmap, touch, munmap. It is a TLBI broadcast storm without memory pressure.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
