@@ -547,6 +547,15 @@ Results:
 - A watchdog that never resets is therefore a property of this platform (bite routed to TZ and not acted on, or disabled), not evidence that the secure side is wedged during the hang. Earlier reasoning that relied on "even the watchdog does not reset" is withdrawn.
 - Practical: a hang or a stuck shutdown always needs a long press of the power key.
 
+*ml12u12 (2026-12-20): the same hang during a normal shutdown, without Firefox.*
+- `systemctl reboot` from an idle desktop stalled. At 123 s the RCU stall detector reported `1-...0`: CPU 1 stuck with interrupts masked, not answering the pseudo-NMI. Other CPUs kept running and dumping.
+- So the fault does not need Firefox or display load; a shutdown is enough.
+- CPU 1's last traced accesses, at 101.685 s, all in hard-IRQ context from idle:
+  - the arch_mem_timer (the MMIO broadcast timer used while CPUs are in deep idle) programming its next event;
+  - then `gic_set_affinity` masking an SPI, waiting for RWP, rewriting its IROUTER and unmasking it;
+  - nothing after that.
+- The stuck CPU in ml12u2 r1 had no arch_timer or GIC accesses in its last events, so this is not a universal last step. GIC/broadcast-timer interrupt migration during shutdown is noted as a lead.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
