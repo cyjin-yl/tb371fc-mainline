@@ -706,12 +706,15 @@ Two test images follow from this:
   - modules only on 7.3: audio (q6*, apr, wcd), fastrpc, qcom_iris, pd-mapper, rpmsg_char/ctrl, qrtr_smd, rfcomm, ubwc_config, drm_gpuvm, **`coresight_cpu_debug`**;
   - modules only on 6.12: camss, venus, qcrypto, **`lmh`**, spmi adc_tm5, sdam, reboot-mode, ipv6, …;
   - bound only on 7.3: `arch-timer-mmio` (17c20000.timer, the MMIO broadcast timer is a platform driver on 7.x), genpd providers (a new bus on 7.x), audio, `qcom-pon`.
-  - The 8 `arm,coresight-cpu-debug` nodes come from upstream `sm8250.dtsi`, so every 7.3 image here had them. 6.12 does not load the driver.
+  - The 8 `arm,coresight-cpu-debug` nodes were added by the ml12u test DTB (for EDPCSR sampling) and were inherited by every later test DTB (ml12v–ml18). ml12t and earlier have none. 6.12 does not load the driver.
 - **coresight_cpu_debug removed (ml12u, `modprobe -r coresight_cpu_debug` at runtime, then the split-B reproducer):**
   - churn, then 8-CPU `membw.py 32 200`: alive 15 s later and still alive 64 s in, at 2.3 A, free 158 MB. Every earlier 7.3 run froze within a second.
   - `tlbstorm.py 150 64` added on top: still alive about 1 min 50 s into the combined load.
   - **Leading cause: the CoreSight CPU debug driver.** When loaded, it writes each CPU's EDPRCR to request "core no power-down", which changes how cores and clusters enter and leave power collapse. pcsample also showed external debug is fuse-locked on this part, which raises the chance that touching these registers is unsafe here.
-  - ml18 (MMIO broadcast timer disabled in DT) is packed as a follow-up control, but this result comes first.
+  - **Causality confirmed (15:31):** `modprobe coresight_cpu_debug` again, then the same churn + membw: the heartbeat stopped 2 s after membw started (15:31:51) and the serial shell stopped answering.
+  - **Consequence:** every synthetic-reproducer freeze and every "ruled out" result from ml12u onward (ml12y–ml17, the cluster split, no-swap, 6.12 against 7.3) was measured with this driver loaded. Those runs tested the cpu-debug freeze, not the original hang.
+  - The original Firefox hang predates ml12u (ml12c–ml12t had no cpu-debug nodes), so it has another cause or a rarer path to the same stall. Next: ml19 = ml12u DTB with the 8 nodes `status = "disabled"`, then rerun both the Firefox tab cycle and the synthetic reproducer.
+  - ml18 (MMIO broadcast timer disabled in DT) is packed but parked; it still has the cpu-debug nodes.
 - No-swap run (`swapoff -a`, SwapFree 0; churn, then `membw.py 32 200` on all CPUs): froze within a second of membw starting (14:50:15, free 152 MB). **zram and swap are not involved**; page-cache reclaim alone is enough.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
