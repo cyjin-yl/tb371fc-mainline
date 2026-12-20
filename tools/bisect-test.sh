@@ -76,4 +76,8 @@ if [ $res = good ]; then
   timeout 10 python3 tb.py sh "sync; echo b > /proc/sysrq-trigger" 3 > /dev/null 2>&1
   wait_android 400 && result good; result stuck
 fi
-wait_android 600 && result bad; result stuck
+wait_android 600 && result bad
+# the hang was seen but the watchdog did not bring the board back: the verdict is
+# still bad, so wait (up to a day) for a person to hold the power key
+log "bad, but the board is not back after 10 min: waiting for a power-key reset"
+wait_android 86400 && result bad; result stuck

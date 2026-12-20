@@ -91,3 +91,26 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 - If a run says `stuck`: look at the screen, hold the power key, and the next test prints the wdtd dump's reason (`DUMP` lines).
 
 02:02 (12-21): bisect step 2, **aece5f74f1e4 (7.3.3): bad** at 01:52:32, 48 s after membw. This time the console stream also stopped at the membw mark (01:51:44), and **wdtd v3 did not reset the board**: after 10 min it was still in Fedora with the serial ports enumerated. A person is needed. Battery was 24 % at the start: with the gate gone, check the charge before long runs. Next bisect step: v7.3..aece5f74f1e4.
+
+02:04 (12-21): the board was reset by hand. aece5f74f1e4 was marked bad (the hang was seen at 48 s) and the bisect restarted: 908 commits are left, about 10 steps. Step 3 is 4fd207f60873. `bisect-test.sh` now waits up to a day for a power-key reset after a hang, and still reports `bad`, so the bisect no longer exits on these.
+
+## How to debug a hang yourself
+
+Read these in order after any `bad` or `stuck` run. Paths are on the build host. Never commit console.log or a dump: they contain the device serial and MAC addresses. Quote only the lines you need, and filter out the kernel command line.
+
+1. **The test log** (`mainline/test-<name>-<n>.out`). Note when membw started and how the hang was seen.
+   - `stall noanswer`: the serial shell did not answer.
+   - `stall <seconds>`: the shell answered, but the heartbeat was that old.
+   - `DUMP` lines at the top of the next run: wdtd's reason (heartbeat, USB gadget, or a failed self-check) from before the last reset.
+2. **The console** (`tablet-sd-rescue/console.log`; each line is stamped with the host time). Find `TBMARK-bisect-<name>-bw` and read on:
+   - `rcu: INFO: rcu_preempt detected stalls on CPUs/tasks: N-...` gives the stuck CPU. `t=` is in jiffies (HZ=250, so 5000 jiffies ≈ 20 s). Subtract to get when it stopped.
+   - `Sending NMI from CPU x to CPUs N` followed by `still haven't responded to the NMI`: the CPU is stuck below software (interrupts masked at PSTATE, or in a TLBI/DSB or bus transaction). A CPU that answers prints `NMI backtrace for cpu N` and its stack: that stack is what to read.
+   - **Console stops right at the membw mark** with nothing after it: either the whole system stopped, or only the USB link died. Ask whoever is near the tablet whether the screen (`console=tty0`) still scrolls.
+3. **Board state.** Is `/dev/ttyACM0` still there? What does `adbc get-state` (port 5038) say? `device` means it is back in Android. Serial ports present with no shell answer means it hangs in Fedora. Neither means it is off, flat, or booting.
+4. **The watchdog did not reset the board** (step 2, 01:52; also 18:44 and 21:12). wdtd stops feeding when a check fails, and the qcom watchdog should then bite after 15 s, so the board should come back. When it doesn't:
+   - Either wdtd kept feeding because its checks passed (look for `DUMP` lines on the next boot: none means it never saw a failure);
+   - or the bite itself did not complete. The bite goes through the secure firmware, which may not finish if the bus is wedged.
+
+   It is still open which of the two happens here. Next time, before holding the power key, write down what the screen shows.
+5. **Narrow it down.** Change one thing at a time, and repeat survivals: a bad kernel hangs in only about half the runs. Use `variants.sh` for config, cmdline or tree variants, and `bisect-run.sh` for commit ranges. Notes on reading the results are in [hang-testing.md](hang-testing.md).
+6. **Write it down as you go**: the result, the evidence lines and the next step, here and in debugging.md, then commit and push before the next run.
