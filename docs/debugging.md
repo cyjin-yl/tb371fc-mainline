@@ -584,6 +584,14 @@ Two test images follow from this:
   - refgen always on with a 5 µs ramp delay.
 
   If ml13 stops the hang, bisect its changes. Taking SD and UFS out of the SMMU is the riskiest change (the root filesystem is on SD) and is tested last, alone.
+- ml12z result: it hung too, about 70 s into the tab cycle. The SD votes alone do not fix it.
+  - Memory was tight but not out: avail 2.4 GB, free about 70 MB, **CMA free 1 MB**, swap untouched.
+  - kswapd0 was reclaiming. Before the hang it sat in D state in `dma_fence_default_wait`, i.e. the msm GEM shrinker waiting for the GPU.
+  - CPU 7 (kswapd0, IRQs off) last ran `qcom_smmu_tlb_sync`: it polled a context bank's TLBSTATUS until it read 0 (sync done), then never traced again.
+  - CPU 3 (a DPU commit worker) last polled the CTL flush register and then also stopped answering the NMI.
+  - RCU also reported "timer wakeup didn't happen … possible timer handling issue on cpu=3".
+  - The hangwatch self-rescue restarted the tablet 45 s later.
+  - Reading: the hang follows an SMMU unmap under memory pressure. That fits the coherent page-table walk (`dma-coherent` on the SMMUs, which Android does not set), which ml13 removes.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
