@@ -495,14 +495,15 @@ Results:
 - Firefox pitfall: after several hard resets during startup, Firefox shows "Open Firefox in Troubleshoot Mode?". Every new launch then hands over to the instance holding that dialog and exits with status 0. Set `MOZ_DISABLE_AUTO_SAFE_MODE=1`. Never choose "Refresh Firefox", which resets the profile; Troubleshoot Mode also disables hardware acceleration and would change the repro.
 - Next suspect: the iris video decoder. The tab set includes video sites, and the user's early repros involved switching videos. Its firmware runs on the video core under TZ control, which could explain a bus or secure-side wedge that defeats the watchdog. Test: unbind or unload iris, then repeat.
 
-*ml12u9 (2026-12-20): `rmmod qcom_iris` alone wedges the SoC.*
+*ml12u9 (2026-12-20): `rmmod qcom_iris` blocks (correction: the SoC did not hang).*
 - The system was idle on the desktop and Firefox was not started; `/dev/video0` and `/dev/video1` existed and `qcom_iris` had refcount 0.
-- `rmmod qcom_iris` never returned. The console printed nothing more (no kernel message at all), the serial shell stopped answering, and there was no reset.
-- That is the same signature as the tab-switch hang: silent, no RCU report, no watchdog reset. Tearing down iris involves powering off the video core and handing it back to TZ (PAS shutdown).
-- iris becomes the main suspect; it is the one block not ruled out before.
-- Next:
-  - boot with iris blacklisted (`modprobe.blacklist=qcom_iris`) and repeat the Firefox repro;
-  - separately, cycle iris power on and off without Firefox.
+- `rmmod qcom_iris` never returned, and the serial root shell stopped answering because the command held it.
+- I first read this as the silent SoC hang, because the console printed nothing more. That was wrong: an idle system prints no kernel messages, and the desktop kept working.
+- Lessons:
+  - "Console quiet" is not a hang unless a heartbeat (for example the `tb-bat` kmsg line) also stops.
+  - Run commands that can block (rmmod, unbind) under `timeout` or as a `systemd-run` unit, so the serial shell is never held.
+- The iris teardown blocking is still worth investigating on its own (PAS shutdown or a runtime-PM wait).
+- Next: boot with `qcom_iris` in `module_blacklist` (image ml12x) and repeat the Firefox repro.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
