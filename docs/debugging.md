@@ -445,6 +445,19 @@ Results:
 - So a low battery is not the cause: the hang happens with a healthy, charging battery. A sub-millisecond droop cannot be excluded at this sampling rate, but the PMIC would then normally log a reset reason.
 - Pitfall: after a workstation reboot, `conlog.py` (the console logger) and `tbwatch.sh` are not running and `/tmp` is empty. Restart both before testing, and keep run scripts in `tablet-sd-rescue/` (for example `ffrun.sh`), not in `/tmp`.
 
+*ml12u6 (2026-12-20): event stream to the console; the last event before a silent hang is a max DDR vote.*
+- Method: `trace_pipe` is copied to `/dev/kmsg` by a SCHED_FIFO `sed` (unit `tb-evpipe`), so events reach the serial console live and survive a hang without a dump. `tracepoint_printk` cannot be switched on at runtime without the `tp_printk` boot parameter.
+- Filters are needed:
+  - Without them, the console's own USB runtime-PM events feed back into the stream (hundreds per second), and CPU genpd suspend/resume floods it.
+  - `!~` is not accepted in event filters; use positive `~` globs on display/GPU device and clock names. The result is about 45 events per second at idle.
+- Events: rpm suspend/resume (display, GPU), clk enable/disable/set_rate (disp_cc, gpu_cc), `icc_set_bw_end`, `rpmh_send_msg`.
+- Result: the system hung 4.4 s after the start marker. The last events:
+  - GPU runtime resume/suspend calls every 2 to 5 ms;
+  - a display-controller resume;
+  - then the LLCC bwmon (`9091000.pmu`) interrupt voting `llcc_mc -> ebi`. Its RPMh message wrote `0x6fffffff` to BCM address `0x50000`, which is vote_x = vote_y = 0x3fff, the saturated maximum, plus a second BCM at `0x5007c`.
+  - Nothing after that.
+- Next test: limit the DDR maximum (bwmon OPP ceiling) and check whether the hang goes away. That would point at DDR DVFS to its top level under display+GPU load, for example a dependency rail that is not raised along with it.
+
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
 
 *Automating the Firefox repro (2026-12-20).*
