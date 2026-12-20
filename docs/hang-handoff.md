@@ -54,5 +54,6 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 - History v6.12..v7.3 fetched into the 7.3.9 tree; worktree `mainline/linux-bisect` (detached). Steps are built by `tools/bisect-step.sh` (vanilla, trimmed config, ml19 DTB, ml12u cmdline) into `out-bisect/`, and packed as `img-<name>`.
 - The first endpoint build `bs-v7.3` is running (started 17:15:58). After that: test v7.3 (expect a freeze), build and test v6.12 (expect survival), then `git bisect start v7.3 v6.12`.
 - A full-config step took over 30 min; the trimmed one takes about 25–35 min while the workstation is busy.
-- **Overnight, unattended:** a freeze must reset itself. Two earlier freezes did end in a watchdog reset into Android. The plan is to make every freeze bite: hardware watchdog timeout at or below the hardware maximum, so the kernel never pings on systemd's behalf, plus a driver loop that live-boots, runs split B, classifies the result, and marks the bisect.
+- **Overnight, unattended (running since 17:49):** freezes now reset themselves through `tb-wdtd` (verified 17:41–17:43: freeze → reset → Android, no button). `bisect-run.sh` loops build → live-boot → split B → `git bisect good/bad/skip`. Progress: `mainline/bisect-run.log`. Stops only on "stuck" (board not back in Android) or once it finds the first bad commit.
+- Endpoint image bs-v7.3 was rebuilt at 17:49 with btrfs kept (the root filesystem).
 
