@@ -73,4 +73,4 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 
 21:35: ser-trim (series HEAD, trimmed config): good, then "bad" at 21:12:40, and stuck again because wdtd v2 did not fire. **Lead: the "freeze" in these tests may be the USB gadget dying while the kernel keeps running** (console on screen kept scrolling at 18:44). wdtd v3 resets when the UDC leaves "configured" and dumps dmesg to `/var/log/wdtd-dump-*.txt` first (device-local, never commit). Next: confirm on the screen, read the dump, then bisect the series commits for the USB-loss trigger (charger, redriver, Type-C first).
 
-00:20 (12-21): the 21:12 hang went unnoticed and the battery ran flat. bisect-test.sh now charges in Android to 30 % before each boot (was 40 %). wdtd v3 is deployed. st-v7.3.9 (vanilla 7.3.9, trimmed) is building. Guide for others: [hang-testing.md](hang-testing.md).
+00:20 (12-21): the 21:12 hang went unnoticed and the battery ran flat. A battery gate was tried in bisect-test.sh and removed again (the user found it unnecessary). wdtd v3 is deployed. st-v7.3.9 (vanilla 7.3.9, trimmed) is building. Guide for others: [hang-testing.md](hang-testing.md).
