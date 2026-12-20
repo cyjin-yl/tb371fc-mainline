@@ -37,17 +37,31 @@ Two practical notes:
 - A config toggle rebuilds the whole kernel, so batch the tracing options into one build.
 - A hard hang loses unsynced writes. Keep test scripts and edits synced (`sync`) before each run, and check package integrity (`rpm -Va` on recent transactions, `flatpak repair`) after a forced restart.
 
+## Lessons from the reclaim-freeze hunt
+
+Mistakes and traps from December 2026, so they are not repeated:
+- **Know what a test image adds.** ml12u added 8 `arm,coresight-cpu-debug` nodes for one diagnostic, and every later test DTB inherited them. One survival with the driver unloaded then looked like the cause; it was not. Before concluding, diff the DTB and the module list against the last known-good setup (`dtc -I dtb -O dts | grep -c ...` per image).
+- **One survival proves little.** The freeze reproduced about 14 times in 15. A "fixed" result needs a repeat of the exact same sequence before anything is built on it. A freeze is definite. The bisect therefore needs two passes for "good" and one for "bad".
+- **Check the obvious covariates cheaply first:** uptime, module state, THP, swap, cluster, pseudo-NMI. Each took one run and closed a theory.
+- **A watchdog fed by PID 1 does not catch a partial freeze.** Only processes that touch the allocator stall; init keeps running. Feed the watchdog from a check that exercises the stuck path (see `tools/wdtd.py`).
+- **Know the root filesystem before trimming a config.** The card root is btrfs (`PARTLABEL=fedora-root`), not the exFAT/ext4 loop image the init also supports. A trimmed bisect kernel without btrfs sat in the ramdisk's "alive" loop.
+- **Any config change invalidates ccache:** `autoconf.h` changes, so every object rebuilds. Settle the trim before the first build.
+- **Vendor patches may be inert.** The series' SD patches (redriver GPIO, 150 MHz) do nothing with the current DTB. Check the DT for the property a patch reads before carrying the patch into a bisect.
+- **Long git operations over ssh get killed by the command timeout** and leave `index.lock`/"initializing" worktrees behind. Run checkouts in the background (`setsid nohup`).
+- **Reboot from Fedora with sysrq** (`sync; echo b > /proc/sysrq-trigger`), not `systemctl reboot`: shutdown can hang. It also works from the ramdisk shell when the root never mounted.
+- **adb and serial output carry device identifiers.** Mask them (`sed -E 's/[A-Z0-9]{8,}/<serial>/g'`) before they reach a log or a document.
+
 ## Unattended hang runs
 
 A hang no longer needs anyone at the tablet:
 - **Two `tb-debug-hangwatch@{0,4}` services**, each pinned to its own CPU, read `/dev/kmsg`. On an RCU stall, lockup or panic report they wait 45 s, so the USB console can drain the ftrace dump, then restart the tablet with sysrq `b`.
-- **`RuntimeWatchdogSec=30s`** (systemd, through `qcom_wdt`) covers a total freeze in which nothing can run.
+- **The hardware watchdog is fed by `tb-wdtd` (`tools/wdtd.py`), not by systemd.** systemd's `RuntimeWatchdogSec` fed it from PID 1, and PID 1 kept running through the reclaim freeze, so the board never reset. wdtd feeds only after fork+exec, a fresh 4 MiB allocation and a file write all succeed within 5 s. With `qcom_wdt` at 15 s, a freeze resets the board to Android 40–80 s later. systemd's `RuntimeWatchdogSec` must be `0`, because the device can only be opened once.
 - **`tb-debug-autotest.timer`** (`OnBootSec=90s`) starts the per-CPU counter load, but only while `/root/autotest` exists. Use a timer, not `ExecStartPre=sleep 90`: systemd's start timeout kills the sleep, and the service fails.
 - **`cnt.py` uses `multiprocessing.get_context("fork")`.** Python 3.14 defaults to `forkserver`, which re-imports an unguarded script; the workers then never start, and the only output is `CNT-START`.
 
 The tablet falls back to Android after the restart. On the host, `hang-loop.sh IMG NAME N` repeats live boots: each round collects the previous round's logs and boots the image again.
 
-These are debug components in the card's root filesystem: `/usr/local/sbin/tb-debug-hangwatch`, `/etc/systemd/system/tb-debug-*.service`, `/etc/systemd/system.conf.d/tb-debug-watchdog.conf` and `/root/autotest`. Remove them, together with the serial root shell, when the investigation ends.
+These are debug components in the card's root filesystem: `/usr/local/sbin/tb-debug-hangwatch`, `/etc/systemd/system/tb-debug-*.service`, `/etc/systemd/system.conf.d/tb-debug-watchdog.conf`, `/root/autotest`, `/usr/local/sbin/tb-wdtd.py` with `tb-wdtd.service`, and `/etc/systemd/system.conf.d/tb-wdt.conf`. Remove them, together with the serial root shell, when the investigation ends.
 
 ## System hangs (open)
 
