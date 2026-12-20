@@ -502,7 +502,7 @@ Results:
 - Lessons:
   - "Console quiet" is not a hang unless a heartbeat (for example the `tb-bat` kmsg line) also stops.
   - Run commands that can block (rmmod, unbind) under `timeout` or as a `systemd-run` unit, so the serial shell is never held.
-- The iris teardown blocking is still worth investigating on its own (PAS shutdown or a runtime-PM wait).
+- Several minutes later the whole system froze on its own, without any further input; the user saw the desktop hang. So a blocked iris teardown does lead to the full hang, just with a delay. That keeps iris a strong suspect.
 - Next: boot with `qcom_iris` in `module_blacklist` (image ml12x) and repeat the Firefox repro.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
