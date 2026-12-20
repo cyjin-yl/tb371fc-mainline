@@ -692,6 +692,12 @@ Two test images follow from this:
   - still alive 51 s in, with zram swapping (SwapFree 3609 MB), PSI 1.6 and 2.45 A;
   - `tlbstorm.py 150 64` added on top: still alive at 199 s uptime, with free 126 MB.
   - **The same synthetic load that freezes 7.3.9 in seconds runs on 6.12.** This is a 6.12 → 7.3 regression (kernel code or the 7.3 DT/config), not a hardware, firmware or SoC-erratum limit. The fast command-line reproducer makes a bisect practical.
+  - 6.12 ran the full load for over 4 min (still alive at 275 s uptime, cap 17%).
+- Config and cmdline differences that bear on this signature (from `/proc/config.gz` on r52 and `out/.config` on 7.3):
+  - both: THP always (defrag madvise on 6.12), CONTPTE, NUMA_BALANCING, PER_VMA_LOCK, PREEMPT, HZ 250, MEMCG, COMPACTION, HW_AFDBM; MGLRU off in both;
+  - 7.3 only: `ARM64_HAFT=y` (the A55/A77 lack FEAT_HAFT, so unused) and **`ARM64_PSEUDO_NMI=y` with `irqchip.gicv3_pseudo_nmi=1` on the cmdline**. ml10a's cmdline did not have it; it was added for NMI backtraces.
+  - With pseudo-NMI, `local_irq_disable` masks through the GIC priority mask (ICC_PMR_EL1) instead of PSTATE.DAIF. The freeze signature is a CPU stuck "with IRQs masked" that does not answer the NMI, during heavy reclaim (many IRQ-off sections and IPIs). That matches a PMR/priority-masking problem with this platform's GIC and secure firmware.
+  - **ml17**: ml12u with `irqchip.gicv3_pseudo_nmi=1` removed, nothing else changed. Run the split-B reproducer on it.
 - No-swap run (`swapoff -a`, SwapFree 0; churn, then `membw.py 32 200` on all CPUs): froze within a second of membw starting (14:50:15, free 152 MB). **zram and swap are not involved**; page-cache reclaim alone is enough.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
