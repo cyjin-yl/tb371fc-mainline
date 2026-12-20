@@ -45,7 +45,7 @@ Mistakes and traps from December 2026, so they are not repeated:
 - **Check the obvious covariates cheaply first:** uptime, module state, THP, swap, cluster, pseudo-NMI. Each took one run and closed a theory.
 - **A watchdog fed by PID 1 does not catch a partial freeze.** Only processes that touch the allocator stall; init keeps running. Feed the watchdog from a check that exercises the stuck path (see `tools/wdtd.py`).
 - **Know the root filesystem before trimming a config.** The card root is btrfs (`PARTLABEL=fedora-root`), not the exFAT/ext4 loop image the init also supports. A trimmed bisect kernel without btrfs sat in the ramdisk's "alive" loop.
-- **Any config change invalidates ccache:** `autoconf.h` changes, so every object rebuilds. Settle the trim before the first build.
+- **A config change costs what it touches.** ccache falls back to preprocessor mode when `autoconf.h` changes, so a one-symbol change (btrfs back on) rebuilt in about 3 min. A broad trim changes many files' preprocessed output and rebuilds almost everything (about 25 min). Settle the trim before the first build.
 - **Vendor patches may be inert.** The series' SD patches (redriver GPIO, 150 MHz) do nothing with the current DTB. Check the DT for the property a patch reads before carrying the patch into a bisect.
 - **Long git operations over ssh get killed by the command timeout** and leave `index.lock`/"initializing" worktrees behind. Run checkouts in the background (`setsid nohup`).
 - **Reboot from Fedora with sysrq** (`sync; echo b > /proc/sysrq-trigger`), not `systemctl reboot`: shutdown can hang. It also works from the ramdisk shell when the root never mounted.
