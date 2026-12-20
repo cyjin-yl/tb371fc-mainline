@@ -90,10 +90,11 @@ What has been ruled out so far (results in hang-handoff.md):
 | Vanilla v7.3, full series config | good 2/2 | The config is not the trigger. |
 | Series kernel (7.3.9 + board series), msm blacklisted | bad | The display stack is not needed. |
 | Series HEAD, trimmed | good, then bad | The trigger is in the code. |
+| Vanilla v7.3.9, trimmed | good, then bad | The trigger is in the 7.3 → 7.3.9 stable updates, not the board series. |
 
-Next:
-- vanilla v7.3.9 trimmed (separates the stable updates from the series);
-- then bisect the 23 series commits (`v7.3.9..` series HEAD), starting with the USB-related ones: charger, PS5169 redriver, Type-C.
+Running now: `GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 bisect-run.sh`, a bisect of the stable updates.
+- A commit counts as good only after 4 survivals (`GOOD_RUNS`), because a bad kernel hangs in only about half the runs.
+- The worktree's stable history was shallow: fetch it first with `git fetch --shallow-exclude=v7.3 origin refs/tags/v7.3.9`, then check that `git rev-list --count v7.3..v7.3.9` is in the thousands, not 1.
 
 ## When something goes wrong
 
