@@ -34,6 +34,7 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 
 - The freeze needs many processes loading every core together with heavy memory activity.
 - **Synthetic reproducer found (14:34):** `memstress.py 150 240 churn`, then `tlbstorm.py` plus `membw.py` together, with gdm stopped, freezes at once. See debugging.md, "all1". Split done: churn plus membw freezes at once (concurrent direct reclaim on all CPUs); churn plus tlbstorm does not. Next: swapoff, little vs big cores, and the 6.12 image r52.
+- **6.12 control (14:57):** the 6.12 image r52 survives the same synthetic load that freezes 7.3.9 within a second. It is a 6.12 → 7.3 regression; next is bisecting (config/DT first, then kernel commits).
 
 ## Restore when done
 

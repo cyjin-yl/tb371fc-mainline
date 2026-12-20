@@ -686,6 +686,12 @@ Two test images follow from this:
   2. membw on the little cores 0–3 only, then the big cores 4–7 only (`membw.py` now takes a CPU list);
   3. the 6.12 image r52 (`claude-dev/img-r52`). It cannot light the panel but runs headless over serial. A pass there means a 6.12 to 7.3 regression that can be bisected.
 - Little cores only (churn, then `membw.py 32 200 0-3`): froze about 14 s after membw started (last heartbeat 14:53:27, free 117 MB, membw's buffers already faulted in). Not specific to the big cluster; the little cluster alone is enough.
+  - This run's console shows `watchdog0: pretimeout event` at 83.88 s, then the tablet reset on its own back to Android.
+- **6.12 control (r52, kernel 6.12.114-tb371fc-icc1, same SD rootfs, gdm stopped, heartbeat read over the serial shell because 6.12's printk does not reach console.log):**
+  - churn, then `membw.py 32 200` on all eight CPUs: alive 12 s later, where 7.3 froze within 1 s;
+  - still alive 51 s in, with zram swapping (SwapFree 3609 MB), PSI 1.6 and 2.45 A;
+  - `tlbstorm.py 150 64` added on top: still alive at 199 s uptime, with free 126 MB.
+  - **The same synthetic load that freezes 7.3.9 in seconds runs on 6.12.** This is a 6.12 → 7.3 regression (kernel code or the 7.3 DT/config), not a hardware, firmware or SoC-erratum limit. The fast command-line reproducer makes a bisect practical.
 - No-swap run (`swapoff -a`, SwapFree 0; churn, then `membw.py 32 200` on all CPUs): froze within a second of membw starting (14:50:15, free 152 MB). **zram and swap are not involved**; page-cache reclaim alone is enough.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
