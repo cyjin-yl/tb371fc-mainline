@@ -624,6 +624,13 @@ Two test images follow from this:
   - **Fast reproducer:** desktop with Firefox (GPU/KMS buffers live) plus a push toward the reclaim watermark gives a freeze in seconds. The same push with gdm stopped (ms1, ms2 above) does not.
   - Disabling eviction does not help. Remaining suspects: the shrinker's purge path, or something else kswapd/direct reclaim does while msm buffers are mapped.
 - ml16 (debug patch to `msm_gem_shrinker.c`: module parameter `msm.shrinker_off`, which makes `msm_gem_shrinker_count()` return 0; cmdline `msm.shrinker_off=1`): the same fast reproducer with the msm shrinker fully disabled.
+- ml16 result: `shrinker_off` read Y. With Firefox open (18 tabs, idle) the fast reproducer froze about 15 s after memstress started.
+  - The last heartbeat showed free 78 MB, CMA 3 MB, avail 2.1 GB, PSI 1.9.
+  - **The msm GEM shrinker is not the cause**, neither purge nor eviction.
+  - Next cuts, all with the fast reproducer on ml12u:
+    1. desktop without Firefox (only gnome-shell's buffers);
+    2. Firefox with software rendering;
+    3. gdm stopped and headless Firefox.
 - Both are DTB-only changes to the ml12u build (same kernel, same cmdline). The script that derives the ml13 DTS is `tools/dts-android-align.py`. Once a change proves itself it moves into `sm8250.dtsi` or the board DTS as a proper patch.
 
 That the watchdog does not reset in the silent case is itself a clue. The APSS watchdog bite is handled by the secure side; if the secure world or the bus to it is wedged, nothing resets the SoC.
