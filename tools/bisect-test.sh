@@ -18,8 +18,15 @@ a=$(cut -d. -f1 /proc/uptime); b=$(dmesg | grep TB-BAT | tail -1 | sed -E 's/^\[
 H
 wait_android 600 || { log "not in Android before the test"; result stuck; }
 log "live-boot $N"
-env ADB_PORT=5038 bash live-boot.sh $N $IMG > live-$N.out 2>&1
-grep -q "card ready" live-$N.out || { log "live-boot failed: $(tail -1 live-$N.out)"; result stuck; }
+# live-boot.sh returns only once the board is back in Android (LIVE-DONE): run it
+# in the background and wait for "card ready"
+rm -f live-$N.out
+(setsid env ADB_PORT=5038 bash live-boot.sh $N $IMG > live-$N.out 2>&1 < /dev/null &)
+end=$(( $(date +%s) + 400 ))
+until grep -q "card ready" live-$N.out 2>/dev/null; do
+  [ $(date +%s) -lt $end ] || { log "live-boot failed: $(tail -1 live-$N.out)"; result stuck; }
+  sleep 3
+done
 end=$(( $(date +%s) + 300 )); up=
 while [ $(date +%s) -lt $end ]; do
   o=$(timeout 12 python3 tb.py sh 'echo "W=$(systemctl is-active tb-wdtd) K=$(uname -r)"' 6 2>/dev/null)
