@@ -118,3 +118,5 @@ Read these in order after any `bad` or `stuck` run. Paths are on the build host.
 03:15 (12-21): bisect step 3, **4fd207f60873: good 4/4** (02:53–03:08). The trigger is in 4fd207f60873..aece5f74f1e4: 454 commits left, about 9 steps. Step 4 is a6a8d864fc71.
 
 03:52 (12-21): bisect step 4, **a6a8d864fc71: good, then bad** (run 2 at 03:42:28, 48 s after membw). The console stopped right at the membw mark (03:41:40). The watchdog did not reset the board: it is hung in Fedora with the serial ports still enumerated, waiting for a power-key reset. The verdict is bad, so the range is now 4fd207f60873..a6a8d864fc71 (about 227 commits). When the watchdog fails, the console always stops at the membw mark with nothing after it. That suggests the whole SoC or the bus stops, which is also why the watchdog bite cannot complete.
+
+13:05 (12-21): the board was powered back on (the battery had run flat while it hung). `bisect-test.sh` picked it up and recorded the bad result, and the bisect went on by itself. Waiting for a person after a hang works.
