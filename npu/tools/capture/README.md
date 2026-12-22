@@ -75,12 +75,16 @@ Format: `trace-PID.txt` has one record per line, `kind key=value`, hex. `load`/`
 
 ## Replay on Linux
 
-`npu-replay DIR`. For each recorded run it opens the node anew, puts every buffer at its recorded NPU address with its recorded contents, loads the network, runs it and compares every byte. Before the run, each byte that the recorded run changed in an input or output buffer is set to the **complement** of its expected value. If the NPU writes nothing, all of them are wrong, whatever the expected data are. Differences in other buffers (scratch memory, counters) are reported and do not fail the run.
+`npu-replay DIR`. For each recorded run it opens the node anew, puts every buffer at its recorded NPU address with its recorded contents, loads the network, runs it and compares every byte. Before the run, each byte that the recorded run changed in an input or output buffer is set to the **complement** of its expected value. If the NPU writes nothing, all of them are wrong, whatever the expected data are. Differences in other buffers (scratch memory, counters) are reported and do not fail the run. A buffer that nobody changed between load and run on Android is not written after our load either, so what the firmware put there stays.
+
+After wrong data the next run starts. After any other failure (load, run, timeout) the program stops: read `dmesg` first. The last line printed says which step was started.
 
 ```
-npucap-check DIR                       # prints the N to use
+npucap-check DIR                       # prints the N to use, and the numbers of the runs
 rmmod qcom_npu; modprobe qcom_npu debug_map_at=N
-npu-replay DIR                         # as root
+npu-replay -n DIR                      # as root: places the buffers, does not start the NPU
+npu-replay -r RUN DIR                  # one run
+npu-replay DIR                         # all runs
 rmmod qcom_npu; modprobe qcom_npu      # back to normal
 ```
 
@@ -93,7 +97,7 @@ The network contains NPU addresses, and there is no public description of where.
 
 With the parameter the driver's own addresses are below 2^N, and only addresses from 2^N to 4 GiB can be chosen, so the two never collide. **Limit:** all recorded addresses must be at 16 MiB or above, and the driver's own addresses for the same buffers must fit below 2^N. `npucap-check` says if that is so. How this works: [docs/npu.md](../../../docs/npu.md), "Buffers at chosen addresses".
 
-Not needed: priority and perf mode (the stock driver keeps them for itself), the statistics buffer, offsets.
+Not needed: priority and perf mode (the stock driver keeps them for itself) and the statistics buffer. Offsets: the stock driver refuses addresses that are not the start of a buffer. Not done: properties that the service set (`setprop` in the trace); `npucap-check` prints a note.
 
 ## Tests
 

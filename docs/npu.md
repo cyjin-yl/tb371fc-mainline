@@ -200,6 +200,10 @@ Tested in the simulation with KASAN and lockdep: all errors, free, unload, close
 
 On the tablet, before a replay: `modprobe qcom_npu debug_map_at=31`, then `npu-test` as root. It puts buffers at chosen addresses and looks for errors; `dmesg` must show no `arm-smmu` message. This tests the page tables only. That the NPU reads and writes through such an address, only a replay can show.
 
+Then in this order, with a look at `dmesg` after each: `npu-replay -n DIR` (places the buffers, does not start the NPU), `npu-replay -r RUN DIR` for one run, `npu-replay DIR` for all. Stop at the first `arm-smmu` line, timeout, error interrupt or watchdog bite.
+
+Different from stock during a run: the lowest power level and 100 MB/s of memory bandwidth, whatever the recording asked for, and no system cache. The stock driver writes a cache slice number into 20 registers of the NPU and activates that slice at each power on. This driver does neither, and what the registers then contain is not known. It should cost speed only, but no network has shown it.
+
 Limit: chosen addresses must be at 16 MiB or above. If the stock system places buffers lower, this needs another way.
 
 ## One interface for Linux and Android

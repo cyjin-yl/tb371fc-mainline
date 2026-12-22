@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * npu-replay [-d NODE] DIR: run a recording of npucap on the Linux accel driver.
+ * npu-replay [-n] [-r RUN] [-d NODE] DIR: run a recording of npucap on the Linux
+ * accel driver.
+ *   -n      stop before the load: place and fill the buffers only. Does not start the NPU
+ *   -r RUN  only this run, the number that npucap-check prints
  *
  * For every recorded run: put all buffers at their recorded NPU addresses with
  * their recorded contents, load the network, run it, compare every byte.
@@ -8,6 +11,9 @@
  * Proof that the NPU did the work: before the run, each byte that the recorded run
  * changed in an input or output buffer is set to the complement of the value it
  * must get. If nothing is written there, every one of these bytes is wrong.
+ *
+ * Only wrong data lets the next run start. After any other failure the program ends,
+ * so that a network that upset the NPU is not started again.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -28,6 +34,7 @@ struct bo {
 };
 
 static int fd;
+static bool dry;
 
 static int xioctl(unsigned long req, void *arg)
 {
@@ -60,6 +67,17 @@ static uint64_t fill(struct bo *b, const uint8_t *p)
 			n++;
 		}
 	return n;
+}
+
+/* what the CPU and the firmware left alone between the load and the run on Android */
+static bool untouched(const struct t_ev *l, const struct t_snap *s)
+{
+	uint32_t i;
+
+	for (i = 0; i < l->nsnap; i++)
+		if (l->snap[i].buf == s->buf)
+			return l->snap[i].post == s->pre;
+	return false;
 }
 
 static int bo_make(struct bo *b, const struct trace *t, uint32_t buf)
@@ -132,7 +150,7 @@ out:
 	return r;
 }
 
-/* 0: the same result as on Android */
+/* 0: the same result as on Android, 1: another result, 2: it did not run to the end */
 static int replay(const char *node, struct trace *t, struct t_ev *x)
 {
 	struct t_ev *l = x->load;
@@ -141,10 +159,10 @@ static int replay(const char *node, struct trace *t, struct t_ev *x)
 	struct drm_qcom_npu_load_patch lp[T_MAX_PATCHES];
 	struct drm_qcom_npu_submit_patch sp[T_MAX_PATCHES] = { 0 };
 	static struct bo bo[2 * T_MAX_SNAPS];
-	uint64_t k, marked = 0, kept = 0, wrong = 0, scratch = 0;
+	uint64_t k, marked = 0, kept = 0, wrong = 0, scratch = 0, diff;
 	uint8_t *p, *post;
 	struct bo *b;
-	int n = 0, i, r, ret = 1;
+	int n = 0, i, r, ret = 2;
 	uint32_t j;
 
 	fd = open(node, O_RDWR | O_CLOEXEC);	/* a new client: nothing is left from the last run */
@@ -174,13 +192,29 @@ static int replay(const char *node, struct trace *t, struct t_ev *x)
 			}
 	b = bo_at(bo, n, l->iova);
 	if (!b) {
-		printf("  no buffer at the address of the network\n");
+		printf("  no buffer starts at the address of the network\n");
+		goto out;
+	}
+	load.handle = b->handle;
+	for (j = 0; j < x->npatch; j++) {
+		b = bo_at(bo, n, x->patch[j].exec.iova);
+		if (!b) {
+			printf("  no buffer starts at %#" PRIx64 "\n", x->patch[j].exec.iova);
+			goto out;
+		}
+		sp[j].handle = b->handle;
+		sp[j].id = x->patch[j].exec.id;
+	}
+	if (dry) {
+		printf("ok   run %u: %d buffers placed, not loaded\n", x->seq, n);
+		ret = 0;
 		goto out;
 	}
 	for (j = 0; j < l->npatch; j++)
 		memcpy(&lp[j], l->patch[j].load, sizeof(lp[j]));
-	load.handle = b->handle;
 	load.patches = (uintptr_t)lp;
+	/* the last line on the screen says how far it came if the machine stops */
+	printf("  %d buffers placed, load\n", n);
 	r = xioctl(DRM_IOCTL_QCOM_NPU_LOAD, &load);
 	if (r) {
 		printf("  load failed: %s, firmware status %#x%s\n", strerror(-r), load.fw_status,
@@ -190,6 +224,19 @@ static int replay(const char *node, struct trace *t, struct t_ev *x)
 
 	for (j = 0; j < x->nsnap; j++) {
 		p = t_blob(t, x->snap[j].pre, bo[j].size);
+		if (!t_is_patched(t, x, x->snap[j].buf) && untouched(l, &x->snap[j])) {
+			/*
+			 * Leave it as our own load made it: the firmware may keep
+			 * something there that belongs to this load only.
+			 */
+			for (k = diff = 0; k < bo[j].size; k++)
+				diff += bo[j].map[k] != p[k];
+			if (diff)
+				printf("  note: after the load, %" PRIu64 " bytes of buffer %u are not as recorded\n",
+				       diff, bo[j].buf);
+			free(p);
+			continue;
+		}
 		if (t_is_patched(t, x, x->snap[j].buf)) {
 			post = t_blob(t, x->snap[j].post, bo[j].size);
 			for (k = 0; k < bo[j].size; k++)
@@ -204,15 +251,7 @@ static int replay(const char *node, struct trace *t, struct t_ev *x)
 			printf("  note: %" PRIu64 " bytes of the loaded network had to be changed before the run\n", k);
 		free(p);
 	}
-	for (j = 0; j < x->npatch; j++) {
-		b = bo_at(bo, n, x->patch[j].exec.iova);
-		if (!b) {
-			printf("  no buffer at %#" PRIx64 "\n", x->patch[j].exec.iova);
-			goto out;
-		}
-		sp[j].handle = b->handle;
-		sp[j].id = x->patch[j].exec.id;
-	}
+	printf("  loaded, run\n");
 	r = submit_wait(load.network, sp, x->npatch, x->flags);
 	if (r) {
 		printf("  run failed: %s%s\n", strerror(-r),
@@ -234,8 +273,9 @@ static int replay(const char *node, struct trace *t, struct t_ev *x)
 				scratch++;
 			else if (p[k] != post[k] && v == (uint8_t)~post[k])
 				kept++;
-			else
-				wrong++;
+			else if (!wrong++)
+				printf("  first wrong byte: buffer %u offset %#" PRIx64 ", %#x and not %#x\n",
+				       bo[j].buf, k, v, post[k]);
 		}
 		free(p);
 		free(post);
@@ -254,13 +294,24 @@ out:
 int main(int argc, char **argv)
 {
 	const char *node = "/dev/accel/accel0";
-	int opt, i, runs = 0, bad = 0;
+	int opt, i, r = 0, runs = 0, bad = 0;
+	long only = -1;
 	struct trace *t;
 
-	while ((opt = getopt(argc, argv, "d:")) != -1) {
-		if (opt != 'd')
+	while ((opt = getopt(argc, argv, "nr:d:")) != -1) {
+		switch (opt) {
+		case 'n':
+			dry = true;
+			break;
+		case 'r':
+			only = strtol(optarg, NULL, 0);
+			break;
+		case 'd':
+			node = optarg;
+			break;
+		default:
 			goto usage;
-		node = optarg;
+		}
 	}
 	if (optind != argc - 1)
 		goto usage;
@@ -271,18 +322,28 @@ int main(int argc, char **argv)
 	for (i = 0; i < t->nev; i++) {
 		struct t_ev *x = t->ev[i];
 
-		if (!x->exec || x->e || !x->load)
+		if (!x->exec || x->e || !x->load || (only >= 0 && x->seq != only))
 			continue;
 		if (!t_complete(x) || !t_complete(x->load)) {
 			printf("run %u: skipped, the recording is not complete\n", x->seq);
 			continue;
 		}
 		runs++;
-		bad += replay(node, t, x);
+		r = replay(node, t, x);
+		bad += !!r;
+		if (r > 1) {
+			printf("stopped here: look at dmesg before the next try\n");
+			break;
+		}
+	}
+	if (dry) {
+		printf("%s: %d of %d runs have their buffers in place, nothing was run\n",
+		       runs && !bad ? "PASS" : "FAIL", runs - bad, runs);
+		return !runs || bad;
 	}
 	printf("%s: %d of %d runs give the recorded result\n", runs && !bad ? "PASS" : "FAIL", runs - bad, runs);
 	return !runs || bad;
 usage:
-	fprintf(stderr, "usage: %s [-d NODE] DIR\n", argv[0]);
+	fprintf(stderr, "usage: %s [-n] [-r RUN] [-d NODE] DIR\n", argv[0]);
 	return 64;
 }
