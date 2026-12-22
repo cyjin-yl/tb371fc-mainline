@@ -71,4 +71,4 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **Build**: the first full build with the trimmed config is running.
 - **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: confirming the hang fix, front camera colour ([docs/debugging.md](docs/debugging.md)).
 - **2026-12-22**: the series moved to 7.3.10. The likely cause of the hangs under memory load was found in the stable updates, and 7.3.10 carries the upstream fix. The build and the device test are running.
-- **Next**: an unattended boot test on the device, then feature parity with 6.12, then the NPU, the sensors, and CPU/GPU tuning.
+- **Next**: the devices still switched off, then graphics performance, in the order of [docs/next-steps.md](docs/next-steps.md).

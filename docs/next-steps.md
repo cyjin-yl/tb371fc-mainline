@@ -1,0 +1,27 @@
+# Next: remaining devices and graphics performance
+
+Plan from 2026-12-22, after the move to v7.3.10. It starts once 7.3.10 passes the hang reproducer (see [hang-handoff.md](hang-handoff.md)). Nothing here is done until its row says so.
+
+**One change per image.** After each one, run the reproducer once and check the desktop. If a hang comes back, it is then clear which change brought it.
+
+## Devices
+
+Camera, sound, Wi-Fi, Bluetooth, touch, pen and the GPU are enabled in the normal image. Only the hang-test cmdline (`cmdline-ml12u.txt`) blacklists camera and sound. These nodes are still `disabled` in the board DT:
+
+| Order | Device | DT nodes | What is known |
+|---|---|---|---|
+| 1 | Compute DSP | `cdsp` | The firmware is already in our device-local set. The NPU is separate: [npu.md](npu.md). |
+| 2 | Sensor DSP | `slpi` | The firmware is in the set. Starting the DSP is not enough: the sensors behind it also need their registry files and a user-space client. |
+| 3 | USB 3, device mode | `usb_1_qmpphy`, PS5169 redriver | 6.12 (R226) reached SuperSpeed, with one plug orientation only and 3–6 MB/s over the network gadget. The USB console and adb use this port, so keep a USB 2 image ready. |
+| 4 | USB host, PD, DP output | `pm8150b_typec`, `pm8150b_vbus`, `mdss_dp` | Unfinished on 6.12: PD attach timing was unsolved. It must not run together with the current charger driver, because both would own the Type-C port. |
+
+## Graphics and CPU performance
+
+Measure first, on the desktop image, then change one thing at a time.
+
+1. **GPU top frequency.** The DT offers 670 MHz only to some speed bins (`opp-supported-hw`). Read the bin and the `available_frequencies`. Stock Android was seen running the GPU at up to 683 MHz.
+2. **CPU boost.** `qcom-cpufreq-hw` marks the prime core's last frequency as a boost frequency, which stays off unless `cpufreq/boost` is on. Check whether that is what limits CPU 7.
+3. **Debug overhead in the normal image.** Candidates to remove once the hang is confirmed fixed: `irqchip.gicv3_pseudo_nmi=1`, `ignore_loglevel`, and `CONFIG_FTRACE` (on in the test build, off in `configs/tb371fc_defconfig`).
+4. **Power.** `clk_ignore_unused`, `pd_ignore_unused` and `regulator_ignore_unused` keep unused hardware powered. That costs heat, and so sustained speed. Remove them one at a time.
+5. **Settings made while hunting the hang.** Review each one again: CX and MMCX pinned at TURBO, and any frequency or bandwidth cap.
+6. **Frame pacing** at 120 and 144 Hz, with `planestorm` and a scrolling browser. Resolution and refresh changes must not flash.
