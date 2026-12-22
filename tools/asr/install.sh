@@ -85,6 +85,10 @@ P
   fi
   echo "使用 $("$PY" -V) ($PY)"
   "$PY" -m venv --clear "$DEST/venv"
+  # Fedora 45 的 venv 把 lib 和 lib64 分成两个目录，sherpa-onnx 的两个轮子会被拆开，互相找不到动态库。合成一个。
+  if [ -d "$DEST/venv/lib64" ] && [ ! -L "$DEST/venv/lib64" ]; then
+    cp -a "$DEST/venv/lib64/." "$DEST/venv/lib/"; rm -rf "$DEST/venv/lib64"; ln -s lib "$DEST/venv/lib64"
+  fi
   "$DEST/venv/bin/python" -m pip install --isolated --disable-pip-version-check --no-cache-dir --no-deps --only-binary :all: --require-hashes -r "$HERE/requirements.txt"
 fi
 
