@@ -155,6 +155,12 @@ Results on the tablet (2026-12-23 06:06–06:08, image `npu1`: 7.3.10 with `DRM_
 | `npu-test` | 0 failed: buffers up to 16 MiB contiguous below 4 GiB behind the real SMMU, dma-buf export and import, a buffer from the system heap, all argument checks |
 | Cold start (`force_cold`) | 7 of 7, 56 to 67 ms, ping ok, properties as before |
 | **Warm start** | 22 of 22, 7 to 11 ms (average 8 ms, cold average 62 ms), ping ok |
+| Recovery (`inject_timeout`) | the ping times out, the driver stops the firmware, the next ping restarts it cold and works |
+| `npu-test -f` | 0 failed; user space starts the firmware, it powers off by itself when idle |
+| `rmmod` and load again | the node goes and comes back, cold start and ping ok |
+| Firmware from `/usr/lib/firmware/qcom/sm8250/lenovo/tb371fc/` | ok, no firmware path setting needed |
+
+Not run on the tablet: the invalid network (`npu-test -L`, step 7; it can crash the firmware, so it waits for a moment when a reboot is due anyway), suspend (step 6), a crash or watchdog bite of the firmware, and any real network.
 
 Test plan for the tablet, in this order; look at `dmesg` and `state` after each step:
 1. `ls -l /dev/accel/accel0` and `getfacl`: only the group chosen above has access. Then `npu-test`: buffers and argument checks. Does not start the firmware.
