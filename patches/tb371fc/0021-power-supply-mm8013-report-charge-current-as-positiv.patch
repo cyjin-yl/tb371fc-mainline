@@ -1,0 +1,33 @@
+From: tb371fc <tb371fc@localhost>
+Date: Wed, 23 Dec 2026 03:17:00 +0800
+Subject: [PATCH] power: supply: mm8013: report charge current as positive
+
+The driver negates the gauge's average current, so current_now is
+negative while the battery charges. The ABI says the opposite: negative
+for discharging, positive for charging.
+
+UPower takes a negative current_now as discharging, whatever the status
+says, so desktops show no charging on a wall charger.
+
+Seen on a Lenovo TB371FC: -1993000 while a wall charger raises the
+capacity, +586000 to +1060000 while the capacity falls on a weak port.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/power/supply/mm8013.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/drivers/power/supply/mm8013.c
++++ b/drivers/power/supply/mm8013.c
+@@ -135,7 +135,7 @@
+ 		if (ret < 0)
+ 			return ret;
+ 
+-		val->intval = -1000 * (s16)regval;
++		val->intval = 1000 * (s16)regval;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CYCLE_COUNT:
+ 		ret = regmap_read(chip->regmap, REG_CYCLE_COUNT, &regval);
+-- 
+2.43.0
