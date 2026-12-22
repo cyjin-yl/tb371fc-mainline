@@ -141,3 +141,5 @@ Read these in order after any `bad` or `stuck` run. Paths are on the build host.
 - The bisect was replayed without the skips: `git bisect log > bisect-log-with-skips.txt`, keep only the `git bisect start/good/bad` lines in `bisect-replay.txt`, then `git bisect reset; git bisect replay bisect-replay.txt` and restart `bisect-run.sh`. Replay checks out every step, so on the slow disk it takes minutes. A killed replay leaves `linux-7.3.9/.git/worktrees/linux-bisect/index.lock`: delete it only when no git process is running.
 
 Range now: ed81b5ad5903 (good)..dd14cc2bb808 (bad), 28 commits, about 5 steps.
+
+19:10 (12-22): the replay finished (28 commits left, about 5 steps) and `bisect-run.sh` restarted at 18:42. Step 8, cce884b10b81, is building normally with the new image.
