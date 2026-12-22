@@ -1,0 +1,6 @@
+FSMN keyword spotter "小云小云"
+Source: https://modelscope.cn/models/iic/speech_charctc_kws_phone-xiaoyun (Alibaba, Apache License 2.0)
+https://www.apache.org/licenses/LICENSE-2.0
+Changes: weights rebuilt as a fixed-shape network of 16 Conv + 5 Relu (memory blocks folded into depthwise
+convolutions), exported to ONNX (kws_fp.onnx) and statically quantised to INT8 (kws_pt.onnx).
+tokens_2599.txt and am.mvn.dim80_l2r2 are unchanged. kws_vectors.npz was computed from the model's own sample audio.
