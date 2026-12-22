@@ -1,6 +1,6 @@
 # Silent hang: handoff (2026-12-20, 13:56)
 
-**Status (2026-12-22): likely cause found, fixed upstream in v7.3.10; confirmation is running.** Read [the cause](hang-testing.md#the-cause) first; the last entries below have the current state. The older leads in this file are history.
+**Status (2026-12-23): SOLVED.** Stable 7.3.4–7.3.9 gave the ADSP memory that Linux was still using; v7.3.10 has the upstream fix, and with our series it passed the reproducer 6 of 6 times. Two later images with every DSP enabled also ran under memory load (158 s and 170 s) without a hang. The final clean image (`clean3`) has not had its own memory-load run. Read [the cause](hang-testing.md#the-cause) first; the last entries below have the current state. If a hang ever comes back, always check first that the DTB comes from the same 7.3.10 build. The older leads in this file are history.
 
 Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step's detail is in [debugging.md](debugging.md). How to run and judge the tests: [hang-testing.md](hang-testing.md).
 

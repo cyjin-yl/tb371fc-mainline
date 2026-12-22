@@ -1,6 +1,6 @@
 # Next: remaining devices and graphics performance
 
-Plan from 2026-12-22, after the move to v7.3.10. It starts once 7.3.10 passes the hang reproducer (see [hang-handoff.md](hang-handoff.md)). Nothing here is done until its row says so.
+Plan from 2026-12-22, after the move to v7.3.10. 7.3.10 passed the hang reproducer on 2026-12-22 (6 of 6, see [hang-handoff.md](hang-handoff.md)), so this work is open. Nothing here is done until its row says so.
 
 **On 2026-12-23 the user chose to enable all devices at once** (patch 0018: CDSP, SLPI, Type-C, USB 3, host role). DisplayPort follows as a second image, because it can darken the internal panel. If something breaks, disable nodes in the DTB one at a time; the kernel stays the same.
 
@@ -34,7 +34,7 @@ Measure first, on the desktop image, then change one thing at a time.
 
 1. **GPU top frequency.** The DT offers 670 MHz only to some speed bins (`opp-supported-hw`). Read the bin and the `available_frequencies`. Stock Android was seen running the GPU at up to 683 MHz.
 2. **CPU boost.** `qcom-cpufreq-hw` marks the prime core's last frequency as a boost frequency, which stays off unless `cpufreq/boost` is on. Check whether that is what limits CPU 7.
-3. **Debug overhead in the normal image.** Candidates to remove once the hang is confirmed fixed: `irqchip.gicv3_pseudo_nmi=1`, `ignore_loglevel`, and `CONFIG_FTRACE` (on in the test build, off in `configs/tb371fc_defconfig`).
+3. **Debug overhead in the normal image.** The hang is fixed, so these can go: `irqchip.gicv3_pseudo_nmi=1`, `ignore_loglevel`, and `CONFIG_FTRACE` (on in the test build, off in `configs/tb371fc_defconfig`).
 4. **Power.** `clk_ignore_unused`, `pd_ignore_unused` and `regulator_ignore_unused` keep unused hardware powered. That costs heat, and so sustained speed. Remove them one at a time.
 5. **Settings made while hunting the hang.** Review each one again: CX and MMCX pinned at TURBO, and any frequency or bandwidth cap.
 6. **Frame pacing** at 120 and 144 Hz, with `planestorm` and a scrolling browser. Resolution and refresh changes must not flash.
