@@ -1,0 +1,26 @@
+From: tb371fc <tb371fc@localhost>
+Date: Wed, 23 Dec 2026 04:03:00 +0800
+Subject: [PATCH] power: supply: pm8150b-charger: use system_percpu_wq
+
+system_wq is deprecated and the kernel warns about each new user. The
+monitor needs nothing else from it, so take the per-CPU replacement.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/power/supply/qcom_pm8150b_charger.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -350,7 +350,7 @@
+ 	struct pm8150b_charger *chip = data;
+ 
+ 	WRITE_ONCE(chip->settle_polls, 6);
+-	mod_delayed_work(system_wq, &chip->monitor, msecs_to_jiffies(50));
++	mod_delayed_work(system_percpu_wq, &chip->monitor, msecs_to_jiffies(50));
+ 	return IRQ_HANDLED;
+ }
+ 
+-- 
+2.43.0

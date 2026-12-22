@@ -1,0 +1,1 @@
+console=ttyGS1 console=tty0 plymouth.ignore-serial-consoles irqchip.gicv3_pseudo_nmi=1 fbcon=font:TER16x32 rdinit=/init ignore_loglevel loglevel=7 clk_ignore_unused pd_ignore_unused regulator_ignore_unused panic=10 consoleblank=0 sysrq_always_enabled sysctl.kernel.panic_on_oops=0 nt36523_ts.tb371fc_pen_version=1
