@@ -1,0 +1,222 @@
+From 4a6666f5bc28eecc44930e384be379826c5b554a Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Tue, 22 Dec 2026 18:28:26 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: enable CDSP, SLPI
+ and USB-C
+
+Enable the devices that stayed off while the port was brought up:
+
+- the compute and sensor DSPs, with the board's own firmware;
+- the Type-C port controller, its VBUS regulator and the FSA4480 SBU
+  switch;
+- USB 3 through the QMP PHY and the PS5169 redriver on SE9, and the
+  host role.
+
+The NB7VPQ904M node came from the reference design; stock Android binds
+a PS5169 at SE9 0x28 instead. The port asks for 5 V only, because the
+charger driver does not follow PD contracts. The controller starts in
+device mode so that the initramfs console works before the Type-C driver
+is loaded.
+
+DisplayPort stays off: it joins the display driver's component set, so a
+mistake there also darkens the internal panel.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 95 ++++++++++---------
+ 1 file changed, 51 insertions(+), 44 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index bfdc2ba..6012cf4 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -543,7 +543,7 @@
+ };
+ 
+ &cdsp {
+-	status = "disabled";
++	status = "okay";
+ 	firmware-name = "qcom/sm8250/lenovo/tb371fc/cdsp.mbn";
+ };
+ 
+@@ -606,40 +606,21 @@
+ 	/* hid-over-i2c keyboard @ 61 */
+ };
+ 
+-&i2c13 {
+-	status = "okay";
+-	clock-frequency = <1000000>;
+-
+-	keyboard-cover@60 {
+-		compatible = "hid-over-i2c";
+-		reg = <0x60>;
+-
+-		interrupt-parent = <&tlmm>;
+-		interrupts = <110 IRQ_TYPE_LEVEL_LOW>;
+-
+-		/*
+-		 * The Lenovo keyboard MCU only answers after both lines have
+-		 * been sequenced.  Physical high deasserts reset and wakes it.
+-		 */
+-		reset-gpios = <&tlmm 114 GPIO_ACTIVE_LOW>;
+-		wake-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
+-		hid-descr-addr = <0x1>;
+-		post-reset-deassert-delay-ms = <120>;
+-	};
+-};
+-
+-&i2c15 {
++&i2c9 {
+ 	status = "okay";
+ 	clock-frequency = <400000>;
+ 
+-	typec-mux@1c {
+-		compatible = "onnn,nb7vpq904m";
+-		reg = <0x1c>;
+-		status = "disabled";
+-
+-		vcc-supply = <&vreg_s4a_1p8>;
+-		retimer-switch;
++	/*
++	 * The stock DT describes neither a reset line nor a supply for the
++	 * redriver; its driver resets the chip over I2C.
++	 */
++	typec-retimer@28 {
++		compatible = "lenovo,tb371fc-ps5169", "parade,ps5169";
++		reg = <0x28>;
+ 		orientation-switch;
++		retimer-switch;
++		parade,fine-tune-lfps-swing;
++		parade,soft-reset;
+ 
+ 		ports {
+ 			#address-cells = <1>;
+@@ -658,11 +639,37 @@
+ 
+ 				redriver_phy_con_ss: endpoint {
+ 					remote-endpoint = <&usb_1_qmpphy_out>;
+-					data-lanes = <0 1 2 3>;
+ 				};
+ 			};
+ 		};
+ 	};
++};
++
++&i2c13 {
++	status = "okay";
++	clock-frequency = <1000000>;
++
++	keyboard-cover@60 {
++		compatible = "hid-over-i2c";
++		reg = <0x60>;
++
++		interrupt-parent = <&tlmm>;
++		interrupts = <110 IRQ_TYPE_LEVEL_LOW>;
++
++		/*
++		 * The Lenovo keyboard MCU only answers after both lines have
++		 * been sequenced.  Physical high deasserts reset and wakes it.
++		 */
++		reset-gpios = <&tlmm 114 GPIO_ACTIVE_LOW>;
++		wake-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
++		hid-descr-addr = <0x1>;
++		post-reset-deassert-delay-ms = <120>;
++	};
++};
++
++&i2c15 {
++	status = "okay";
++	clock-frequency = <400000>;
+ 
+ 	/*
+ 	 * Four TFA9894 N1A1 smart amplifiers share primary TDM. The tuning
+@@ -718,7 +725,7 @@
+ };
+ 
+ &i2c19 {
+-	status = "disabled";
++	status = "okay";
+ 	clock-frequency = <400000>;
+ 
+ 	typec-mux@42 {
+@@ -846,7 +853,7 @@
+ };
+ 
+ &pm8150b_typec {
+-	status = "disabled";
++	status = "okay";
+ 	vdd-pdphy-supply = <&vreg_l2a_3p1>;
+ 
+ 	connector {
+@@ -855,17 +862,18 @@
+ 		power-role = "dual";
+ 		data-role = "dual";
+ 		self-powered;
++		vbus-supply = <&pm8150b_vbus>;
+ 
+ 		source-pdos = <PDO_FIXED(5000, 3000,
+ 				 PDO_FIXED_DUAL_ROLE |
+ 				 PDO_FIXED_USB_COMM |
+ 				 PDO_FIXED_DATA_SWAP)>;
+ 
++		/* 5 V only: the charger driver does not follow PD contracts yet */
+ 		sink-pdos = <PDO_FIXED(5000, 3000,
+ 				      PDO_FIXED_DUAL_ROLE |
+ 				      PDO_FIXED_USB_COMM |
+-				      PDO_FIXED_DATA_SWAP)
+-			     PDO_VAR(5000, 12000, 5000)>;
++				      PDO_FIXED_DATA_SWAP)>;
+ 
+ 		altmodes {
+ 			displayport {
+@@ -908,7 +916,7 @@
+ &pm8150b_vbus {
+ 	regulator-min-microamp = <500000>;
+ 	regulator-max-microamp = <3000000>;
+-	status = "disabled";
++	status = "okay";
+ };
+ 
+ /* PON restart reason for recovery and bootloader, as the stock ABL reads it */
+@@ -968,7 +976,7 @@
+ };
+ 
+ &slpi {
+-	status = "disabled";
++	status = "okay";
+ 	firmware-name = "qcom/sm8250/lenovo/tb371fc/slpi.mbn";
+ };
+ 
+@@ -1121,15 +1129,14 @@
+ };
+ 
+ &usb_1 {
+-	qcom,select-utmi-as-pipe-clk;
+ 	status = "okay";
+ };
+ 
+ &usb_1_dwc3 {
+-	dr_mode = "peripheral";
+-	maximum-speed = "high-speed";
+-	phys = <&usb_1_hsphy>;
+-	phy-names = "usb2-phy";
++	dr_mode = "otg";
++	usb-role-switch;
++	/* the initramfs console runs before the Type-C driver is loaded */
++	role-switch-default-mode = "peripheral";
+ };
+ 
+ &usb_1_dwc3_hs_out {
+@@ -1145,7 +1152,7 @@
+ };
+ 
+ &usb_1_qmpphy {
+-	status = "disabled";
++	status = "okay";
+ 
+ 	vdda-phy-supply = <&vreg_l9a_1p2>;
+ 	vdda-pll-supply = <&vreg_l18a_0p8>;
+-- 
+2.43.0
+
