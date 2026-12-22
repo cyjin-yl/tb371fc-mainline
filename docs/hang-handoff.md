@@ -187,3 +187,4 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
 - When a build crawls while CPUs are idle, check `head -2 /proc/pressure/io` first, then move everything a compile reads: source, output, ccache **and toolchain**.
 - **21:59** v7.3.10 with our series built without errors (69 minutes on the NVMe). Its DTB has the ADSP remote heap as `no-map`. `s7310` packed at 22:09; `s7310p` still packing at 22:18. Six reproducer runs follow by themselves (`chain-7310.log`), then the desktop boot (`desk-7310.log`).
 - Packing takes about 10 minutes per image because `modules_install` and the ramdisk still use `/tank/hot`. Next image: move that scratch directory to the NVMe too, and start testing the first image while the second one packs.
+- **22:25** first v7.3.10 run (`s7310`): **good**. Up 68 s after the live boot started, 150 s under memory load without a hang. Run 2 also got through its load (22:30:07). Four more runs follow.
