@@ -205,3 +205,5 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
 - **03:00 (12-23)** **`all2` boots, the user confirms that the panel is lit.** All three DSPs run, `DP-1` is present (disconnected), Type-C attaches at boot, nothing is deferred. **Memory load for 170 s: no hang** (one run). USB host and DisplayPort output are untested, because the user has no adapter or display.
 - `firewalld` fails because the kernel has no nftables (`CONFIG_NF_TABLES`). Added to `configs/tb371fc_defconfig`; it needs the next kernel build and is not tested.
 - **Battery:** 9 % at 03:03, under load it falls about 1 % a minute on the workstation port.
+- **03:09 (12-23)** Clean kernel (nftables, no hang-debug options) is building on the workstation: `~/tb371fc-fast/clean-build.sh`, output `out-clean/`. Work from the NVMe clone `~/tb371fc-fast/repo`: pulls on `/tank/hot` take longer than 45 s and builds then use old files.
+- UniXNU, QEMU only: the hardware loader now mounts our own APFS RAM disk and runs our own init as PID 1 (UniXNU-tb371fc PR #170, draft). Next is Apple's dyld and launchd. Nothing of this ran on the tablet.
