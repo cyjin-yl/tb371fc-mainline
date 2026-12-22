@@ -1,0 +1,41 @@
+From df13b20b2aed3e53e9cd34af210f762376053f21 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Sat, 19 Dec 2026 22:51:55 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: disable the crypto
+ engine
+
+CRYPTO_DEV_QCE depends on BROKEN, so nothing binds crypto@1dfa000. Its
+interconnect path makes fw_devlink hold the sync_state() of mc_virt and
+aggre2_noc forever, and every path keeps its boot-time INT_MAX vote.
+With the node disabled, sync_state() runs and the votes fall to what the
+consumers request (checked in interconnect_summary).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 8eefee8e370..bfdc2ba04bb 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -559,6 +559,16 @@ &gpi_dma2 {
+ 	status = "okay";
+ };
+ 
++/*
++ * The QCE driver is BROKEN upstream (CRYPTO_DEV_QCE depends on BROKEN), so
++ * nothing ever binds this node. fw_devlink then holds the sync_state() of
++ * mc_virt and aggre2_noc forever, and every interconnect path stays at its
++ * boot-time INT_MAX vote. Disable the node until the driver returns.
++ */
++&crypto {
++	status = "disabled";
++};
++
+ &gmu {
+ 	status = "okay";
+ };
+-- 
+2.56.1
+

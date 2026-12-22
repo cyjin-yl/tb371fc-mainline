@@ -1,0 +1,48 @@
+From 48552b32c4a343fa0aedd6e3471e0bbe6dea0980 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Sat, 19 Dec 2026 21:51:26 +0800
+Subject: [PATCH] usb: gadget: u_serial: make the console FIFO size a parameter
+
+A crash dump over the USB console (an RCU stall with
+rcu_cpu_stall_ftrace_dump, a large oops) prints far more than the fixed
+8 KiB FIFO holds, and the rest is dropped as "[missed N bytes]".
+Add console_buf_kb so debug boots can ask for a larger FIFO.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/usb/gadget/function/u_serial.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/gadget/function/u_serial.c b/drivers/usb/gadget/function/u_serial.c
+index 0a304f508bc..45d2dc001d1 100644
+--- a/drivers/usb/gadget/function/u_serial.c
++++ b/drivers/usb/gadget/function/u_serial.c
+@@ -102,6 +102,16 @@
+ #define WRITE_BUF_SIZE		8192		/* TX only */
+ #define GS_CONSOLE_BUF_SIZE	8192
+ 
++/*
++ * The console FIFO absorbs output faster than USB drains it.  A crash dump
++ * (an RCU stall with rcu_cpu_stall_ftrace_dump, a large oops) prints far
++ * more than 8 KiB at once and the rest is dropped as "[missed N bytes]".
++ * Debug boots can ask for a larger FIFO; it is rounded up to a power of two.
++ */
++static unsigned int console_buf_kb = GS_CONSOLE_BUF_SIZE / 1024;
++module_param(console_buf_kb, uint, 0444);
++MODULE_PARM_DESC(console_buf_kb, "console FIFO size in KiB (default 8)");
++
+ /* Prevents race conditions while accessing gser->ioport */
+ static DEFINE_SPINLOCK(serial_port_lock);
+ 
+@@ -1166,7 +1176,7 @@ static int gs_console_init(struct gs_port *port)
+ 	INIT_WORK(&cons->work, gs_console_work);
+ 	spin_lock_init(&cons->lock);
+ 
+-	err = kfifo_alloc(&cons->buf, GS_CONSOLE_BUF_SIZE, GFP_KERNEL);
++	err = kfifo_alloc(&cons->buf, max(console_buf_kb, 1U) * 1024, GFP_KERNEL);
+ 	if (err) {
+ 		pr_err("ttyGS%d: allocate console buffer failed\n", port->port_num);
+ 		kfree(cons);
+-- 
+2.56.1
+

@@ -1,0 +1,33 @@
+From 64bc320f3050301ade1ae3f52f5d88a7319528d5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 19:33:33 +0800
+Subject: [PATCH] ASoC: qcom: q6afe: accept the LPASS core HW devote
+ acknowledgement
+
+q6afe_unvote_lpass_core_hw() sends AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST
+without waiting for a reply. The DSP still acknowledges it with a basic
+result, which the callback reported as "Unknown cmd 0x100f6" every time an
+LPASS clock was released (on SM8250, each time audio goes idle). Treat it as
+an expected, unwaited acknowledgement; a non-zero status is still reported
+by the generic check above.
+---
+ sound/soc/qcom/qdsp6/q6afe.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index 9ac51c304ea..368aca62576 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1038,6 +1038,9 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 				wake_up(&afe->wait);
+ 			}
+ 			break;
++		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
++			/* q6afe_unvote_lpass_core_hw() does not wait for this ack */
++			break;
+ 		default:
+ 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
+ 			break;
+-- 
+2.56.1
+

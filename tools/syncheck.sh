@@ -10,17 +10,18 @@
 # Usage: syncheck.sh FILES.txt        (the series' .c and .h files, relative to the tree)
 # Environment, with the defaults of our workstation layout:
 #   ML     dir holding the tree and its build dir  (/tank/hot/tb371fc-work/mainline)
-#   TREE   source tree, relative to ML               (linux-7.3.9)
+#   TREE   source tree, relative to ML               (linux-7.3.9; the directory keeps this
+#          name so ccache still hits, its branch is tb371fc-7.3.10)
 #   OUT    build dir (O=), relative to ML            (out)
 #   WORK   dir mounted at /work (toolchain, ccache wrapper)
-#   IMAGE  build container image id
+#   IMAGE  build container image (tools/kbuild-image)
 # Results: syncheck.rc ("<rc> <file>"), syncheck.out/<file>.log, a summary on stdout.
 set -u
 ML=${ML:-/tank/hot/tb371fc-work/mainline}
 TREE=${TREE:-linux-7.3.9}
 OUT=${OUT:-out}
 WORK=${WORK:-/tank/hot/tb371fc-work/claude-dev/work}
-IMAGE=${IMAGE:-fe52f76203b9376ff2d1c5c33779b99698f39de50883950f24901e4fd70ccafe}
+IMAGE=${IMAGE:-localhost/tb-kbuild:trixie}
 LIST=$(realpath "${1:?usage: syncheck.sh FILES.txt}")
 cd "$ML"
 tmpl=$(grep -l -- '-DMODULE' $OUT/sound/soc/codecs/.*.o.cmd 2>/dev/null | head -1)

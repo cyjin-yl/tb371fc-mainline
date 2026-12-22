@@ -91,10 +91,32 @@ What has been ruled out so far (results in hang-handoff.md):
 | Series kernel (7.3.9 + board series), msm blacklisted | bad | The display stack is not needed. |
 | Series HEAD, trimmed | good, then bad | The trigger is in the code. |
 | Vanilla v7.3.9, trimmed | good, then bad | The trigger is in the 7.3 → 7.3.9 stable updates, not the board series. |
+| Bisect v7.3..v7.3.9, steps 1–7 | 57 commits left, `ed81b5ad5903`..`dd14cc2bb808` | Read the diffs: see [The cause](#the-cause). |
 
-Running now: `GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 bisect-run.sh`, a bisect of the stable updates.
+Notes for a bisect of the stable updates (`GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 bisect-run.sh`):
 - A commit counts as good only after 4 survivals (`GOOD_RUNS`), because a bad kernel hangs in only about half the runs.
 - The worktree's stable history was shallow: fetch it first with `git fetch --shallow-exclude=v7.3 origin refs/tags/v7.3.9`, then check that `git rev-list --count v7.3..v7.3.9` is in the thousands, not 1.
+
+## The cause
+
+**Stable 7.3.4 to 7.3.9 give the ADSP memory that Linux is still using.** This is the explanation that fits the bisect range and the evidence. The device test that confirms it is in progress; results are in [hang-handoff.md](hang-handoff.md).
+
+1. `sm8250.dtsi` declared the ADSP remote heap (`adsp-rpc-remote-heap`, 8 MiB) as `reusable`. That makes it a CMA region: while no driver has allocated it, the page allocator lends its pages to ordinary movable allocations.
+2. Commit `827cf4797be` ("misc: fastrpc: Allocate entire reserved memory for Audio PD in probe", upstream `9e47ad9c562e`, first in **v7.3.4**) hands that whole region to the ADSP with `qcom_scm_assign_mem()` when fastrpc probes, and takes it away from Linux. It does not allocate it from CMA first.
+3. The page allocator does not know, and still lends those pages out. Under memory pressure a CPU touches one and the access never completes. The CPU is stuck below software, so it does not answer the pseudo-NMI, and other CPUs follow.
+
+That is why it needs memory pressure, why the stuck CPU and its last access differ each time, and why no config, display or DT-vote change cured it. Before 7.3.4 the region was allocated and handed over only when user space started the audio PD.
+
+**The fix is upstream:** `9ca0d4618c2f` ("arm64: dts: qcom: sm8250: Make the ADSP remote heap no-map", upstream `c5e78d1c30a5`, by Jianping Li), in **v7.3.10**. It changes one line, `reusable;` to `no-map;`, so Linux never uses that memory. The fix is in the **device tree**: a 7.3.10 kernel booted with an older DTB still has the bug, so always pack the DTB from the same build.
+
+Not explained yet: on 2026-12-20 one boot of the series kernel ran for about a minute with `CmaFree` at 1 MB and fastrpc bound. A second cause is therefore still possible, which is why 7.3.10 gets the full reproducer and not only a boot test.
+
+### Lessons
+
+- **Once a bisect is down to some tens of commits, read them.** Of the 57 left, one touched this board's memory. Reading took less time than one build.
+- **Check what the next stable release fixes** before bisecting further. `git log --oneline v7.3.9..v7.3.10 -- arch/arm64/boot/dts/qcom drivers/misc/fastrpc.c` shows it.
+- **For a CPU that hangs below software, list who else owns memory.** Look at `reserved-memory` nodes marked `reusable`, and at every `qcom_scm_assign_mem()` caller that uses them. Watch `CmaFree` in the heartbeat: it drops just before these hangs.
+- **Test a suspected cause directly, on the known-bad image.** Two one-line variants, each run 4 times: the same kernel with the heap `no-map` in the DTB, and the same kernel and DTB with `module_blacklist=…,fastrpc`.
 
 ## When something goes wrong
 

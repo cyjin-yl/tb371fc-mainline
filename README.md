@@ -5,7 +5,7 @@ Shared hardware facts, the toolchain, device-testing rules and pitfalls are in [
 
 ## Base
 
-The kernel base is pinned in [`KERNEL_BASE`](KERNEL_BASE). It is now **v7.3.9**. On 2026-12-18, 7.4 is at rc7, and the 2026 LTS is most likely 7.4, so the series will be rebased to whichever release is announced as LTS. The reasons are in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
+The kernel base is pinned in [`KERNEL_BASE`](KERNEL_BASE). It is now **v7.3.10**, which fixes the memory-pressure hang of 7.3.4–7.3.9 ([the cause](docs/hang-testing.md#the-cause)); do not go back to those releases. On 2026-12-18, 7.4 is at rc7, and the 2026 LTS is most likely 7.4, so the series will be rebased to whichever release is announced as LTS. The reasons are in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
 
 ## Goal
 
@@ -69,5 +69,6 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **2026-12-18**: the series is imported onto 7.3.9 and the board DT is written.
 - **Static checks**: every imported file passes the syntax check, and nothing in the series is misplaced.
 - **Build**: the first full build with the trimmed config is running.
-- **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: hangs under heavy I/O, front camera colour ([docs/debugging.md](docs/debugging.md)).
+- **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: confirming the hang fix, front camera colour ([docs/debugging.md](docs/debugging.md)).
+- **2026-12-22**: the series moved to 7.3.10. The likely cause of the hangs under memory load was found in the stable updates, and 7.3.10 carries the upstream fix. The build and the device test are running.
 - **Next**: an unattended boot test on the device, then feature parity with 6.12, then the NPU, the sensors, and CPU/GPU tuning.

@@ -469,19 +469,17 @@ index f8f6082e6..472f92500 100644
   * drm_panel_disable - disable a panel
   * @panel: DRM panel
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
-index 0e311d54e..265f77bdb 100644
+index 0e311d54ef1..0750e9345e5 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
 +++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
-@@ -14,7 +14,19 @@ static const struct dpu_caps sm8250_dpu_caps = {
- 	.has_dim_layer = true,
- 	.has_idle_pc = true,
- 	.has_3d_merge = true,
--	.max_linewidth = 4096,
-+	.max_linewidth = DEFAULT_DPU_OUTPUT_LINE_WIDTH,
-+	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
-+};
-+
-+/* Exact6.12 catalog layout; linear wide planes use its existing multirect path. */
+@@ -18,6 +18,21 @@ static const struct dpu_caps sm8250_dpu_caps = {
+ 	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
+ };
+ 
++/*
++ * TB371FC: the same DPU, with the plane line width the 6.12 display work was
++ * verified with (wide linear planes split through multirect).
++ */
 +static const struct dpu_caps tb371fc_dpu_caps = {
 +	.max_mixer_width = DEFAULT_DPU_OUTPUT_LINE_WIDTH,
 +	.max_mixer_blendstages = 0xb,
@@ -490,26 +488,22 @@ index 0e311d54e..265f77bdb 100644
 +	.has_idle_pc = true,
 +	.has_3d_merge = true,
 +	.max_linewidth = 1880,
- 	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
- };
- 
-@@ -377,6 +389,35 @@ const struct dpu_mdss_cfg dpu_sm8250_cfg = {
- 	.merge_3d = sm8250_merge_3d,
- 	.intf_count = ARRAY_SIZE(sm8250_intf),
- 	.intf = sm8250_intf,
-+	.vbif_count = ARRAY_SIZE(sdm845_vbif),
-+	.vbif = sdm845_vbif,
-+	.wb_count = ARRAY_SIZE(sm8250_wb),
-+	.wb = sm8250_wb,
-+	.perf = &sm8250_perf_data,
++	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
 +};
 +
-+/* All resources match SM8250; only the board-specific caps differ. */
+ static const struct dpu_mdp_cfg sm8250_mdp = {
+ 	.name = "top_0",
+ 	.base = 0x0, .len = 0x494,
+@@ -383,4 +398,32 @@ const struct dpu_mdss_cfg dpu_sm8250_cfg = {
+ 	.perf = &sm8250_perf_data,
+ };
+ 
++/* All resources are SM8250's; only the caps differ. */
 +const struct dpu_mdss_cfg dpu_tb371fc_cfg = {
 +	.mdss_ver = &sm8250_mdss_ver,
 +	.caps = &tb371fc_dpu_caps,
 +	.mdp = &sm8250_mdp,
-+	.cdm = &sc7280_cdm,
++	.cdm = &dpu_cdm_5_x,
 +	.ctl_count = ARRAY_SIZE(sm8250_ctl),
 +	.ctl = sm8250_ctl,
 +	.sspp_count = ARRAY_SIZE(sm8250_sspp),
@@ -526,9 +520,13 @@ index 0e311d54e..265f77bdb 100644
 +	.merge_3d = sm8250_merge_3d,
 +	.intf_count = ARRAY_SIZE(sm8250_intf),
 +	.intf = sm8250_intf,
- 	.vbif = &sdm845_vbif,
- 	.wb_count = ARRAY_SIZE(sm8250_wb),
- 	.wb = sm8250_wb,
++	.vbif = &sdm845_vbif,
++	.wb_count = ARRAY_SIZE(sm8250_wb),
++	.wb = sm8250_wb,
++	.perf = &sm8250_perf_data,
++};
++
+ #endif
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
 index 42d0a529b..4789ed299 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c

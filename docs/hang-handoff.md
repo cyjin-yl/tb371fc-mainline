@@ -1,5 +1,7 @@
 # Silent hang: handoff (2026-12-20, 13:56)
 
+**Status (2026-12-22): likely cause found, fixed upstream in v7.3.10; confirmation is running.** Read [the cause](hang-testing.md#the-cause) first; the last entries below have the current state. The older leads in this file are history.
+
 Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step's detail is in [debugging.md](debugging.md). How to run and judge the tests: [hang-testing.md](hang-testing.md).
 
 ## Symptom
@@ -143,3 +145,16 @@ Read these in order after any `bad` or `stuck` run. Paths are on the build host.
 Range now: ed81b5ad5903 (good)..dd14cc2bb808 (bad), 28 commits, about 5 steps.
 
 19:10 (12-22): the replay finished (28 commits left, about 5 steps) and `bisect-run.sh` restarted at 18:42. Step 8, cce884b10b81, is building normally with the new image.
+
+20:15 (12-22): **likely cause found by reading the diffs, and the series moved to v7.3.10.**
+
+- **Cause.** Of the 57 commits in ed81b5ad5903..dd14cc2bb808 (the "28 left" above is git's count after the next step), only `827cf4797be` (fastrpc, in v7.3.4) touches this board's memory. It gives the ADSP remote heap to the ADSP while the DT still lets Linux use it. v7.3.10 has the DT fix `9ca0d4618c2f`. The mechanism, the evidence and the lessons are in [hang-testing.md](hang-testing.md#the-cause).
+- **The bisect was stopped by hand** during step 8 (cce884b10b81), not by a failure. To resume it: `GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 ./bisect-run.sh`.
+- **Direct test on the known-bad v7.3.9 kernel** (`exp-heap.sh`, log `exp-heap.log`), 4 runs each, alternating. A bad kernel hangs in about 2 of 3 runs, so one survival proves nothing.
+  - `st739-nomap`: same kernel, heap `no-map` in the DTB. Run 1 good.
+  - `st739-nofrpc`: same kernel and DTB, fastrpc blacklisted. Run 1 good.
+- **The bump.** All patches apply to v7.3.10 without conflicts. The tree is still the directory `mainline/linux-7.3.9`, now on branch `tb371fc-7.3.10`, so the paths match and ccache hits; the old series is branch `tb371fc-7.3.9`. The uncommitted debug changes were saved to `mainline/debug-changes-on-7.3.9.patch` and are not in the new branch, nor is the "DEBUG ONLY" interconnect commit. `build-7310.sh` builds it into `out/` (progress in `build-7310.out`).
+- **The patches in this repo were behind the tree.** `patches/tb371fc/0001` had an old `dpu_6_0_sm8250.h` that uses fields 7.3 no longer has, so a build from this repo would have failed. That is corrected, and 0015–0017 were added. `patches/tb371fc` plus `patches/mainline-7.3` on v7.3.10 now give exactly the tree being built. **Check this after every patch export:** apply the patches to a clean checkout with `git apply --index`, then compare `git write-tree` with `git rev-parse <branch>^{tree}`.
+- **Console logger.** `conlog.py` does not come back after a host reboot, and nothing was recorded from 11:06 to 20:09. Start it again as root after every host reboot: `setsid nohup python3 conlog.py …/console.log &` in `tablet-sd-rescue/`.
+
+Next: finish the 4+4 runs; pack 7.3.10 with **its own DTB**, run the reproducer at least 4 times, then use the desktop normally; then do "Restore when done".

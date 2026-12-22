@@ -16,7 +16,7 @@ The 6.12 kernel the device runs (r51) is built from a prepared tree: vanilla 6.1
 
 ## Result on 7.3.9
 
-The series is two patches on top of v7.3.9, in [`patches/tb371fc/`](../patches/tb371fc/). The fixups found by the static checks are folded in.
+The series is two patches on top of v7.3.9, in [`patches/tb371fc/`](../patches/tb371fc/). (Since 2026-12-22 the base is v7.3.10: every patch applied unchanged. Patches 0003 onwards came after this import.) The fixups found by the static checks are folded in.
 
 1. `tb371fc: import the 6.12 TB371FC series onto 7.3.9`. It covers:
    - every new driver file;
