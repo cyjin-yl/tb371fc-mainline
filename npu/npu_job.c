@@ -9,6 +9,7 @@
  * while it is powered down.
  */
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-unwrap.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -33,6 +34,7 @@ struct npu_job {
 	struct npu_network *net;
 	u64 serial;
 	struct dma_fence *in, *out;
+	struct dma_fence_cb in_cb;
 	struct npu_cmd *cmd;
 	u32 num_bos;
 	struct drm_gem_object *bos[] __counted_by(num_bos);
@@ -63,6 +65,17 @@ static void npu_network_drop(struct qcom_npu *npu, struct npu_network *net)
 	drm_gem_object_put(net->bo);
 	net->bo = NULL;
 	pm_runtime_put_autosuspend(npu->dev);
+}
+
+bool npu_networks_alive(struct qcom_npu *npu)
+{
+	int i;
+
+	lockdep_assert_held(&npu->lock);
+	for (i = 0; i < NPU_MAX_NETWORKS; i++)
+		if (npu->networks[i].alive)
+			return true;
+	return false;
 }
 
 /* The firmware has been stopped. The ids stay taken until they are unloaded. */
@@ -231,6 +244,47 @@ out:
 
 /* ---- jobs ---- */
 
+/* The client or the device is going, jobs that have not started must not */
+static bool npu_jobs_cancelled(struct qcom_npu *npu)
+{
+	return READ_ONCE(npu->closing) || drm_dev_is_unplugged(&npu->drm);
+}
+
+static void npu_job_in_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	wake_up_all(&container_of(cb, struct npu_job, in_cb)->npu->job_wait);
+}
+
+/*
+ * The input fence belongs to another driver and may take any time, or need this
+ * process to go on exiting before it signals. So closing the node ends the wait.
+ */
+static int npu_job_wait_input(struct npu_job *job)
+{
+	struct qcom_npu *npu = job->npu;
+	struct dma_fence_unwrap iter;
+	struct dma_fence *fence;
+	int ret = 0;
+
+	/* fails if the fence has signalled already */
+	if (!dma_fence_add_callback(job->in, &job->in_cb, npu_job_in_cb)) {
+		wait_event_idle(npu->job_wait,
+				dma_fence_is_signaled(job->in) || npu_jobs_cancelled(npu));
+		dma_fence_remove_callback(job->in, &job->in_cb);
+	}
+	if (!dma_fence_is_signaled(job->in))
+		return -ECANCELED;
+
+	/*
+	 * A fence chain does not take over the errors of the fences in it. No early
+	 * exit, the iterator holds a reference until the end.
+	 */
+	dma_fence_unwrap_for_each(fence, &iter, job->in)
+		if (!ret)
+			ret = min(dma_fence_get_status(fence), 0);
+	return ret;
+}
+
 static int npu_job_run(struct npu_job *job)
 {
 	struct qcom_npu *npu = job->npu;
@@ -238,7 +292,7 @@ static int npu_job_run(struct npu_job *job)
 	int ret;
 
 	guard(mutex)(&npu->lock);
-	if (npu->closing || !net->used || net->serial != job->serial)
+	if (npu_jobs_cancelled(npu) || !net->used || net->serial != job->serial)
 		return -ECANCELED;
 	if (!net->alive)
 		return -EIO;
@@ -263,7 +317,6 @@ static void npu_job_free(struct npu_job *job)
 	dma_fence_put(job->in);
 	dma_fence_put(job->out);
 	kfree(job->cmd);
-	atomic_dec(&job->npu->num_jobs);
 	kfree(job);
 }
 
@@ -272,14 +325,14 @@ static void npu_job_work(struct work_struct *work)
 	struct npu_job *job = container_of(work, struct npu_job, work);
 	int ret = 0;
 
-	if (job->in) {
-		dma_fence_wait(job->in, false);
-		ret = min(dma_fence_get_status(job->in), 0);
-	}
+	if (job->in)
+		ret = npu_job_wait_input(job);
 	if (!ret)
 		ret = npu_job_run(job);
 	if (ret)
 		dma_fence_set_error(job->out, ret);
+	/* before the signal: who waits for it may submit the next job at once */
+	atomic_dec(&job->npu->num_jobs);
 	dma_fence_signal(job->out);
 	npu_job_free(job);
 }
@@ -315,7 +368,7 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct drm_syncobj *out;
 	struct dma_fence *fence;
 	struct npu_job *job;
-	int ret;
+	int idx, ret;
 
 	if (args->flags || args->pad || !num || num > NPU_MAX_PATCHES)
 		return -EINVAL;
@@ -324,10 +377,14 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 				    sizeof(*patches));
 	if (IS_ERR(patches))
 		return PTR_ERR(patches);
+	if (!drm_dev_enter(drm, &idx)) {
+		ret = -ENODEV;
+		goto out_patches;
+	}
 	out = drm_syncobj_find(file, args->out_syncobj);
 	if (!out) {
 		ret = -ENOENT;
-		goto out_patches;
+		goto out_exit;
 	}
 
 	job = kzalloc(struct_size(job, bos, num), GFP_KERNEL);
@@ -338,7 +395,8 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	job->npu = npu;
 	INIT_WORK(&job->work, npu_job_work);
 	if (atomic_inc_return(&npu->num_jobs) > NPU_MAX_JOBS) {
-		ret = -EAGAIN;
+		/* not EAGAIN, libdrm repeats the call at once for that */
+		ret = -EBUSY;
 		goto out_job;
 	}
 	job->cmd = kzalloc_flex(*job->cmd, arg, EXEC_ARGS + 2 * num);
@@ -381,10 +439,14 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	if (ret)
 		kfree(fence);
 out_job:
-	if (ret)
+	if (ret) {
+		atomic_dec(&npu->num_jobs);
 		npu_job_free(job);
+	}
 out_syncobj:
 	drm_syncobj_put(out);
+out_exit:
+	drm_dev_exit(idx);
 out_patches:
 	kfree(patches);
 	return ret;
@@ -395,20 +457,23 @@ void npu_job_release_all(struct qcom_npu *npu)
 {
 	int i;
 
-	scoped_guard(mutex, &npu->lock)
-		npu->closing = true;
+	WRITE_ONCE(npu->closing, true);
+	wake_up_all(&npu->job_wait);
 	flush_workqueue(npu->job_wq);
 
-	guard(mutex)(&npu->lock);
-	for (i = 0; i < NPU_MAX_NETWORKS; i++)
-		if (npu->networks[i].used)
-			npu_network_unload(npu, &npu->networks[i]);
-	npu->closing = false;
-	npu->client = false;
+	scoped_guard(mutex, &npu->lock)
+		for (i = 0; i < NPU_MAX_NETWORKS; i++)
+			if (npu->networks[i].used)
+				npu_network_unload(npu, &npu->networks[i]);
+	npu_gem_unmap_all(npu);
+	WRITE_ONCE(npu->closing, false);
+	/* the next client may come in from here on */
+	atomic_set_release(&npu->client, 0);
 }
 
 int npu_job_init(struct qcom_npu *npu)
 {
+	init_waitqueue_head(&npu->job_wait);
 	npu->fence_context = dma_fence_context_alloc(1);
 	npu->job_wq = drmm_alloc_ordered_workqueue(&npu->drm, "qcom-npu-jobs",
 						   WQ_MEM_RECLAIM);

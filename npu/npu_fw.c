@@ -14,6 +14,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
@@ -595,7 +596,11 @@ void npu_recover(struct qcom_npu *npu)
 	npu_networks_lost(npu);
 }
 
-/* Power down and leave the firmware ready for a quick start */
+/*
+ * Power down and leave the firmware ready for a quick start. With a network loaded,
+ * which only system suspend does, it is stopped completely instead: it might
+ * remember the network after a warm start, but the buffer and the id get reused.
+ */
 void npu_fw_stop(struct qcom_npu *npu)
 {
 	u32 val;
@@ -619,9 +624,13 @@ void npu_fw_stop(struct qcom_npu *npu)
 		return;
 	}
 	npu_irqs_off(npu);
-	npu_power_off(npu);
-	npu->state = NPU_LOADED;
-	npu_networks_lost(npu);
+	if (npu_networks_alive(npu)) {
+		npu_pas_stop(npu);
+		npu_networks_lost(npu);
+	} else {
+		npu_power_off(npu);
+		npu->state = NPU_LOADED;
+	}
 }
 
 /* Give the firmware back to TrustZone */
@@ -852,7 +861,7 @@ void npu_state_print(struct qcom_npu *npu, struct seq_file *s)
 	guard(mutex)(&npu->lock);
 	seq_printf(s, "firmware %s powered %d dead %d suspended %d client %d jobs %d\n",
 		   names[npu->state], npu->powered, READ_ONCE(npu->dead),
-		   npu->suspended, npu->client, atomic_read(&npu->num_jobs));
+		   npu->suspended, atomic_read(&npu->client), atomic_read(&npu->num_jobs));
 	for (i = 0; i < NPU_MAX_NETWORKS; i++)
 		if (npu->networks[i].used)
 			seq_printf(s, "network %d handle %#x %s\n", i + 1,
@@ -904,15 +913,25 @@ int npu_fw_init(struct qcom_npu *npu)
 	};
 	struct device *dev = npu->dev;
 	struct platform_device *pdev = to_platform_device(dev);
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	struct resource *res, mem;
 	int i, ret;
 
+	/*
+	 * A network can contain any address. Without translation that would be
+	 * physical memory, for everyone who may open the accel node.
+	 */
+	if (!domain || !(domain->type & __IOMMU_DOMAIN_PAGING))
+		return dev_err_probe(dev, -EINVAL,
+				     "needs an IOMMU that translates (iommu.passthrough=0)\n");
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
 
 	mutex_init(&npu->lock);
 	mutex_init(&npu->net_lock);
 	mutex_init(&npu->rx_lock);
+	mutex_init(&npu->bo_lock);
+	INIT_LIST_HEAD(&npu->bos);
 	init_completion(&npu->reply_done);
 	init_completion(&npu->rsc_down);
 	init_completion(&npu->rsc_up);

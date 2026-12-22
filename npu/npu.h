@@ -10,12 +10,14 @@
  *                 that submitting does not wait for the running job.
  *   npu->rx_lock  receiving. The interrupt thread takes only this one, because
  *                 disable_irq() waits for that thread with npu->lock held.
+ *   npu->bo_lock  the list of buffers and their mappings for the NPU.
  */
 #ifndef __NPU_H__
 #define __NPU_H__
 
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/reset.h>
@@ -94,8 +96,6 @@ struct qcom_npu {
 	bool powered;
 	bool suspended;		/* the firmware must stay off */
 	bool boot_ref;		/* debugfs keeps the firmware on */
-	bool client;		/* the accel node is open */
-	bool closing;		/* queued jobs must not start */
 	bool caps_valid;
 	u32 caps[NPU_NUM_CAPS];
 	struct mutex net_lock;	/* see the top of this file */
@@ -115,6 +115,12 @@ struct qcom_npu {
 	u32 msg[NPU_IPC_BUF_WORDS];
 	u32 reply[NPU_IPC_BUF_WORDS];
 
+	struct mutex bo_lock;	/* see the top of this file */
+	struct list_head bos;
+
+	atomic_t client;	/* the accel node is open */
+	bool closing;		/* queued jobs must not start */
+	wait_queue_head_t job_wait;	/* input fence signalled, or jobs cancelled */
 	struct workqueue_struct *job_wq;
 	atomic_t num_jobs;
 	u64 fence_context, fence_seqno;
@@ -142,15 +148,18 @@ void npu_state_print(struct qcom_npu *npu, struct seq_file *s);
 
 /* npu_gem.c */
 struct drm_gem_object *npu_gem_create_object(struct drm_device *drm, size_t size);
-struct drm_gem_object *npu_gem_import(struct drm_device *drm,
-				      struct dma_buf_attachment *attach,
-				      struct sg_table *sgt);
+struct drm_gem_object *npu_gem_import(struct drm_device *drm, struct dma_buf *buf);
+struct drm_gem_object *npu_gem_import_sgt(struct drm_device *drm,
+					  struct dma_buf_attachment *attach,
+					  struct sg_table *sgt);
+void npu_gem_unmap_all(struct qcom_npu *npu);
 u32 npu_gem_iova(struct drm_gem_object *obj);
 int npu_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_file *file);
 int npu_ioctl_bo_info(struct drm_device *drm, void *data, struct drm_file *file);
 
 /* npu_job.c */
 int npu_job_init(struct qcom_npu *npu);
+bool npu_networks_alive(struct qcom_npu *npu);
 void npu_job_release_all(struct qcom_npu *npu);
 void npu_networks_lost(struct qcom_npu *npu);
 int npu_ioctl_load(struct drm_device *drm, void *data, struct drm_file *file);

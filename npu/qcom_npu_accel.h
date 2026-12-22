@@ -11,7 +11,11 @@
  * All networks run in one 32-bit address space that the firmware shares between
  * them, and the kernel cannot check the addresses inside a compiled network. The
  * driver therefore allows one open file at a time; another open fails with
- * EBUSY. A network can reach every buffer of the client that loaded it.
+ * EBUSY. A network can reach every buffer of the client that loaded it. Closing
+ * the node takes all buffers away from the NPU, also those that were exported.
+ *
+ * The mode of the node is the only access control. Whoever may open it can crash
+ * the firmware and keep others out, so give it to one group, not to everybody.
  *
  * Errors that the calls below have in common:
  *   EINVAL      an argument is out of range, or a reserved field is not zero
@@ -19,6 +23,7 @@
  *   EREMOTEIO   the firmware refused the command
  *   ETIMEDOUT   the firmware did not answer and was stopped
  *   EIO         the firmware crashed, or the network was lost earlier
+ *   ENODEV      the device has been removed
  *
  * Every network is lost when the firmware crashes or times out, and when the
  * system suspends. Unload it and load it again.
@@ -115,7 +120,7 @@ struct drm_qcom_npu_load_patch {
  * struct drm_qcom_npu_load - load a compiled network
  *
  * The driver keeps the buffer until the network is unloaded. Do not write to it
- * in that time.
+ * in that time. Fails with ENOSPC if DRM_QCOM_NPU_PARAM_MAX_NETWORKS are loaded.
  */
 struct drm_qcom_npu_load {
 	/** @handle: in, buffer with the network */
@@ -170,6 +175,10 @@ struct drm_qcom_npu_submit_patch {
  * Jobs run one after the other, in the order of the calls. Synchronisation is
  * explicit only: fences attached to a dma-buf are neither waited for nor added.
  *
+ * Fails with EBUSY if DRM_QCOM_NPU_PARAM_MAX_JOBS are queued. Wait for one of them,
+ * its place is free once its fence has signalled. Closing the node cancels the jobs
+ * that have not started: their fences signal with ECANCELED.
+ *
  * The result of the job is the status of the fence in &out_syncobj. To read it,
  * export the syncobj as a sync_file and use SYNC_IOC_FILE_INFO.
  */
@@ -183,8 +192,10 @@ struct drm_qcom_npu_submit {
 	/** @num_patches: in, 1 to DRM_QCOM_NPU_PARAM_MAX_PATCHES */
 	__u32 num_patches;
 	/**
-	 * @in_syncobj: in, binary syncobj to wait for before the start, or zero.
-	 * It must have a fence already. If that fence fails, so does the job.
+	 * @in_syncobj: in, syncobj to wait for before the start, or zero. It must
+	 * have a fence already. If that fence fails, so does the job. This also
+	 * holds for a fence that came from a timeline point, but errors of earlier
+	 * points can be missed. Of a timeline syncobj the last point is used.
 	 */
 	__u32 in_syncobj;
 	/** @out_syncobj: in, binary syncobj that gets the fence of the job */

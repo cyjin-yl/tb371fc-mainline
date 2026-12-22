@@ -97,13 +97,8 @@ static int npu_ioctl_get_param(struct drm_device *drm, void *data, struct drm_fi
  */
 static int npu_open(struct drm_device *drm, struct drm_file *file)
 {
-	struct qcom_npu *npu = to_npu(drm);
-
-	guard(mutex)(&npu->lock);
-	if (npu->client)
-		return -EBUSY;
-	npu->client = true;
-	return 0;
+	/* no lock: npu->lock can be held for as long as a network runs */
+	return atomic_cmpxchg(&to_npu(drm)->client, 0, 1) ? -EBUSY : 0;
 }
 
 static void npu_postclose(struct drm_device *drm, struct drm_file *file)
@@ -111,7 +106,10 @@ static void npu_postclose(struct drm_device *drm, struct drm_file *file)
 	npu_job_release_all(to_npu(drm));
 }
 
-/* As for a render node: whoever may open the node may use all of it */
+/*
+ * The mode of the node is the only access control: whoever may open it can run any
+ * network, crash the firmware and keep others out. See docs/npu.md.
+ */
 static const struct drm_ioctl_desc npu_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(QCOM_NPU_GET_PARAM, npu_ioctl_get_param, 0),
 	DRM_IOCTL_DEF_DRV(QCOM_NPU_BO_CREATE, npu_ioctl_bo_create, 0),
@@ -128,7 +126,8 @@ static const struct drm_driver npu_drm_driver = {
 	.open = npu_open,
 	.postclose = npu_postclose,
 	.gem_create_object = npu_gem_create_object,
-	.gem_prime_import_sg_table = npu_gem_import,
+	.gem_prime_import = npu_gem_import,
+	.gem_prime_import_sg_table = npu_gem_import_sgt,
 	.ioctls = npu_ioctls,
 	.num_ioctls = ARRAY_SIZE(npu_ioctls),
 	.fops = &npu_fops,
@@ -257,7 +256,7 @@ static void npu_quiesce(struct qcom_npu *npu, bool unload)
  * runtime PM reference to our power domain devices, so the GDSC would stay on
  * until genpd cuts it in the noirq phase, long after we dropped the votes for CX
  * and the interconnect. A notifier runs before that. It waits for a running job;
- * loaded networks are lost.
+ * loaded networks are lost and make the next start a cold one.
  */
 static int npu_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
@@ -362,20 +361,23 @@ static void npu_shutdown(struct platform_device *pdev)
 }
 
 /*
- * The module cannot go while the accel node is open, but the device can. Its
- * buffers are unmapped at the last close, so close the node before removing the
- * device tree overlay.
+ * The module cannot go while the accel node or an exported dma-buf is open, but the
+ * device can, with the device tree overlay. After that its IOMMU domain is gone, so
+ * the buffers must be unmapped here and not when they are freed.
  */
 static void npu_remove(struct platform_device *pdev)
 {
 	struct qcom_npu *npu = platform_get_drvdata(pdev);
 
 	debugfs_remove_recursive(npu->debugfs);
+	/* waits for all calls that are in progress */
 	drm_dev_unplug(&npu->drm);
+	wake_up_all(&npu->job_wait);
 	unregister_pm_notifier(&npu->pm_nb);
 	npu_quiesce(npu, true);
 	flush_workqueue(npu->job_wq);
 	cancel_work_sync(&npu->recover_work);
+	npu_gem_unmap_all(npu);
 	if (npu->boot_ref)
 		pm_runtime_put_noidle(npu->dev);
 	/* nobody may be inside the fence callbacks when the module goes */
@@ -403,3 +405,4 @@ module_platform_driver(npu_driver);
 
 MODULE_DESCRIPTION("Qualcomm SM8250 NPU driver");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("DMA_BUF");
