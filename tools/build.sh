@@ -10,7 +10,7 @@
 # Environment:
 #   CROSS_COMPILE  default aarch64-linux-gnu-
 #   JOBS           default: number of CPUs
-#   NPU=1          also apply patches/npu (not yet tested on hardware)
+#   NPU=1          also apply patches/npu (clock controller tested; the NPU node needs the driver from npu/)
 #   TARGETS        default: "Image modules qcom/sm8250-lenovo-tb371fc.dtb"
 set -euo pipefail
 R=$(cd "$(dirname "$0")/.." && pwd)
