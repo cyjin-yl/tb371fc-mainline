@@ -99,7 +99,7 @@ Notes for a bisect of the stable updates (`GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 bise
 
 ## The cause
 
-**Stable 7.3.4 to 7.3.9 give the ADSP memory that Linux is still using.** Confirmed on 2026-12-22 on the known-bad 7.3.9 kernel, which hangs in about 2 of 3 runs: with the heap `no-map` in the DTB it survived 4 of 4, and with fastrpc blacklisted 4 of 4. The runs on 7.3.10 itself are in [hang-handoff.md](hang-handoff.md).
+**Stable 7.3.4 to 7.3.9 give the ADSP memory that Linux is still using.** Confirmed on 2026-12-22 on the known-bad 7.3.9 kernel, which hangs in about 2 of 3 runs: with the heap `no-map` in the DTB it survived 4 of 4, and with fastrpc blacklisted 4 of 4. **v7.3.10 with our series is good in 6 of 6 runs** (22:20–22:51, two command lines, about 150 s of memory load each); at the old rate that happens by luck about once in 700 tries.
 
 1. `sm8250.dtsi` declared the ADSP remote heap (`adsp-rpc-remote-heap`, 8 MiB) as `reusable`. That makes it a CMA region: while no driver has allocated it, the page allocator lends its pages to ordinary movable allocations.
 2. Commit `827cf4797be` ("misc: fastrpc: Allocate entire reserved memory for Audio PD in probe", upstream `9e47ad9c562e`, first in **v7.3.4**) hands that whole region to the ADSP with `qcom_scm_assign_mem()` when fastrpc probes, and takes it away from Linux. It does not allocate it from CMA first.
@@ -128,6 +128,7 @@ Not explained yet: on 2026-12-20 one boot of the series kernel ran for about a m
 | A step over `tb.py sh` "fails" silently | The serial root shell is interactive: `cp` is `cp -i` and waits on a prompt. Use `command cp -f`. |
 | A build or checkout over ssh dies half-way | Long git operations get killed with the session and leave `index.lock`. Run them under `setsid nohup`. |
 | A test image sits in the ramdisk "alive" loop | The kernel can't mount the root fs. Is `BTRFS_FS` still enabled? |
+| `live-boot.sh` says "tablet not in Android" while the tablet is in Android | It ran without root, so it could not use adb. Start it with `sudo -n env ADB_PORT=5038`. |
 | `live-boot.sh` never returns | It returns only when the board is back in Android. Run it in the background and wait for "card ready". |
 | Two tests collide | `bisect-test.sh` holds `/run/tb-bisect-test.lock`. Use it for anything else that drives the board. |
 
