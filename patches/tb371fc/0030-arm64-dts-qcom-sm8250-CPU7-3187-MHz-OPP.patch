@@ -7,8 +7,8 @@ Subject: [PATCH 1/4] arm64: dts: qcom: sm8250: add the CPU7 3.19 GHz OPP of
 qcom-cpufreq-hw enables only those OPPs that are both in the hardware
 lookup table and in the DT. SM8250-AC (Snapdragon 870) is specified with
 a 3.2 GHz prime core, 166 * 19.2 MHz = 3187.2 MHz, and the DT has no such
-entry, so the row is dropped ("failed to update OPP for freq=3187200")
-and CPU7 stays at 2841.6 MHz.
+entry. A lookup table row at that rate is therefore dropped with "failed
+to update OPP for freq=3187200", and CPU7 stops at 2841.6 MHz.
 
 Parts without this row are not affected: OPPs that the lookup table does
 not list stay disabled. The voltage also comes from the lookup table.
