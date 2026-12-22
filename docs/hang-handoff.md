@@ -259,3 +259,6 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - Open: a finger test of the touch after a resume, long sleeps, power use while asleep. The battery does not charge while the system sleeps (by design of the charger driver, nothing supervises it then).
   - An older kernel started by kexec from `sd1` finds GPIO 75 low; it needs the hog or the new property to see the card.
   - To clean up later: workstation `sdpoll.sh`, `sd.log`, `bbx/`, `img-sd1`, `inst-sd1`, `send-sd1.out`; tablet `~/tb-update/{busybox,sd-suspend-test.sh,susp2.*,sd1recv.sh,bbrecv.sh,screcv.sh,npu-test}` and `/root/sd-s2idle-*.log`.
+- **06:45–07:05 (12-23)** Speech recognition is installed in `~/asr` on the tablet from `tools/asr/` (three models, see its README). On the A77 cores with 2 threads: streaming 0.096, offline 0.048, SenseVoice 0.061 of real time, 340 to 540 MB of memory. Not tested: the microphone, that is for the user to start. Fedora 45 needs `lib` and `lib64` of the venv joined; `install.sh` does it.
+  - Docker works, `--cpus` needs the next image; Flatpak was broken by a reboot of ours. See [containers.md](containers.md). **Before any reboot check for package and Flatpak transactions.**
+  - The old copy `~/tb-update/flash.sh` on the tablet needs the new check too.

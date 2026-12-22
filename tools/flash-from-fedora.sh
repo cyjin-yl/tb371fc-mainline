@@ -31,6 +31,9 @@ P=$(readlink -f /dev/disk/by-partlabel/recovery_a)
 footer "$P" || die "no AVB footer on recovery_a"
 [ -f "$CARD/entries/fedora.conf" ] || die "no boot entries on the card"
 if fuser -s /usr/lib/sysimage/rpm/.rpm.lock 2>/dev/null; then die "a package transaction is running"; fi
+# The download runs in revokefs-fuse; the import after it only holds the staging lock.
+if pgrep -f revokefs-fuse > /dev/null ||
+	fuser -s /var/lib/flatpak/repo/tmp/staging-*-lock 2> /dev/null; then die "a Flatpak installation is running"; fi
 
 echo "saving the old recovery_a"
 cp --reflink=never "$P" "$BACKUP" && sync "$BACKUP" || die "backup"
