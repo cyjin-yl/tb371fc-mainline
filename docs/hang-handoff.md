@@ -171,3 +171,8 @@ To take over:
 - **The host rebooted** (`uptime -s`): none of the three comes back. Start `conlog.py` again, then `./mlbuild.sh Image modules dtbs` (it continues from the existing objects), append a `BUILD-OK` line to `build-7310.out` once it succeeds, and start `chain-7310.sh` with `setsid nohup`. Do not run `build-7310.sh` again: it would overwrite the saved 7.3.9 config. Rerun missing `exp-heap` runs one at a time with `sudo bash ../tablet-sd-rescue/bisect-test.sh st739-nomap`.
 - **`stuck` in a log:** the scripts stop there. Hold the power key until the tablet restarts into Android, then start the remaining runs.
 - **How to read the result:** 4 of 4 good on a kernel that hangs in 2 of 3 runs happens by luck about once in 80 tries. Both variants good means the ADSP heap is the cause. `nomap` bad and `nofrpc` good means fastrpc does more harm than this one region. Both bad means the cause is elsewhere: resume the bisect. If `s7310` hangs although both variants are good, there is a second cause in the board series.
+
+20:38 (12-22): `st739-nomap` **good 3/3**, `st739-nofrpc` **good 3/3**. The 7.3.10 build is still compiling.
+
+- `desk-7310.sh` now follows the chain. When all six `s7310*` runs are good, it updates `repo/`, packs `s7310m` (7.3.10, all devices, the fixed boot menu from `mainline/bm2`), boots the desktop and saves a read-only hardware and performance probe to `probe-7310.out`. Log: `desk-7310.log`. After a host reboot, start it again the same way as `chain-7310.sh`.
+- `s7310m` stays in `recovery_a`, so the new menu can be tried by rebooting into recovery without a `bootmenu.once` file on the card.

@@ -25,3 +25,18 @@ Measure first, on the desktop image, then change one thing at a time.
 4. **Power.** `clk_ignore_unused`, `pd_ignore_unused` and `regulator_ignore_unused` keep unused hardware powered. That costs heat, and so sustained speed. Remove them one at a time.
 5. **Settings made while hunting the hang.** Review each one again: CX and MMCX pinned at TURBO, and any frequency or bandwidth cap.
 6. **Frame pacing** at 120 and 144 Hz, with `planestorm` and a scrolling browser. Resolution and refresh changes must not flash.
+
+## Boot menu
+
+The screen stayed dark, so nothing could be chosen. `/init` loaded msm under the menu for touch. That removes the bootloader's lit framebuffer about 0.2 s after the first frame, the panel is cured about 8 s later, and the countdown ran on in the dark. Unattended tests never showed it, because `bootmenu.once` skips the menu.
+
+- Fixed in `boot/init` (msm loads after the choice) and in `tb-bootmenu` (only visible seconds count): TB371FC-6.12 PR 177. **Not yet seen on the tablet.**
+- The menu needs the volume and power keys for now. To bring touch back without a dark phase, msm has to take over the lit display, or the reason the first modeset leaves the panel black has to be fixed in the panel or DSI driver.
+
+## QEMU
+
+Facts measured on the tablet go into the `qemu-tb371fc` model, so that kernel bugs show up there first. First candidate: memory given away with `qcom_scm_assign_mem()`. A model that only acknowledges the call hides the 7.3.4–7.3.9 hang.
+
+## UniXNU
+
+XNU on the tablet starts through kexec from this kernel, so it depends on a stable 7.3.10. The first goal on hardware is one line of XNU output on the screen. The loader has to get past the missing Image4 interface in QEMU first.
