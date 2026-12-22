@@ -1,0 +1,56 @@
+From f8d5f3f2b4ca05892996a811796a85a6e73fefda Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 23:46:12 +0000
+Subject: [PATCH] drm/msm: fix the fence deadline boost after the seqno
+ rollover
+
+next_deadline_fence is updated with an unsigned max(), but fence seqnos
+start at 0xffffff00 and wrap after 256 fences. If a deadline is set
+before the wrap, next_deadline_fence stays at a value close to
+0xffffffff. msm_fence_completed() compares modulo 2^32, so from then on
+it reports that fence as completed: deadline_work() returns without a
+boost, and msm_update_fence() cancels the timer each time any fence
+completes. The deadline boost of that ring is off for the next 2^31
+fences.
+
+Compare the seqnos with fence_after(), like the rest of the file, and
+start next_deadline_fence at the initial seqno so that the first
+comparison is valid too.
+
+Found by reading the code. A model of the seqno arithmetic with one
+deadline per fence gives a boost for the first 255 fences and none for
+the following 99745; with this change it gives one for each of them. Not
+tested on hardware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/gpu/drm/msm/msm_fence.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_fence.c b/drivers/gpu/drm/msm/msm_fence.c
+index 3dca8e0..a9a09cb 100644
+--- a/drivers/gpu/drm/msm/msm_fence.c
++++ b/drivers/gpu/drm/msm/msm_fence.c
+@@ -63,6 +63,7 @@ msm_fence_context_alloc(struct drm_device *dev, volatile uint32_t *fenceptr,
+ 	 */
+ 	fctx->last_fence = 0xffffff00;
+ 	fctx->completed_fence = fctx->last_fence;
++	fctx->next_deadline_fence = fctx->last_fence;
+ 	*fctx->fenceptr = fctx->last_fence;
+ 
+ 	hrtimer_setup(&fctx->deadline_timer, deadline_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
+@@ -142,8 +143,8 @@ static void msm_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
+ 	if (ktime_after(now, fctx->next_deadline) ||
+ 			ktime_before(deadline, fctx->next_deadline)) {
+ 		fctx->next_deadline = deadline;
+-		fctx->next_deadline_fence =
+-			max(fctx->next_deadline_fence, (uint32_t)fence->seqno);
++		if (fence_after(fence->seqno, fctx->next_deadline_fence))
++			fctx->next_deadline_fence = fence->seqno;
+ 
+ 		/*
+ 		 * Set timer to trigger boost 3ms before deadline, or
+-- 
+2.43.0
+
