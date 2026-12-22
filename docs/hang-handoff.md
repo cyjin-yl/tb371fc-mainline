@@ -231,3 +231,5 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
 - **04:48** `npucc-sm8250` loaded by hand on `clean4`: no hang. State and next step: [npu.md](npu.md).
 - Slow builds: every compiler call read the wrapper script from `/tank/hot` (FUSE, seconds per call when that disk is busy). `mlbuild.sh` now mounts a copy from the NVMe (old script: `mlbuild.sh.pre-wrap`).
 - **04:58–05:00 (12-23)** NPU powered, firmware started and loopback answered for the first time (`npu/`, see [npu.md](npu.md)). About 05:00 the tablet stopped responding while a debug command dumped the NPU clock registers with the NPU off and reloaded the clock driver. This is a bus access problem of that command, not the old memory hang.
+- **05:02 (12-23)** The watchdog reset the tablet after the hang above and it came up in Android. Back in Fedora at 05:05.
+- **Network drop-outs, open:** at 04:49 and 05:07 the tablet was unreachable for 1.5 to 2 minutes while the system kept running and Wi-Fi stayed associated. `tb-netlog.service` (user unit, `~/tb-update/net.log`) now records when the gateway or the internet stops answering, to tell the tablet from the access point.

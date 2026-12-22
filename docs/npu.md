@@ -76,11 +76,12 @@ Tried with the out-of-tree driver `npu/qcom_npu.c` and a run-time overlay, no ne
 | Power level message on the high priority queue | acknowledged (status `0x1806b`) |
 | Loopback command | 3 of 3 answered, reply data equal, by interrupt |
 | Firmware stop | works, GDSC goes off |
-| Second start without reloading the clock driver | **fails**: `npu_cc_pll0 failed to enable!` (-110). Suspected: stopping the firmware resets the NPU clock block, and the clock driver writes the PLL settings only at probe. Not confirmed yet. |
+| Second start without reloading the clock driver | **failed**: `npu_cc_pll0 failed to enable!` (-110). Cause measured (05:07): after the firmware stop, PLL0, PLL1 (L, calibration L, mode) and the four CRC registers read 0. Stopping the firmware resets the clock controller, and the driver wrote these settings only at probe. Power on/off without firmware keeps them. Fix being tested: `npucc-sm8250` configures a reset PLL again in its prepare step (the downstream driver does the same), and the NPU driver switches clocks and GDSC off *before* PAS shutdown, so that the shared RCGs save their settings while they are still valid. |
 
 Lessons:
 - `qcom_scm_pas_supported()` returns 0 on this TrustZone for every image, also for the ADSP and CDSP that are running. Do not use it as a check.
 - **Do not dump the whole NPU clock controller through regmap debugfs.** The tablet stopped responding during a command that did this with the NPU off and then reloaded the clock driver. Which of the two did it is not known. Read single registers, with the GDSC on.
+- Do not reload `npucc-sm8250` after the firmware has run: probe writes to the Q6SS PLL with the GDSC off, which is only known to be safe before the first firmware start. Reboot to test a new clock driver.
 - The boot DTB has no `__symbols__`, and nodes nobody refers to have no phandle. `npu/npu-overlay-test.c` gives them fixed ones. The other numbers in `npu/npu-overlay.dts` belong to one DTB: check them in `/proc/device-tree`.
 
 How to try it:
