@@ -42,6 +42,8 @@ mount -t configfs configfs /sys/kernel/config 2>/dev/null
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 insmod $(find /lib/modules -name phy-qcom-snps-femto-v2.ko) > /run/insmod.log 2>&1
+# dwc3 waits for both PHYs when the DT enables USB 3
+modprobe phy-qcom-qmp-combo >> /run/insmod.log 2>&1
 sdlog
 
 usb_up() {

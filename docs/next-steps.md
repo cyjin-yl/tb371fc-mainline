@@ -2,7 +2,9 @@
 
 Plan from 2026-12-22, after the move to v7.3.10. It starts once 7.3.10 passes the hang reproducer (see [hang-handoff.md](hang-handoff.md)). Nothing here is done until its row says so.
 
-**One change per image.** After each one, run the reproducer once and check the desktop. If a hang comes back, it is then clear which change brought it.
+**On 2026-12-23 the user chose to enable all devices at once** (patch 0018: CDSP, SLPI, Type-C, USB 3, host role). DisplayPort follows as a second image, because it can darken the internal panel. If something breaks, disable nodes in the DTB one at a time; the kernel stays the same.
+
+For the performance work: **one change per image.** After each one, run the reproducer once and check the desktop. If a hang comes back, it is then clear which change brought it.
 
 ## Devices
 
@@ -13,7 +15,7 @@ Camera, sound, Wi-Fi, Bluetooth, touch, pen and the GPU are enabled in the norma
 | 1 | Compute DSP | `cdsp` | The firmware is already in our device-local set. The NPU is separate: [npu.md](npu.md). |
 | 2 | Sensor DSP | `slpi` | The firmware is in the set. Starting the DSP is not enough: the sensors behind it also need their registry files and a user-space client. |
 | 3 | USB 3, device mode | `usb_1_qmpphy`, PS5169 redriver | 6.12 (R226) reached SuperSpeed, with one plug orientation only and 3–6 MB/s over the network gadget. The USB console and adb use this port, so keep a USB 2 image ready. |
-| 4 | USB host, PD, DP output | `pm8150b_typec`, `pm8150b_vbus`, `mdss_dp` | Unfinished on 6.12: PD attach timing was unsolved. It must not run together with the current charger driver, because both would own the Type-C port. |
+| 4 | USB host, PD, DP output | `pm8150b_typec`, `pm8150b_vbus`, `mdss_dp` | Unfinished on 6.12: PD attach timing was unsolved. Corrected 2026-12-23: the charger driver does not touch the Type-C (0x1500), PD (0x1700) or OTG registers, so both can run together. |
 
 ## Graphics and CPU performance
 
