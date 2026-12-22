@@ -471,6 +471,23 @@ static int npu_notify_power(struct qcom_npu *npu, u32 level, u32 when)
 	return val & FW_PWR_NOTIFY_DONE && !(val & FW_PWR_NOTIFY_ERR) ? 0 : -EIO;
 }
 
+/*
+ * PAS shutdown resets the NPU clock controller. Switch the clocks and the GDSC
+ * off first, so that the clock driver saves its RCG settings before they are
+ * lost. TrustZone still needs the path to memory.
+ */
+static void npu_pas_stop(struct qcom_npu *npu)
+{
+	int ret;
+
+	npu_power_off(npu);
+	icc_set_bw(npu->mem_path, MBps_to_icc(100), MBps_to_icc(100));
+	ret = qcom_pas_shutdown(NPU_PAS_ID);
+	if (ret)
+		dev_err(npu->dev, "PAS shutdown failed: %d\n", ret);
+	icc_set_bw(npu->mem_path, 0, 0);
+}
+
 static void npu_stop(struct qcom_npu *npu)
 {
 	int ret;
@@ -487,12 +504,8 @@ static void npu_stop(struct qcom_npu *npu)
 			dev_warn(npu->dev, "firmware did not shut down: %d\n", ret);
 	}
 	npu_irqs_off(npu);
-	ret = qcom_pas_shutdown(NPU_PAS_ID);
-	if (ret)
-		dev_err(npu->dev, "PAS shutdown failed: %d\n", ret);
-	npu_dump_plls(npu, "after PAS shutdown");
 	npu->booted = false;
-	npu_power_off(npu);
+	npu_pas_stop(npu);
 }
 
 static int npu_boot(struct qcom_npu *npu)
@@ -557,8 +570,7 @@ static int npu_boot(struct qcom_npu *npu)
 	goto out_fw;
 
 err_shutdown:
-	qcom_pas_shutdown(NPU_PAS_ID);
-	npu_power_off(npu);
+	npu_pas_stop(npu);
 	goto out_fw;
 err_metadata:
 	qcom_pas_metadata_release(npu->pas);
@@ -670,6 +682,11 @@ static int npu_state_show(struct seq_file *s, void *unused)
 			   qhdr_read(npu, i, type), qhdr_read(npu, i, read_idx),
 			   qhdr_read(npu, i, write_idx), qhdr_read(npu, i, rx_req),
 			   qhdr_read(npu, i, tx_req));
+	/* the settings in the hardware, not what the clock framework remembers */
+	seq_printf(s, "rcg core %08x lmh %08x cal_hm0 %08x cal_hm1 %08x xo cbcr %08x\n",
+		   readl(npu->cc + 0x1014), readl(npu->cc + 0x1064),
+		   readl(npu->cc + 0x1104), readl(npu->cc + 0x1144),
+		   readl(npu->cc + 0x1410));
 	for (i = 0; i < ARRAY_SIZE(npu_clks); i++)
 		seq_printf(s, "%-18s %lu\n", npu_clks[i].name,
 			   clk_get_rate(npu->clks[i].clk));
