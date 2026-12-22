@@ -17,6 +17,17 @@ Camera, sound, Wi-Fi, Bluetooth, touch, pen and the GPU are enabled in the norma
 | 3 | USB 3, device mode | `usb_1_qmpphy`, PS5169 redriver | 6.12 (R226) reached SuperSpeed, with one plug orientation only and 3–6 MB/s over the network gadget. The USB console and adb use this port, so keep a USB 2 image ready. |
 | 4 | USB host, PD, DP output | `pm8150b_typec`, `pm8150b_vbus`, `mdss_dp` | Unfinished on 6.12: PD attach timing was unsolved. Corrected 2026-12-23: the charger driver does not touch the Type-C (0x1500), PD (0x1700) or OTG registers, so both can run together. |
 
+State on 2026-12-23 (image `all2`, patches 0018 to 0020):
+
+| Device | State |
+|---|---|
+| CDSP, SLPI | Running. No client software uses them yet, so the sensors do not work. |
+| Type-C attach | Works at boot, with 0019. |
+| USB 3, device mode | Bound, but links at high speed. Try a known USB 3 cable, then the R226 PHY tables. |
+| USB host | Enabled, **not tested**: the user has no OTG adapter. |
+| DisplayPort | Connector `DP-1` exists and the internal panel still works. **Output not tested**: the user has no display. |
+| PD | Requests 5 V only. |
+
 ## Graphics and CPU performance
 
 Measure first, on the desktop image, then change one thing at a time.
