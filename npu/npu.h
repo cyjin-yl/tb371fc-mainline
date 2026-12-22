@@ -117,6 +117,7 @@ struct qcom_npu {
 
 	struct mutex bo_lock;	/* see the top of this file */
 	struct list_head bos;
+	u64 auto_end;		/* end of the addresses that the DMA API picks */
 
 	atomic_t client;	/* the accel node is open */
 	bool closing;		/* queued jobs must not start */
@@ -147,6 +148,8 @@ int npu_ping(struct qcom_npu *npu);
 void npu_state_print(struct qcom_npu *npu, struct seq_file *s);
 
 /* npu_gem.c */
+int npu_gem_init(struct qcom_npu *npu);
+bool npu_debug_allowed(struct qcom_npu *npu);
 struct drm_gem_object *npu_gem_create_object(struct drm_device *drm, size_t size);
 struct drm_gem_object *npu_gem_import(struct drm_device *drm, struct dma_buf *buf);
 struct drm_gem_object *npu_gem_import_sgt(struct drm_device *drm,
@@ -156,6 +159,7 @@ void npu_gem_unmap_all(struct qcom_npu *npu);
 u32 npu_gem_iova(struct drm_gem_object *obj);
 int npu_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_file *file);
 int npu_ioctl_bo_info(struct drm_device *drm, void *data, struct drm_file *file);
+int npu_ioctl_debug_map_at(struct drm_device *drm, void *data, struct drm_file *file);
 
 /* npu_job.c */
 int npu_job_init(struct qcom_npu *npu);

@@ -930,8 +930,6 @@ int npu_fw_init(struct qcom_npu *npu)
 	mutex_init(&npu->lock);
 	mutex_init(&npu->net_lock);
 	mutex_init(&npu->rx_lock);
-	mutex_init(&npu->bo_lock);
-	INIT_LIST_HEAD(&npu->bos);
 	init_completion(&npu->reply_done);
 	init_completion(&npu->rsc_down);
 	init_completion(&npu->rsc_up);
@@ -1000,11 +998,6 @@ int npu_fw_init(struct qcom_npu *npu)
 	ret = devm_pm_domain_attach_list(dev, &pd_data, &npu->pds);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "power domains\n");
-
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
-	if (ret)
-		return ret;
-	dma_set_max_seg_size(dev, UINT_MAX);
 
 	for (i = 0; i < IRQ_NUM; i++) {
 		npu->irq[i] = platform_get_irq_byname(pdev, irqs[i].name);

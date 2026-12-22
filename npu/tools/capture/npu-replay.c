@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 #include "qcom_npu_accel.h"
-#include "replay_debug.h"
+#include "qcom_npu_debug.h"
 #include "trace.h"
 
 struct bo {
@@ -79,7 +79,8 @@ static int bo_make(struct bo *b, const struct trace *t, uint32_t buf)
 	r = xioctl(DRM_IOCTL_QCOM_NPU_DEBUG_MAP_AT, &at);
 	if (r) {
 		printf("cannot map buffer %u at %#" PRIx64 ": %s%s\n", buf, b->iova, strerror(-r),
-		       r == -EINVAL || r == -ENOTTY ? " (driver without the debug ioctl?)" : "");
+		       r == -EPERM ? " (not root, or the driver was loaded without debug_map_at, see npucap-check)" :
+		       r == -EINVAL ? " (driver without the debug ioctl, or the address is below its 2^debug_map_at)" : "");
 		return -1;
 	}
 	r = xioctl(DRM_IOCTL_QCOM_NPU_BO_INFO, &i);

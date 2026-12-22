@@ -47,6 +47,37 @@ static int find_known(const struct trace *t, const char *what, const uint8_t *p,
 	return hit;
 }
 
+/*
+ * The driver wants all recorded addresses at 2^N or above, and picks its own ones for
+ * the same buffers below that. It rounds each up to a power of two. All buffers of the
+ * trace count, a single run needs fewer.
+ */
+static void replay_limit(const struct trace *t)
+{
+	uint64_t min = UINT64_MAX, sum = 0, r;
+	int i, n = 31;
+
+	for (i = 0; i < T_MAX_BUFS; i++) {
+		if (!t->buf[i].size)
+			continue;
+		if (t->buf[i].iova < min)
+			min = t->buf[i].iova;
+		for (r = 4096; r < t->buf[i].size; r *= 2)
+			;
+		sum += r;
+	}
+	if (!sum)
+		return;
+	while (n >= 24 && min < 1ull << n)
+		n--;
+	printf("lowest buffer address %#" PRIx64 ": ", min);
+	if (n < 24)
+		printf("too low for a replay with this driver\n");
+	else
+		printf("for a replay load the driver with debug_map_at=%d%s\n", n,
+		       sum >= 1ull << n ? " (its own addresses may not fit below that)" : "");
+}
+
 static int check(struct trace *t)
 {
 	int i, loads = 0, runs = 0, bad = 0, known = 0, differ = 0;
@@ -119,6 +150,7 @@ static int check(struct trace *t)
 	}
 	printf("%d loads and %d runs complete, %d not, %d recorder errors, %d unknown ioctls\n", loads,
 	       runs, bad, t->nerr, t->nother);
+	replay_limit(t);
 	if (!known)
 		printf("note: no run input holds the test data as they are (another layout, or not our network)\n");
 	if (!differ)

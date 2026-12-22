@@ -25,6 +25,7 @@
 
 #include "npu.h"
 #include "qcom_npu_accel.h"
+#include "qcom_npu_debug.h"
 
 #define NPU_AUTOSUSPEND_MS	1000
 
@@ -117,6 +118,7 @@ static const struct drm_ioctl_desc npu_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(QCOM_NPU_LOAD, npu_ioctl_load, 0),
 	DRM_IOCTL_DEF_DRV(QCOM_NPU_UNLOAD, npu_ioctl_unload, 0),
 	DRM_IOCTL_DEF_DRV(QCOM_NPU_SUBMIT, npu_ioctl_submit, 0),
+	DRM_IOCTL_DEF_DRV(QCOM_NPU_DEBUG_MAP_AT, npu_ioctl_debug_map_at, 0),
 };
 
 DEFINE_DRM_ACCEL_FOPS(npu_fops);
@@ -330,6 +332,9 @@ static int npu_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, npu);
 
 	ret = npu_fw_init(npu);
+	if (ret)
+		return ret;
+	ret = npu_gem_init(npu);
 	if (ret)
 		return ret;
 	ret = npu_job_init(npu);

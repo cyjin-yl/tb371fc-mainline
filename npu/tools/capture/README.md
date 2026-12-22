@@ -12,9 +12,9 @@ Status: tested off the device only, against toy devices (see "Tests"). **Nothing
 | `npucap-run.c` | starts our copy of the service with the user, groups, capabilities and environment of the original |
 | `capture.sh` | runs the session and restores the service |
 | `npucap-check.c` | is the recording complete? What moved between two recordings? |
-| `npu-replay.c`, `replay_debug.h` | runs a recording on the Linux accel driver |
+| `npu-replay.c` | runs a recording on the Linux accel driver; needs the driver parameter `debug_map_at`, see below |
 
-`npu-replay` and the tests need `qcom_npu_accel.h` of the accel driver (branch `npu-drm`): set `UAPI=` to its directory until that is merged.
+`npu-replay` and the tests need `qcom_npu_accel.h` and `qcom_npu_debug.h` of the accel driver. If they are not in `../..`, set `UAPI=` to their directory.
 
 ## Session on the tablet
 
@@ -77,13 +77,21 @@ Format: `trace-PID.txt` has one record per line, `kind key=value`, hex. `load`/`
 
 `npu-replay DIR`. For each recorded run it opens the node anew, puts every buffer at its recorded NPU address with its recorded contents, loads the network, runs it and compares every byte. Before the run, each byte that the recorded run changed in an input or output buffer is set to the **complement** of its expected value. If the NPU writes nothing, all of them are wrong, whatever the expected data are. Differences in other buffers (scratch memory, counters) are reported and do not fail the run.
 
-### What the driver needs
+```
+npucap-check DIR                       # prints the N to use
+rmmod qcom_npu; modprobe qcom_npu debug_map_at=N
+npu-replay DIR                         # as root
+rmmod qcom_npu; modprobe qcom_npu      # back to normal
+```
 
-The network contains NPU addresses, and there is no public description of where. So the buffers must be where they were.
+### What the driver does for it
 
-1. **`DRM_IOCTL_QCOM_NPU_DEBUG_MAP_AT`** `{ handle, pad, iova }`, see `replay_debug.h`. Debug builds only, off by default (module parameter) and `CAP_SYS_RAWIO`. Suggested: keep the normal DMA mapping, which also cleans the cache of new pages, and map the same pages a second time with `iommu_map_sgtable()` in the domain of the device. Check first that the range is page aligned, ends below 4 GiB, and that nothing is mapped there (`iommu_iova_to_phys()`). `npu_gem_iova()` returns the chosen address from then on, and `npu_gem_unmap()` removes it before the pages go.
-2. **Automatic addresses out of the way.** The DMA layer does not know about the second mapping, and hands out addresses from the top of the same 4 GiB. In debug mode, limit the DMA mask (for example to 31 bits if all recorded addresses are above 2 GiB; the check prints them).
-3. **`flags` of LOAD and SUBMIT**, only if the recording has values other than zero. The driver refuses them now; the stock driver copies them into the command header. `npucap-check` prints them.
+The network contains NPU addresses, and there is no public description of where. So the buffers must be where they were. The driver parameter `debug_map_at=N` (24 to 31, off by default, cannot be changed while the driver is loaded, taints the kernel) allows two things to root (`CAP_SYS_RAWIO`). They are described in [`qcom_npu_debug.h`](../../qcom_npu_debug.h) and are not part of the user interface.
+
+1. **`DRM_IOCTL_QCOM_NPU_DEBUG_MAP_AT`** `{ handle, pad, iova }` maps the pages of a buffer a second time, at the chosen address. LOAD, SUBMIT and BO_INFO use that address from then on. The first mapping stays.
+2. **`flags` of LOAD and SUBMIT** go into the command header, as the stock driver does it. `npucap-check` prints the recorded ones.
+
+With the parameter the driver's own addresses are below 2^N, and only addresses from 2^N to 4 GiB can be chosen, so the two never collide. **Limit:** all recorded addresses must be at 16 MiB or above, and the driver's own addresses for the same buffers must fit below 2^N. `npucap-check` says if that is so. How this works: [docs/npu.md](../../../docs/npu.md), "Buffers at chosen addresses".
 
 Not needed: priority and perf mode (the stock driver keeps them for itself), the statistics buffer, offsets.
 
