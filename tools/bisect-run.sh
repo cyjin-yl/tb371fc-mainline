@@ -32,7 +32,12 @@ git bisect log > /dev/null 2>&1 || { git bisect start $BAD $GOOD >> $L 2>&1; }
 while :; do
   n=bs-$(git rev-parse --short=12 HEAD)
   log "step $n"
-  if ! build $n; then log "$n build failed: skip"; git bisect skip >> $L 2>&1; continue; fi
+  if ! build $n; then
+    # a broken build environment (image gone, disk full, lock) is not the commit's
+    # fault: skipping would drain the bisect, so stop unless the error is in the source
+    if grep -qE 'image not known|No space left|Error: |cannot open .*lock' $M/step-$n.out $M/build-$n.log 2>/dev/null; then
+      log "$n build failed in the environment: stopping (see step-$n.out)"; exit 3; fi
+    log "$n build failed: skip"; git bisect skip >> $L 2>&1; continue; fi
   r=$(judge $n)
   case "$r" in
     good|bad|skip) out=$(git bisect $r 2>&1); echo "$out" >> $L ;;

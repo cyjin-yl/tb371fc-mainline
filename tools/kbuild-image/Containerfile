@@ -1,0 +1,12 @@
+# Kernel build image for mlbuild.sh (tag localhost/tb-kbuild:trixie).
+# Rebuilt 2026-12-22 after the build user's podman storage was reset and the pinned
+# image (fe52f762…, from TB371FC-6.12 scripts/research/build/Containerfile) was lost.
+# The cross toolchain, binutils and ccache wrapper live in the mounted /work, so this
+# image only supplies host tools; ccache is added for /work/cache-wrapper.
+# docker.io refused anonymous pulls that day, so the base comes from the ECR mirror.
+FROM public.ecr.aws/docker/library/debian:trixie-slim
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates make gcc g++ bc bison flex libssl-dev libelf-dev dwarves cpio rsync kmod \
+    device-tree-compiler python3 xz-utils zstd file ccache perl && apt-get clean
+WORKDIR /work
