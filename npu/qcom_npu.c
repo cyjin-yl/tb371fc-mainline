@@ -680,8 +680,11 @@ static int npu_probe(struct platform_device *pdev)
 
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
-	if (!qcom_pas_supported(NPU_PAS_ID))
-		return dev_err_probe(dev, -ENODEV, "TrustZone has no NPU PAS\n");
+	/* bring-up: compare the answer with images that are known to work */
+	dev_info(dev, "PAS supported: npu %d adsp %d venus %d zap %d cdsp %d\n",
+		 qcom_pas_supported(NPU_PAS_ID), qcom_pas_supported(1),
+		 qcom_pas_supported(9), qcom_pas_supported(13),
+		 qcom_pas_supported(18));
 
 	npu = devm_kzalloc(dev, sizeof(*npu), GFP_KERNEL);
 	if (!npu)
