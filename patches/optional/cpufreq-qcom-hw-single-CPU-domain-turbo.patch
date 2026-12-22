@@ -1,0 +1,63 @@
+From 98eb5f2e40ec2996cbb314696070206b8c09fd47 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 23:35:50 +0000
+Subject: [PATCH 4/4] cpufreq: qcom-hw: do not treat single-CPU domains' top
+ rate as boost
+
+A lookup table row with core count 1 may be used while one core of the
+domain is active. In a domain with one CPU that is always true, but the
+driver marks the row as a boost frequency. With boost enabled schedutil
+still never asks for it: capacity_freq_ref is taken from cpuinfo.max_freq
+at policy creation, without boost, and utilisation is capped at capacity.
+
+List the row as a normal frequency in domains with one CPU.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/cpufreq/qcom-cpufreq-hw.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/cpufreq/qcom-cpufreq-hw.c b/drivers/cpufreq/qcom-cpufreq-hw.c
+index 060a460..ef6a352 100644
+--- a/drivers/cpufreq/qcom-cpufreq-hw.c
++++ b/drivers/cpufreq/qcom-cpufreq-hw.c
+@@ -212,6 +212,9 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 	int ret;
+ 	struct qcom_cpufreq_data *drv_data = policy->driver_data;
+ 	const struct qcom_cpufreq_soc_data *soc_data = qcom_cpufreq.soc_data;
++	/* "One active core only" always holds in a domain with one CPU */
++	bool single_cpu = cpumask_weight(policy->cpus) == 1;
++	bool turbo;
+ 
+ 	table = kzalloc_objs(*table, soc_data->lut_max_entries + 1);
+ 	if (!table)
+@@ -244,6 +247,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 		src = FIELD_GET(LUT_SRC, data);
+ 		lval = FIELD_GET(LUT_L_VAL, data);
+ 		core_count = FIELD_GET(LUT_CORE_COUNT, data);
++		turbo = core_count == LUT_TURBO_IND && !single_cpu;
+ 
+ 		data = readl_relaxed(drv_data->base + soc_data->reg_volt_lut +
+ 				      i * soc_data->lut_row_size);
+@@ -254,7 +258,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 		else
+ 			freq = cpu_hw_rate / 1000;
+ 
+-		if (freq != prev_freq && core_count != LUT_TURBO_IND) {
++		if (freq != prev_freq && !turbo) {
+ 			if (!qcom_cpufreq_update_opp(cpu_dev, freq, volt)) {
+ 				table[i].frequency = freq;
+ 				dev_dbg(cpu_dev, "index=%d freq=%d, core_count %d\n", i,
+@@ -264,7 +268,7 @@ static int qcom_cpufreq_hw_read_lut(struct device *cpu_dev,
+ 				table[i].frequency = CPUFREQ_ENTRY_INVALID;
+ 			}
+ 
+-		} else if (core_count == LUT_TURBO_IND) {
++		} else if (turbo) {
+ 			table[i].frequency = CPUFREQ_ENTRY_INVALID;
+ 		}
+ 
+-- 
+2.43.0
+
