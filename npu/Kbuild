@@ -1,1 +1,2 @@
 obj-m := qcom_npu.o npu-overlay-test.o
+qcom_npu-y := npu_drv.o npu_fw.o npu_gem.o npu_job.o
