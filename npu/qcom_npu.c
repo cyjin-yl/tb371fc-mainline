@@ -11,6 +11,7 @@
  *   npu/power  1/0: power the block without starting firmware
  *   npu/boot   1/0: start or stop the firmware
  *   npu/ping   write: send a loopback command and wait for the reply
+ *   npu/props  ask the firmware for its version and capabilities
  *   npu/state  registers and queue indices
  */
 #include <linux/bitfield.h>
@@ -66,11 +67,14 @@
 #define APSS_IPC_INTERRUPT_1		0x10
 #define   APSS_IPC_NPU			BIT(6)
 
+/* TCSR: power state of the NPU's CPC (the DSP core's power controller) */
+#define   NPU_CPC_PWR_ON			BIT(0)
+
 /* HFI queues */
 #define IPC_TCM_OFFSET			0x18000
 #define QTBL_VERSION			0x87654321
 #define QHDR_TYPE			0x01010000
-#define NPU_IPC_BUF_WORDS		128
+#define NPU_IPC_BUF_WORDS		1024
 
 enum { Q_CMD_HIGH, Q_APPS_EXEC, Q_DSP_EXEC, Q_APPS_RSP, Q_DSP_RSP, Q_LOG, Q_NUM };
 
@@ -88,16 +92,21 @@ struct npu_qhdr {
 
 #define IPC_CMD_LOOPBACK		0x00000008
 #define IPC_CMD_NOTIFY_PWR		0x0000000b
+#define IPC_CMD_GET_PROPERTY		0x0000000d
 #define IPC_MSG_LOOPBACK_DONE		0x00010005
+#define IPC_MSG_GET_PROPERTY_DONE	0x00010009
+#define NPU_PROP_WORDS			8
 #define PWR_PRE_NOTIFY			1
 #define PWR_POST_NOTIFY			2
-#define PWRLEVEL_MINSVS			0
+#define PWRLEVEL_LOWSVS			1	/* lowest level in the downstream DT */
 #define PWRLEVEL_OFF			0xffffffff
 
 struct npu_cmd {
 	u32 size, type, trans_id, flags;
-	u32 arg[2];
+	u32 arg[3 + NPU_PROP_WORDS];
 };
+
+#define NPU_CMD_SIZE(args)	(offsetof(struct npu_cmd, arg) + (args) * sizeof(u32))
 
 struct npu_clk {
 	const char *name;
@@ -124,7 +133,7 @@ enum { IRQ_IPC, IRQ_GENERAL, IRQ_ERROR, IRQ_WDOG, IRQ_NUM };
 
 struct qcom_npu {
 	struct device *dev;
-	void __iomem *tcm, *core, *cc, *apss;
+	void __iomem *tcm, *core, *cc, *apss, *cpc;
 	phys_addr_t tcm_phys;
 	struct clk_bulk_data clks[ARRAY_SIZE(npu_clks)];
 	struct reset_control_bulk_data resets[3];
@@ -140,34 +149,10 @@ struct qcom_npu {
 	bool powered, booted, dead;
 	u32 trans_id;
 	struct completion msg, rsc_down;
+	u32 rx[NPU_IPC_BUF_WORDS];
 };
 
 /* ---- power ---- */
-
-/*
- * Bring-up: PLL0, PLL1 and the clock ramp controller lose their settings when
- * the firmware is stopped. Read these only while the GDSC is on: reading the
- * whole clock controller block with the NPU off hung the SoC.
- */
-static void npu_dump_plls(struct qcom_npu *npu, const char *when)
-{
-	static const u16 offs[] = { 0x0, 0x400 };
-	int i;
-
-	dev_info(npu->dev, "%s:\n", when);
-	for (i = 0; i < ARRAY_SIZE(offs); i++) {
-		u32 r[16];
-		int j;
-
-		for (j = 0; j < ARRAY_SIZE(r); j++)
-			r[j] = readl(npu->cc + offs[i] + j * 4);
-		print_hex_dump(KERN_INFO, i ? "npu pll1 " : "npu pll0 ",
-			       DUMP_PREFIX_OFFSET, 32, 4, r, sizeof(r), false);
-	}
-	dev_info(npu->dev, "crc %08x %08x %08x %08x\n",
-		 readl(npu->cc + 0x11a0), readl(npu->cc + 0x11a4),
-		 readl(npu->cc + 0x11b0), readl(npu->cc + 0x11b4));
-}
 
 static int npu_power_on(struct qcom_npu *npu)
 {
@@ -196,8 +181,6 @@ static int npu_power_on(struct qcom_npu *npu)
 		if (ret)
 			goto err_pds;
 	}
-
-	npu_dump_plls(npu, "GDSC on");
 
 	ret = reset_control_bulk_deassert(ARRAY_SIZE(npu->resets), npu->resets);
 	if (ret)
@@ -335,8 +318,9 @@ static int npu_send(struct qcom_npu *npu, int q, struct npu_cmd *cmd)
 }
 
 /* Returns the number of words, 0 if the queue is empty */
-static int npu_recv(struct qcom_npu *npu, int q, u32 *buf)
+static int npu_recv(struct qcom_npu *npu, int q)
 {
+	u32 *buf = npu->rx;
 	void __iomem *data = npu->tcm + IPC_TCM_OFFSET + npu_q_start(q);
 	u32 size = npu_q_size[q];
 	u32 rd = qhdr_read(npu, q, read_idx);
@@ -347,12 +331,21 @@ static int npu_recv(struct qcom_npu *npu, int q, u32 *buf)
 		return -EIO;
 	if (rd == wr) {
 		qhdr_write(npu, q, rx_req, 1);
-		return 0;
+		/* a reply queued before rx_req was visible raises no interrupt */
+		wr = qhdr_read(npu, q, write_idx);
+		if (rd == wr)
+			return 0;
+		if (wr >= size || !IS_ALIGNED(wr, 4))
+			return -EIO;
 	}
 
 	len = readl(data + rd);
-	if (!len || !IS_ALIGNED(len, 4) || len > NPU_IPC_BUF_WORDS * 4)
+	if (len < 5 * sizeof(u32) || !IS_ALIGNED(len, 4) ||
+	    len > sizeof(npu->rx) || len > (wr + size - rd) % size) {
+		dev_err(npu->dev, "queue %d: bad message length %u\n", q, len);
+		WRITE_ONCE(npu->dead, true);
 		return -EIO;
+	}
 	for (i = 0; i < len / 4; i++) {
 		buf[i] = readl(data + rd);
 		rd = (rd + 4) % size;
@@ -399,19 +392,28 @@ static irqreturn_t npu_error_irq(int irq, void *data)
 	struct qcom_npu *npu = data;
 	u32 sts = readl(npu->cc + NPU_CC_ERROR_IRQ_STATUS);
 
+	if (!sts)
+		return IRQ_NONE;
 	writel(sts, npu->cc + NPU_CC_ERROR_IRQ_CLEAR);
 	dev_err_ratelimited(npu->dev, "error interrupt, status %#x\n", sts);
-	npu->dead = true;
+	WRITE_ONCE(npu->dead, true);
+	complete(&npu->msg);
+	complete(&npu->rsc_down);
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t npu_wdog_irq(int irq, void *data)
 {
 	struct qcom_npu *npu = data;
+	u32 sts = readl(npu->cc + NPU_CC_WDOG_BITE_IRQ_STATUS);
 
-	dev_err_ratelimited(npu->dev, "firmware watchdog bite, status %#x\n",
-			    readl(npu->cc + NPU_CC_WDOG_BITE_IRQ_STATUS));
-	npu->dead = true;
+	/* an edge from the last power off may be replayed when we enable it */
+	if (!sts)
+		return IRQ_NONE;
+	dev_err_ratelimited(npu->dev, "firmware watchdog bite, status %#x\n", sts);
+	WRITE_ONCE(npu->dead, true);
+	complete(&npu->msg);
+	complete(&npu->rsc_down);
 	return IRQ_HANDLED;
 }
 
@@ -448,7 +450,7 @@ static void npu_irqs_off(struct qcom_npu *npu)
 static int npu_notify_power(struct qcom_npu *npu, u32 level, u32 when)
 {
 	struct npu_cmd cmd = {
-		.size = sizeof(cmd),
+		.size = NPU_CMD_SIZE(2),
 		.type = IPC_CMD_NOTIFY_PWR,
 		.arg = { level, when },
 	};
@@ -465,7 +467,7 @@ static int npu_notify_power(struct qcom_npu *npu, u32 level, u32 when)
 		return ret;
 	ret = readl_poll_timeout(npu->core + NPU_FW_CTRL_STATUS, val,
 				 (val & (FW_PWR_NOTIFY_DONE | FW_PWR_NOTIFY_ERR)) ||
-				 npu->dead, 10000, 5000000);
+				 READ_ONCE(npu->dead), 10000, 5000000);
 	if (ret)
 		return ret;
 	return val & FW_PWR_NOTIFY_DONE && !(val & FW_PWR_NOTIFY_ERR) ? 0 : -EIO;
@@ -490,16 +492,23 @@ static void npu_pas_stop(struct qcom_npu *npu)
 
 static void npu_stop(struct qcom_npu *npu)
 {
+	u32 val;
 	int ret;
 
 	if (!npu->booted)
 		return;
 
-	if (!npu->dead) {
+	if (!READ_ONCE(npu->dead)) {
 		reinit_completion(&npu->rsc_down);
 		ret = npu_notify_power(npu, PWRLEVEL_OFF, PWR_PRE_NOTIFY);
 		if (!ret && !wait_for_completion_timeout(&npu->rsc_down, 5 * HZ))
 			ret = -ETIMEDOUT;
+		/* the interrupt is only the request, wait for the power off */
+		if (!ret)
+			ret = readl_poll_timeout(npu->cpc, val,
+						 !(val & NPU_CPC_PWR_ON) ||
+						 READ_ONCE(npu->dead),
+						 10000, 5000000);
 		if (ret)
 			dev_warn(npu->dev, "firmware did not shut down: %d\n", ret);
 	}
@@ -562,7 +571,7 @@ static int npu_boot(struct qcom_npu *npu)
 	dev_info(npu->dev, "firmware ready after %lld ms, status %#x\n",
 		 ktime_ms_delta(ktime_get(), start), val);
 
-	ret = npu_notify_power(npu, PWRLEVEL_MINSVS, PWR_POST_NOTIFY);
+	ret = npu_notify_power(npu, PWRLEVEL_LOWSVS, PWR_POST_NOTIFY);
 	if (ret) {
 		dev_err(npu->dev, "power level not acknowledged: %d\n", ret);
 		npu_stop(npu);
@@ -580,39 +589,54 @@ out_fw:
 	return ret;
 }
 
-static int npu_ping(struct qcom_npu *npu)
+/*
+ * Send a command and wait for its reply, which is left in npu->rx. Returns the
+ * number of words. Other messages are only logged.
+ */
+static int npu_exec(struct qcom_npu *npu, struct npu_cmd *cmd, u32 reply)
 {
-	struct npu_cmd cmd = {
-		.size = 5 * sizeof(u32),
-		.type = IPC_CMD_LOOPBACK,
-		.arg = { 0x0a5a5a5a },
-	};
-	u32 buf[NPU_IPC_BUF_WORDS];
-	unsigned long end = jiffies + 2 * HZ;
+	unsigned long end = jiffies + 5 * HZ;
 	int ret;
 
 	if (!npu->booted)
 		return -ENODEV;
 
 	reinit_completion(&npu->msg);
-	ret = npu_send(npu, Q_APPS_EXEC, &cmd);
+	if (READ_ONCE(npu->dead))
+		return -EIO;
+	ret = npu_send(npu, Q_APPS_EXEC, cmd);
 	if (ret)
 		return ret;
 
-	while (time_before(jiffies, end)) {
-		bool irq = wait_for_completion_timeout(&npu->msg, HZ / 10);
-
-		while ((ret = npu_recv(npu, Q_APPS_RSP, buf)) > 0) {
-			dev_info(npu->dev, "message %#x status %#x id %u words %d%s\n",
-				 buf[1], buf[2], buf[3], ret, irq ? "" : " (no interrupt)");
-			if (ret >= 6 && buf[1] == IPC_MSG_LOOPBACK_DONE &&
-			    buf[3] == cmd.trans_id)
-				return buf[5] == cmd.arg[0] ? 0 : -EIO;
+	do {
+		wait_for_completion_timeout(&npu->msg, HZ / 10);
+		while ((ret = npu_recv(npu, Q_APPS_RSP)) > 0) {
+			if (npu->rx[1] == reply && npu->rx[3] == cmd->trans_id)
+				return ret;
+			dev_info(npu->dev, "message %#x status %#x id %u, %d words\n",
+				 npu->rx[1], npu->rx[2], npu->rx[3], ret);
 		}
 		if (ret < 0)
 			return ret;
-	}
+		if (READ_ONCE(npu->dead))
+			return -EIO;
+	} while (time_before(jiffies, end));
+
 	return -ETIMEDOUT;
+}
+
+static int npu_ping(struct qcom_npu *npu)
+{
+	struct npu_cmd cmd = {
+		.size = NPU_CMD_SIZE(1),
+		.type = IPC_CMD_LOOPBACK,
+		.arg = { 0x0a5a5a5a },
+	};
+	int ret = npu_exec(npu, &cmd, IPC_MSG_LOOPBACK_DONE);
+
+	if (ret < 0)
+		return ret;
+	return ret >= 6 && !npu->rx[2] && npu->rx[5] == cmd.arg[0] ? 0 : -EIO;
 }
 
 /* ---- debugfs ---- */
@@ -663,6 +687,38 @@ static int npu_ping_set(void *data, u64 val)
 	return npu_ping(npu);
 }
 DEFINE_DEBUGFS_ATTRIBUTE(npu_ping_fops, NULL, npu_ping_set, "%llu\n");
+
+static int npu_props_show(struct seq_file *s, void *unused)
+{
+	static const struct { u32 id; const char *name; } props[] = {
+		{ 0x1003, "PERF_MODE_MAX" }, { 0x1004, "DRV_VERSION" },
+		{ 0x1005, "HARDWARE_VERSION" }, { 0x1000, "FW_VERSION" },
+	};
+	struct qcom_npu *npu = s->private;
+	int i, j, ret;
+
+	guard(mutex)(&npu->lock);
+	for (i = 0; i < ARRAY_SIZE(props); i++) {
+		struct npu_cmd cmd = {
+			.size = NPU_CMD_SIZE(3 + NPU_PROP_WORDS),
+			.type = IPC_CMD_GET_PROPERTY,
+			.arg = { props[i].id, NPU_PROP_WORDS },
+		};
+
+		ret = npu_exec(npu, &cmd, IPC_MSG_GET_PROPERTY_DONE);
+		seq_printf(s, "%#x %-17s", props[i].id, props[i].name);
+		if (ret < 0) {
+			seq_printf(s, "error %d\n", ret);
+			continue;
+		}
+		seq_printf(s, "status %#x:", npu->rx[2]);
+		for (j = 5; j < ret; j++)
+			seq_printf(s, " %08x", npu->rx[j]);
+		seq_putc(s, '\n');
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(npu_props);
 
 static int npu_state_show(struct seq_file *s, void *unused)
 {
@@ -753,7 +809,10 @@ static int npu_probe(struct platform_device *pdev)
 	npu->cc = res ? devm_ioremap(dev, res->start, resource_size(res)) : NULL;
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "apss");
 	npu->apss = res ? devm_ioremap(dev, res->start, resource_size(res)) : NULL;
-	if (!npu->cc || !npu->apss)
+	/* one register inside the TCSR block that the hwspinlock driver claims */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cpc");
+	npu->cpc = res ? devm_ioremap(dev, res->start, resource_size(res)) : NULL;
+	if (!npu->cc || !npu->apss || !npu->cpc)
 		return dev_err_probe(dev, -EINVAL, "missing registers\n");
 
 	ret = of_property_read_string(dev->of_node, "firmware-name", &npu->fw_name);
@@ -818,6 +877,7 @@ static int npu_probe(struct platform_device *pdev)
 	debugfs_create_file_unsafe("power", 0600, npu->debugfs, npu, &npu_power_fops);
 	debugfs_create_file_unsafe("boot", 0600, npu->debugfs, npu, &npu_boot_fops);
 	debugfs_create_file_unsafe("ping", 0200, npu->debugfs, npu, &npu_ping_fops);
+	debugfs_create_file("props", 0400, npu->debugfs, npu, &npu_props_fops);
 	debugfs_create_file("state", 0400, npu->debugfs, npu, &npu_state_fops);
 	dev_info(dev, "ready, firmware not started\n");
 	return 0;
@@ -833,6 +893,26 @@ static void npu_remove(struct platform_device *pdev)
 	npu_power_off(npu);
 }
 
+/*
+ * genpd switches the GDSC off in the noirq phase whatever our reference count
+ * is. Until the driver can stop and restart the firmware around suspend, refuse
+ * to suspend while the block is powered.
+ */
+static int npu_suspend(struct device *dev)
+{
+	struct qcom_npu *npu = dev_get_drvdata(dev);
+
+	guard(mutex)(&npu->lock);
+	return npu->powered ? -EBUSY : 0;
+}
+
+static int npu_resume(struct device *dev)
+{
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(npu_pm_ops, npu_suspend, npu_resume);
+
 static const struct of_device_id npu_of_match[] = {
 	{ .compatible = "qcom,sm8250-npu" },
 	{ }
@@ -846,6 +926,7 @@ static struct platform_driver npu_driver = {
 	.driver = {
 		.name = "qcom-npu",
 		.of_match_table = npu_of_match,
+		.pm = pm_sleep_ptr(&npu_pm_ops),
 	},
 };
 module_platform_driver(npu_driver);
