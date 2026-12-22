@@ -1,0 +1,128 @@
+From 6776eea34c8c50874e45889273a10c019408330e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:18:51 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250: Add the NPU and enable it on
+ TB371FC
+
+Describe the NPU with the resources that were used for the tests on
+hardware. The values come from the downstream kona device tree.
+
+Apply this together with the driver only: an enabled node without a
+driver keeps sync_state of the interconnects and power domains it uses
+from running, so their boot votes would stay.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   |  5 ++
+ arch/arm64/boot/dts/qcom/sm8250.dtsi          | 71 +++++++++++++++++++
+ 2 files changed, 76 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index f9d2430..58bde32 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -840,6 +840,11 @@
+ 	status = "okay";
+ };
+ 
++&npu {
++	firmware-name = "qcom/sm8250/lenovo/tb371fc/npu.mdt";
++	status = "okay";
++};
++
+ &pcie1 {
+ 	wake-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
+ };
+diff --git a/arch/arm64/boot/dts/qcom/sm8250.dtsi b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+index 8196f80..ac793b3 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -9,6 +9,7 @@
+ #include <dt-bindings/clock/qcom,gcc-sm8250.h>
+ #include <dt-bindings/clock/qcom,gpucc-sm8250.h>
+ #include <dt-bindings/clock/qcom,rpmh.h>
++#include <dt-bindings/clock/qcom,sm8250-npucc.h>
+ #include <dt-bindings/dma/qcom-gpi.h>
+ #include <dt-bindings/firmware/qcom,scm.h>
+ #include <dt-bindings/gpio/gpio.h>
+@@ -4173,6 +4174,76 @@
+ 			qcom,bcm-voters = <&apps_bcm_voter>;
+ 		};
+ 
++		npu: npu@9900000 {
++			compatible = "qcom,sm8250-npu";
++			reg = <0 0x09900000 0 0x20000>,
++			      <0 0x099f0000 0 0x10000>,
++			      <0 0x09980000 0 0x10000>,
++			      <0 0x17c00000 0 0x1000>,
++			      <0 0x01f7700c 0 0x4>;
++			reg-names = "tcm", "core", "cc", "apss", "cpc";
++			interrupts = <GIC_SPI 368 IRQ_TYPE_EDGE_RISING>,
++				     <GIC_SPI 365 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 364 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 366 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "ipc", "general", "error", "wdog";
++			iommus = <&apps_smmu 0x1081 0x400>, <&apps_smmu 0x1082 0x400>,
++				 <&apps_smmu 0x10a1 0x400>, <&apps_smmu 0x10a2 0x400>,
++				 <&apps_smmu 0x10c1 0x400>, <&apps_smmu 0x10c2 0x400>;
++			clocks = <&npucc NPU_CC_XO_CLK_SRC>,
++				 <&npucc NPU_CC_CORE_CLK>,
++				 <&npucc NPU_CC_CAL_HM0_CLK>,
++				 <&npucc NPU_CC_CAL_HM1_CLK>,
++				 <&npucc NPU_CC_CAL_HM0_CDC_CLK>,
++				 <&npucc NPU_CC_CAL_HM1_CDC_CLK>,
++				 <&npucc NPU_CC_NOC_AXI_CLK>,
++				 <&npucc NPU_CC_NOC_AHB_CLK>,
++				 <&npucc NPU_CC_NOC_DMA_CLK>,
++				 <&npucc NPU_CC_LLM_CLK>,
++				 <&npucc NPU_CC_LLM_XO_CLK>,
++				 <&npucc NPU_CC_LLM_TEMP_CLK>,
++				 <&npucc NPU_CC_LLM_CURR_CLK>,
++				 <&npucc NPU_CC_DL_LLM_CLK>,
++				 <&npucc NPU_CC_ISENSE_CLK>,
++				 <&npucc NPU_CC_DPM_CLK>,
++				 <&npucc NPU_CC_DPM_XO_CLK>,
++				 <&npucc NPU_CC_DL_DPM_CLK>,
++				 <&npucc NPU_CC_RSC_XO_CLK>,
++				 <&npucc NPU_CC_DPM_TEMP_CLK>,
++				 <&npucc NPU_CC_CAL_HM0_DPM_IP_CLK>,
++				 <&npucc NPU_CC_CAL_HM1_DPM_IP_CLK>,
++				 <&npucc NPU_CC_S2P_CLK>,
++				 <&npucc NPU_CC_BWMON_CLK>,
++				 <&npucc NPU_CC_CAL_HM0_PERF_CNT_CLK>,
++				 <&npucc NPU_CC_CAL_HM1_PERF_CNT_CLK>,
++				 <&npucc NPU_CC_BTO_CORE_CLK>,
++				 <&npucc NPU_DSP_CORE_CLK_SRC>;
++			clock-names = "xo", "core", "cal_hm0", "cal_hm1",
++				      "cal_hm0_cdc", "cal_hm1_cdc",
++				      "axi", "ahb", "dma", "llm", "llm_xo",
++				      "llm_temp", "llm_curr", "dl_llm",
++				      "isense", "dpm", "dpm_xo", "dl_dpm",
++				      "rsc_xo", "dpm_temp",
++				      "cal_hm0_dpm_ip", "cal_hm1_dpm_ip",
++				      "s2p", "bwmon", "cal_hm0_perf_cnt",
++				      "cal_hm1_perf_cnt", "bto_core",
++				      "dsp_core";
++			resets = <&npucc NPU_CC_DPM_TEMP_CLK_ARES>,
++				 <&npucc NPU_CC_LLM_TEMP_CLK_ARES>,
++				 <&npucc NPU_CC_LLM_CURR_CLK_ARES>;
++			reset-names = "dpm_temp", "llm_temp", "llm_curr";
++			power-domains = <&rpmhpd RPMHPD_CX>,
++					<&npucc NPU_CORE_GDSC>;
++			power-domain-names = "cx", "core";
++			interconnects = <&compute_noc MASTER_NPU 0 &mc_virt SLAVE_EBI_CH0 0>,
++					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_NPU_CFG 0>;
++			interconnect-names = "npu-mem", "cpu-cfg";
++			qcom,qmp = <&aoss_qmp>;
++			memory-region = <&npu_mem>;
++
++			status = "disabled";
++		};
++
+ 		npucc: clock-controller@9980000 {
+ 			compatible = "qcom,sm8250-npucc";
+ 			reg = <0 0x09980000 0 0x10000>,
+-- 
+2.43.0
+
