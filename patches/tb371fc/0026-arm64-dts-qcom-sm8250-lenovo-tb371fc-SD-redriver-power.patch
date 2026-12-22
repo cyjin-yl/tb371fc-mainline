@@ -1,0 +1,76 @@
+From 2541c45d239598034e700693ad7ddd0394cdf3c5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:20:09 +0000
+Subject: [PATCH 1/2] arm64: dts: qcom: sm8250-lenovo-tb371fc: power the SD
+ redriver with the card
+
+The microSD slot is behind a BayHub BH201 redriver whose power enable is
+TLMM GPIO 75. The board DT hogs that line high for good, while the card
+itself is switched off and on again: mmc_sd_suspend() always ends in
+mmc_power_off(), and sdhci-msm then really disables L9C (vmmc) and L6C
+(vqmmc). After system suspend the card therefore starts over at 3 V and
+400 kHz behind a redriver that was never reset since the last 1.8 V SDR104
+session. The re-initialisation fails and the card, with the root file
+system on it, is removed:
+
+  mmc0: error -84 doing runtime resume
+  mmc0: card aaaa removed
+
+The first initialisation after boot works, as the redriver has not been in
+1.8 V mode since it was powered up. Host runtime PM works too, because it
+only gates clocks and leaves the card powered.
+
+The vendor's own sdhci-msm code (posted to linux-mmc in 2022) lowers
+this GPIO on every BUS_OFF, raises it on every BUS_ON and waits 100 ms.
+Do likewise: drop the hog and hand the line to sdhci-msm, which already
+switches an optional "redriver-power" GPIO with the bus power. The wait is
+the generic post-power-on-delay-ms. The core applies it twice per power-up,
+so a card power-up now takes 200 ms instead of 20 ms.
+
+With this the card survived 8 of 8 s2idle cycles with the root file
+system on it. That the redriver keeps its mode while powered is inferred;
+there is no public datasheet. Unlike the vendor code, the wait comes after
+the card supplies are on, not before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts     | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 58bde32..f7b90d9 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1039,12 +1039,12 @@
+ 		bias-pull-up;
+ 	};
+ 
+-	/* SD card redriver/level-shifter power */
+-	sd-pwr-hog {
+-		gpio-hog;
+-		gpios = <75 GPIO_ACTIVE_HIGH>;
+-		output-high;
+-		line-name = "sd-pwr";
++	/* Power enable of the SD redriver, switched with the card by &sdhc_2 */
++	sd_redriver_default: sd-redriver-default-state {
++		pins = "gpio75";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-disable;
+ 	};
+ 
+ 	cam_mclk0_default: cam-mclk0-default-state {
+@@ -1456,8 +1456,11 @@
+ 	cd-gpios = <&tlmm 14 GPIO_ACTIVE_HIGH>;
+ 	no-mmc;
+ 	no-sdio;
+-	pinctrl-0 = <&sd_cd_default>;
++	/* The redriver needs 100 ms after power-on */
++	post-power-on-delay-ms = <100>;
++	pinctrl-0 = <&sd_cd_default>, <&sd_redriver_default>;
+ 	pinctrl-names = "default";
++	redriver-power-gpios = <&tlmm 75 GPIO_ACTIVE_HIGH>;
+ 	vmmc-supply = <&vreg_l9c_2p7>;
+ 	vqmmc-supply = <&vreg_l6c_2p9>;
+ 	status = "okay";

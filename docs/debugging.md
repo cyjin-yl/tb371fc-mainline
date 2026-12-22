@@ -48,7 +48,7 @@ Mistakes and traps from December 2026, so they are not repeated:
 - **The serial root shell is interactive, so `cp` is `cp -i`.** A script `cp` over an existing file waits on an "overwrite?" prompt and the step fails silently. In commands sent through `tb.py sh`, write `command cp -f`, and print the command's output when a step fails.
 - **Know the root filesystem before trimming a config.** The card root is btrfs (`PARTLABEL=fedora-root`), not the exFAT/ext4 loop image the init also supports. A trimmed bisect kernel without btrfs sat in the ramdisk's "alive" loop.
 - **A config change costs what it touches.** ccache falls back to preprocessor mode when `autoconf.h` changes, so a one-symbol change (btrfs back on) rebuilt in about 3 min. A broad trim changes many files' preprocessed output and rebuilds almost everything (about 25 min). Settle the trim before the first build.
-- **Vendor patches may be inert.** The series' SD patches (redriver GPIO, 150 MHz) do nothing with the current DTB. Check the DT for the property a patch reads before carrying the patch into a bisect.
+- **Vendor patches may be inert.** The series' SD patches (redriver GPIO, 150 MHz) did nothing for a long time, because the DTB did not set their properties; the redriver GPIO turned out to be the fix for suspend (patch 0026). Check the DT for the property a patch reads before carrying the patch into a bisect.
 - **Long git operations over ssh get killed by the command timeout** and leave `index.lock`/"initializing" worktrees behind. Run checkouts in the background (`setsid nohup`).
 - **Reboot from Fedora with sysrq** (`sync; echo b > /proc/sysrq-trigger`), not `systemctl reboot`: shutdown can hang. It also works from the ramdisk shell when the root never mounted.
 - **adb and serial output carry device identifiers.** Mask them (`sed -E 's/[A-Z0-9]{8,}/<serial>/g'`) before they reach a log or a document.
@@ -228,11 +228,26 @@ What has been ruled out so far: camera, audio, GPU, temperature, power-delivery 
 
 **Next: ml12n.** The ml12m image with `msm.dpu_use_virtual_planes=0`. It was accepted (no "unknown parameter"), and the DRM state shows the fixed mapping `plane-0 → sspp_0`.
 
-**A separate defect: the SD card does not survive system suspend (2026-12-20).** In the first ml12n boot the tablet entered s2idle at 220 s (from the greeter). On resume:
+**A separate defect, fixed on 2026-12-23 with patch 0026: the SD card did not survive system suspend (2026-12-20).** In the first ml12n boot the tablet entered s2idle at 220 s (from the greeter). On resume:
 - **Touch.** `nvt_pm_resume` failed (-1).
 - **The SD card.** `mmc0: error -84 doing runtime resume`, then `card aaaa removed`. The root btrfs lost its device, and the system went black and unresponsive.
 
-So re-initialising the SD card after suspend fails with a CRC/tuning error. Until that is fixed, hang tests mask `sleep.target` and `suspend.target` on the card (debug only).
+So re-initialising the SD card after suspend fails with a CRC/tuning error. Until the fix, hang tests masked `sleep.target` and `suspend.target` on the card (debug only).
+
+Cause found by static analysis (2026-12-23): the BayHub BH201 SD redriver between the SoC and the slot has its power enable on GPIO 75, and our DT held it high for good (`sd-pwr-hog`).
+
+- System suspend always ends in `mmc_power_off()`: L9C and L6C go off, so the card starts again at 3 V and 400 kHz. The redriver was never reset and probably still is in its 1.8 V SDR104 mode.
+- The first init after boot meets a fresh redriver, so it works. Host runtime PM only gates clocks and never cuts card power, so that it works all day says nothing about this path.
+- BayHub's own driver lowers this GPIO on every bus power off, raises it on every power on and waits 100 ms. Patch 0026 does the same with the `redriver-power-gpios` support that was already in the driver but not used by the DT.
+- Other candidates before the test: SDHC2 registers lost in a CX collapse (about 10 %; downstream restores them, mainline does not), supply timing (8 %), pads or CDR (7 %).
+- `nvt_pm_resume failed (-1)` has a separate cause: msm turns the panel on only in `.complete`, after every `.resume`, so the in-cell touch chip is still in reset. Patch 0027 leaves the restart to the panel follower.
+
+Result with image `sd1` (0026 and 0027), `tools/sd-suspend-test.sh` and one `systemctl suspend`:
+
+- 8 of 8 suspends slept the full time (6 of 12 s, one of 60 s, one of about 20 s), and after each one the root on the card was read uncached and written, or used normally. No `-84`, no card removal, no btrfs error.
+- `failed to resume: error -1` is gone; the touch firmware loads when the panel comes back. **Not checked: a finger on the screen after a resume.**
+- The RTC alarm wakes the tablet from s2idle. Wi-Fi is back after 10 to 30 s, the relay after up to 2 minutes, so a short silence after a resume is not a hang.
+- **What this does not prove:** the old behaviour was not measured again on the same day as a control, and how the redriver behaves inside is still inferred. Sleeps of hours and the power use while asleep are not tested.
 
 **Virtual planes cannot be turned off on this panel (ml12n, 2026-12-19).** With `msm.dpu_use_virtual_planes=0`, every gnome-shell page flip failed with `drmModeAtomicCommit: E2BIG`, and the session stayed black. The panel is 2944 pixels wide, beyond one layer mixer (2560), so the CRTC uses two mixers. A full-screen plane then needs one pipe per half. The fixed mapping can only do that with parallel multirect on one SSPP, which the buffers in use do not allow, so the commit fails. Virtual planes give each half its own SSPP.
 

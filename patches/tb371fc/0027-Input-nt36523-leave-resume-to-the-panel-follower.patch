@@ -1,0 +1,46 @@
+From 735815641f68eda629535940f9f50878d94bd6f3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:20:09 +0000
+Subject: [PATCH 2/2] Input: nt36523: leave the restart after suspend to the
+ panel follower
+
+After system suspend the kernel logs
+
+  nvt_pm_resume: PM: failed to resume: error -1
+
+msm turns the panel off in its .prepare callback and on again in
+.complete, so all .resume callbacks run with the panel off. The panel
+driver then holds the display reset and has released vddio. The touch
+controller is part of the same chip and cannot answer, so the firmware
+download in nvt_pm_resume() fails after its retries.
+
+The panel follower callback restarts the controller when the panel is
+powered again. Do nothing in nvt_pm_resume() in that case.
+
+This is independent of the SD card failure seen in the same resumes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 8a28a54..bb8da72 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -2369,6 +2369,14 @@ static int nvt_pm_resume(struct device *dev)
+ 	ts->dev_pm_suspend = false;
+ 	complete(&ts->dev_pm_suspend_completion);
+ 
++	/*
++	 * The display driver turns the panel on in its .complete callback,
++	 * after every .resume. Until then the in-cell controller is in reset;
++	 * nvt_panel_prepared() restarts it.
++	 */
++	if (ts->is_panel_follower)
++		return 0;
++
+ 	return nvt_ts_resume(dev);
+ }
+ 

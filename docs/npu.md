@@ -11,7 +11,7 @@ Firmware stays on the device: it is read from the tablet's `modem`/`firmware_mnt
 |---|---|---|
 | NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Probes on the tablet (2026-12-23, 7.3.10, image `clean4`)**: loaded by hand, no hang, all clocks registered, and the GDSC shows as off. PLL rates read back as 600 (PLL0), 1500 (PLL1) and 300 MHz (Q6SS). Since then the GDSC and all clocks have been switched on too, see "State on the tablet". | [`patches/npu/`](../patches/npu/) 0001–0003 |
 | Firmware start (PAS 23) | **works** with the first bring-up driver; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
-| DRM accel driver: buffers, networks, jobs, recovery, power management | written, builds, passes against a simulated firmware. **Not run on the tablet yet** | `npu/`, see "The driver" |
+| DRM accel driver: buffers, networks, jobs, recovery, power management | works on the tablet (2026-12-23). No real network has run | `npu/`, see "The driver" |
 
 Notes on `npucc` (details in the patch commit messages):
 - Per-clock `vdd_cx` voting is dropped. The controller sits on CX through `power-domains`/`required-opps`. CX levels per NPU power level belong in the consumer's OPP table.
@@ -126,7 +126,7 @@ How it behaves:
 - After a timeout, a watchdog bite or an error interrupt the firmware is stopped completely, all networks are lost, and waiting jobs fail. The next use starts it again.
 - System suspend waits for the running job and stops the firmware. Networks are lost; load them again. If one was loaded, the firmware is stopped completely and the next start is a cold one, because it is not known if it would remember the network. The downstream driver never stops the firmware with a network loaded.
 
-Who may open the node: the file mode is the only access control, and whoever may open it can load networks nobody has checked, crash the firmware and keep the only client slot. Give it to one group. The kernel creates the node with mode 0600, but systemd's default rules are believed to give accel nodes to `render`, often with 0666 (not checked on the tablet). A udev rule, for example `/etc/udev/rules.d/71-npu.rules`, with a group `npu` made by `groupadd -r npu`:
+Who may open the node: the file mode is the only access control, and whoever may open it can load networks nobody has checked, crash the firmware and keep the only client slot. Give it to one group. The kernel creates the node with mode 0600, but systemd's default rules give accel nodes to `render` with mode 0666 (seen in Fedora on the tablet). A udev rule, for example `/etc/udev/rules.d/71-npu.rules`, with a group `npu` made by `groupadd -r npu`:
 
 ```
 SUBSYSTEM=="accel", KERNEL=="accel*", DRIVERS=="qcom-npu", GROUP="npu", MODE="0660", TAG-="uaccess"
@@ -145,13 +145,36 @@ debugfs, `/sys/kernel/debug/npu/`: `boot`, `ping`, `props`, `state` as before, `
 
 Checked: `W=1`, sparse and checkpatch. The driver code also ran in a virtual machine with KASAN and lockdep, with the registers, clocks, TrustZone and firmware replaced by a simulation. That covers the locking, error paths, job order, suspend and unload. It says nothing about the hardware: the simulated firmware behaves as we think the real one does, and there was no SMMU.
 
+Results on the tablet (2026-12-23 06:06–06:08, image `npu1`: 7.3.10 with `DRM_ACCEL=y`, the NPU node and `qcom_npu.ko` in the ramdisk):
+
+| Step | Result |
+| --- | --- |
+| Boot with the NPU node, drivers not autoloaded | desktop, Wi-Fi, services normal, no new kernel errors |
+| `modprobe npucc-sm8250`, `modprobe qcom_npu` | `/dev/accel/accel0` appears, firmware stays off, IOMMU group type `DMA` |
+| Node mode | systemd's default is `0666 root:render`. Set to `0660 root:render` with a udev rule |
+| `npu-test` | 0 failed: buffers up to 16 MiB contiguous below 4 GiB behind the real SMMU, dma-buf export and import, a buffer from the system heap, all argument checks |
+| Cold start (`force_cold`) | 7 of 7, 56 to 67 ms, ping ok, properties as before |
+| **Warm start** | 22 of 22, 7 to 11 ms (average 8 ms, cold average 62 ms), ping ok |
+| Recovery (`inject_timeout`) | the ping times out, the driver stops the firmware, the next ping restarts it cold and works |
+| `npu-test -f` | 0 failed; user space starts the firmware, it powers off by itself when idle |
+| `rmmod` and load again | the node goes and comes back, cold start and ping ok |
+| Firmware from `/usr/lib/firmware/qcom/sm8250/lenovo/tb371fc/` | ok, no firmware path setting needed |
+
+Also run: the invalid network (`npu-test -L`, 06:09). The firmware **accepted** it (status 0), the unload worked and property reads and a ping still answered. So a successful load does not prove that a network is valid; a wrong one may only fail when it is executed. The test does not execute it.
+
+Autoload (06:11): after a restart `npucc_sm8250` and `qcom_npu` load by themselves at about 8 s, the node has mode 0660 `root:render`, the firmware loads from `/usr/lib/firmware` (cold start 80 ms) and answers a ping.
+
+Suspend (06:38, image `sd1`): `systemctl suspend` with `boot` at 1. The firmware was stopped, and after the resume it started warm (9 ms) and answered. Also ok after seven suspends with the NPU off.
+
+Not run on the tablet: suspend with a network loaded, a crash or watchdog bite of the firmware, executing an invalid network, and any real network.
+
 Test plan for the tablet, in this order; look at `dmesg` and `state` after each step:
 1. `ls -l /dev/accel/accel0` and `getfacl`: only the group chosen above has access. Then `npu-test`: buffers and argument checks. Does not start the firmware.
 2. `force_cold` on: `echo 1 > boot`, `ping`, `props`, then `echo 0 > boot`, `echo 1 > boot`, `ping`. `dmesg` must say `cold start` both times. This is the path that is known to work.
 3. `force_cold` off: `echo 0 > boot`, `echo 1 > boot`, `ping`. **First test of the warm stop and start.**
 4. `inject_timeout`, then `ping` twice: the first fails, the second must work. Then `echo 0 > boot`, else the next step cannot see the firmware stop.
 5. `npu-test -f`, wait two seconds: `state` must say `loaded`, powered 0.
-6. System suspend and resume, idle and with `boot` at 1.
+6. System suspend and resume, idle and with `boot` at 1. Needs the SD card fix (patch 0026) when the root is on the card.
 7. Last, because it can crash the firmware: `npu-test -L` loads an invalid network.
 
 Not known: what a successful load, run or unload looks like, the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
