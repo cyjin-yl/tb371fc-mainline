@@ -241,3 +241,4 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - Before the first boot of that image: `/etc/modprobe.d/tb-npucc.conf` on the tablet still blocks autoload of npucc. Keep it for the first boot, load by hand, and remove it only after that works.
   - To debug the NPU after a boot: `npusetup.sh`, `npuload.sh`, then `/sys/kernel/debug/npu/{boot,ping,props,state}`; steps and expected values are in [npu.md](npu.md). These scripts apply the test overlay, which must not be used on an image that has the node.
   - Rollback: flash `clean4` (sha256 `168ff6e7…77c48d0`) to `recovery_a`.
+- **05:50 (12-23)** QEMU #255, #256 and #257 are merged. The user asked for: the NPU image as soon as the driver has passed review, then XNU first light from the boot menu (kexec from the card, no flash; runbook in UniXNU PR #171), then Metal on the Adreno 650, starting with one compute job on the QEMU model.
