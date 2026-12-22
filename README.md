@@ -12,7 +12,7 @@ Swapping the microSD card swaps the systems on offer, like a game cartridge. The
 |---|---|
 | **Card** `tb371fc-linux/entries/*.conf` | The systems the card offers, one file each |
 | **Card** `tb371fc-linux/images/*.img` | Any Android boot or recovery image, offered as is, with no entry file needed (like Ventoy's ISOs) |
-| **Card** `tb371fc-linux/bootmenu.once` | A one-shot choice (an entry id, or `image:REL` for an image with no entry). Read and deleted at the next boot; used by test automation |
+| **Card** `tb371fc-linux/bootmenu.once` | A one-shot choice (an entry id, or `image:REL` for an image with no entry; the id of a file in `images/` is its name). Read and deleted at the next boot; used by test automation |
 | **Tablet** the 4 KiB before the last in `recovery_a` (the last is AVB's footer) | Settings: default entry, timeout, theme, time-zone offset |
 | **Tablet** initramfs `/stock-recovery` | The stock recovery image and the device tree stock Android booted with, bundled at pack time |
 
@@ -59,6 +59,20 @@ Copy a `boot.img` or `recovery.img` into `tb371fc-linux/images/`. The menu lists
    - else the image's DTBs: the v2 section plus any appended ones. Of these, it picks the one whose `qcom,msm-id` (then `qcom,board-id`) matches the running tree, as ABL would, and gives it the running tree's `/memory`, the RAM map ABL measured;
    - else the running tree.
 4. Command line: the image's own, the entry's `options`, then what the bootloader appended to ours (`androidboot.*`, the panel choice). The switches that would turn a recovery boot into a normal one (`skip_initramfs`, `androidboot.force_normal_boot=`) are dropped.
+
+Every start with kexec, from `images/` or from a `linux` entry, ends the same way (`handover` in `src/kexec.rs`), so that a failure ends by itself and leaves a trace:
+
+- The menu gives the panel back to the kernel console. The last lines stay readable: the addresses, each CPU that stops, `Bye!`.
+- `/dev/watchdog0` is opened with 30 s and fed once. A driver that hangs in its shutdown then ends in a reset. Without this the kernel feeds the watchdog that the bootloader left running, for ever. The next kernel must take the watchdog over within these 30 s; `qcom_wdt` does.
+- `panic_on_oops` is set, so a crash on the way out reboots after 10 s (`panic=10`) and does not leave a shell on half a machine.
+- The CPU frequency governor is `performance`: on 6.12, CPU7 would not go offline with `schedutil`.
+- The addresses go to `tb371fc-linux/logs/last-kexec.txt`, and the card is made read-only before the jump.
+
+If the kernel refuses the jump, the watchdog, `panic_on_oops` and the card go back to what they were.
+
+**UniXNU images** (UniXNU-tb371fc, first light) are boot images too. The menu recognises their loader and keeps the place that it copies XNU to, and its RAM log, free. XNU draws on the bootloader's framebuffer. With msm loaded (the diagnostic shell, an installed system) the start is refused: msm turns the panel off on the way out.
+
+Tested on QEMU with Linux 7.3.10: the start with the keys and with `bootmenu.once`, a hang in `device_shutdown` (reset after 30 s; without the watchdog step none within 75 s) and an oops while the CPUs stop (reboot after 10 s). **Not yet run on the tablet**, and only `simple` is accepted as the framebuffer's name.
 
 **Recoveries built for this port** (a TWRP or an OrangeFox on our 6.12 kernel) are the target case. Such an image carries no DTB of its own and runs on the running tree, which is exactly its kernel's tree. Downstream vendor images (Lenovo's 4.19) are best effort: they also expect fixups ABL makes beyond `/memory`. The bundled stock recovery therefore uses the full tree captured on Android.
 

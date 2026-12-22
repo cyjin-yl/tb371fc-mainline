@@ -460,9 +460,9 @@ fn payload(a: &Action) -> io::Result<kexec::Payload> {
 }
 
 /// Carries out a choice that this binary performs, or prints it for /init.
-fn act(e: &Entry) -> io::Result<()> {
+fn act(e: &Entry, card: Option<&Path>) -> io::Result<()> {
     let out = match &e.action {
-        Action::Kexec { .. } | Action::BootImg { .. } => match payload(&e.action).and_then(|p| kexec::start(p, None)) {
+        Action::Kexec { .. } | Action::BootImg { .. } => match payload(&e.action).and_then(|p| kexec::start(p, card, None)) {
             Ok(()) => unreachable!("kexec returned"),
             Err(err) => format!("TB_ACTION=shell\nTB_ERROR={}\n", sh_quote(&format!("kexec {}: {err}", e.id))),
         },
@@ -506,7 +506,7 @@ fn menu(args: &[String]) -> io::Result<()> {
         });
         if let Some(i) = pick {
             show_starting(&mut Out::follow(None), &entries, &st, i);
-            return act(&entries[i]);
+            return act(&entries[i], card.as_deref());
         }
         eprintln!("tb-bootmenu: bootmenu.once names no entry: {once}");
     }
@@ -516,7 +516,7 @@ fn menu(args: &[String]) -> io::Result<()> {
     let mut settings: Option<usize> = None;
     let mut inputs = Inputs { files: Vec::new() };
     inputs.rescan();
-    let _gfx = Graphics::enter();
+    let gfx = Graphics::enter();
     let mut out = Out::follow(None);
     let ui = ui::Renderer::new();
     let mut left = (st.timeout > 0).then_some(st.timeout);
@@ -595,7 +595,12 @@ fn menu(args: &[String]) -> io::Result<()> {
     };
     show_starting(&mut out, &entries, &st, chosen);
     drop(out);
-    act(&entries[chosen])
+    if matches!(entries[chosen].action, Action::Kexec { .. } | Action::BootImg { .. }) {
+        // The console comes back: the kernel's last lines are all there is to see if the start fails.
+        drop(gfx);
+        return act(&entries[chosen], card.as_deref());
+    }
+    act(&entries[chosen], card.as_deref())
 }
 
 fn show_starting(out: &mut Option<Out>, entries: &[Entry], st: &State, i: usize) {
@@ -687,7 +692,7 @@ fn main() {
                         payload(&Action::Kexec { linux: PathBuf::from(&args[1]), initrd, dtb, options })
                     }
                 })
-                .and_then(|p| kexec::start(p, args.get(5).map(Path::new)))
+                .and_then(|p| kexec::start(p, None, args.get(5).map(Path::new)))
         }
         _ => Err(bad("usage: tb-bootmenu menu|reboot|poweroff|kexec ... (see source header)")),
     };
