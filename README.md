@@ -35,7 +35,7 @@ On top of that:
 |---|---|
 | [`KERNEL_BASE`](KERNEL_BASE) | The upstream tag the series applies to. |
 | [`patches/tb371fc/`](patches/tb371fc/) | The series: every TB371FC driver and change, then the board DT. Applies with `git am` to `KERNEL_BASE`. It needs nothing from the 6.12 repository. |
-| [`patches/npu/`](patches/npu/) | NPU clock controller and device tree node. The clock controller works on hardware; the node has only been compiled. Applied only with `NPU=1`. |
+| [`patches/npu/`](patches/npu/) | NPU clock controller and device tree node. Both work on hardware. Applied only with `NPU=1`. |
 | [`npu/`](npu/) | The NPU driver, out of tree until it is complete. |
 | [`configs/tb371fc_defconfig`](configs/tb371fc_defconfig) | Kernel configuration (`savedefconfig` form). Only the Qualcomm platform is enabled. |
 | [`configs/cmdline.txt`](configs/cmdline.txt) | Kernel command line built into the boot image. |
@@ -72,5 +72,5 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **Build**: the first full build with the trimmed config is running.
 - **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: a check of the camera colours by eye ([docs/debugging.md](docs/debugging.md)), the NPU ([docs/npu.md](docs/npu.md)).
 - **2026-12-22**: the series moved to 7.3.10. **The hangs under memory load are solved**: 7.3.4–7.3.9 gave the ADSP memory that Linux was still using, and 7.3.10 carries the upstream fix. It passed the reproducer 6 of 6 times ([the cause](docs/hang-testing.md#the-cause)).
-- **2026-12-23**: 3 A charging. The NPU firmware starts, answers and stops repeatedly ([docs/npu.md](docs/npu.md)). Current state, next step and how to debug: the end of [docs/hang-handoff.md](docs/hang-handoff.md).
+- **2026-12-23**: 3 A charging. The NPU driver works, no network has run yet ([docs/npu.md](docs/npu.md)). Suspend works, with the root on the SD card too ([docs/debugging.md](docs/debugging.md)). Current state, next step and how to debug: the end of [docs/hang-handoff.md](docs/hang-handoff.md).
 - **Next**: the devices still switched off, then graphics performance, in the order of [docs/next-steps.md](docs/next-steps.md).
