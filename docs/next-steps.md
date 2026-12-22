@@ -30,7 +30,7 @@ Measure first, on the desktop image, then change one thing at a time.
 
 The screen stayed dark, so nothing could be chosen. `/init` loaded msm under the menu for touch. That removes the bootloader's lit framebuffer about 0.2 s after the first frame, the panel is cured about 8 s later, and the countdown ran on in the dark. Unattended tests never showed it, because `bootmenu.once` skips the menu.
 
-- Fixed in `boot/init` (msm loads after the choice) and in `tb-bootmenu` (only visible seconds count): TB371FC-6.12 PR 177 (merged). **Not yet seen on the tablet.**
+- Fixed in `boot/init` (msm loads after the choice) and in `tb-bootmenu` (only visible seconds count): TB371FC-6.12 PR 177 (merged). **Seen working on the tablet on 2026-12-23:** the menu is lit and the volume keys move the selection.
 - The menu needs the volume and power keys for now. To bring touch back without a dark phase, msm has to take over the lit display, or the reason the first modeset leaves the panel black has to be fixed in the panel or DSI driver.
 
 ## QEMU
