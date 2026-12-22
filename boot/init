@@ -7,29 +7,8 @@ export PATH=/bin
 mkdir -p /proc /sys /dev /run /tmp /sys/kernel/config /sys/fs/pstore
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
-# r33 UFS discriminator: no clock gating, runtime PM held on, auto-hibern8 left enabled.
-
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mount -t tmpfs tmpfs /run
-hold_ufs() {
-	p=/sys/bus/platform/devices/1d84000.ufshc
-	i=0
-	while [ "$i" -lt 20 ]; do
-		if [ -w "$p/power/control" ] && [ -w "$p/clkgate_enable" ]; then
-			if printf '%s\n' on >"$p/power/control" && printf '%s\n' 0 >"$p/clkgate_enable" &&
-			   [ "$(cat "$p/power/control")" = on ] && [ "$(cat "$p/clkgate_enable")" = 0 ]; then
-				echo "TB371FC-R38B UFS HOLD VERIFIED power=on clkgate=0" >/dev/kmsg
-				return 0
-			fi
-		fi
-		i=$((i+1)); sleep 1
-	done
-	echo "TB371FC-R38B UFS HOLD FAILED, no write qualified" >/dev/kmsg
-	return 1
-}
-hold_ufs &
-
-
 # Visible proof that userspace runs: white band at the top of the panel.
 paint() { :; }
 : no paint
