@@ -251,3 +251,5 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
 - **06:09–06:11 (12-23)** The invalid network did not disturb the NPU, and after a restart the NPU drivers load by themselves. Details in [npu.md](npu.md). This closes the open "that boot has not happened yet" above.
   - When searching dmesg for `BUG`, match case (`grep -E 'BUG:|Unable to handle'`): with `-i` the word "debug" gives false hits.
   - Being worked on: the SD card after s2idle (static analysis first; keep the tablet out of suspend until then).
+- **06:25 (12-23)** SD card after s2idle: probable cause found without the tablet, see [debugging.md](debugging.md) ("A separate defect: the SD card does not survive system suspend"). Patches 0026 and 0027 are on branch `sd-resume`, image `sd1` is being built. Until it is tested: no suspend, no power key.
+  - Risk of `sd1`: if the switched GPIO 75 does not work, the card is missing at boot and Fedora does not start. Way back: hold the power key, start Android, write `recovery_a-before-tb371fc-sd1.img` (or `npu1`) back to `recovery_a`.

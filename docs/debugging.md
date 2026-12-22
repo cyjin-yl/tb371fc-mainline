@@ -234,6 +234,14 @@ What has been ruled out so far: camera, audio, GPU, temperature, power-delivery 
 
 So re-initialising the SD card after suspend fails with a CRC/tuning error. Until that is fixed, hang tests mask `sleep.target` and `suspend.target` on the card (debug only).
 
+Cause found by static analysis (2026-12-23, **inferred, about 70 %, fix not tested yet**): the BayHub BH201 SD redriver between the SoC and the slot has its power enable on GPIO 75, and our DT held it high for good (`sd-pwr-hog`).
+
+- System suspend always ends in `mmc_power_off()`: L9C and L6C go off, so the card starts again at 3 V and 400 kHz. The redriver was never reset and probably still is in its 1.8 V SDR104 mode.
+- The first init after boot meets a fresh redriver, so it works. Host runtime PM only gates clocks and never cuts card power, so that it works all day says nothing about this path.
+- BayHub's own driver lowers this GPIO on every bus power off, raises it on every power on and waits 100 ms. Patch 0026 does the same with the `redriver-power-gpios` support that was already in the driver but not used by the DT.
+- Other candidates: SDHC2 registers lost in a CX collapse (about 10 %; downstream restores them, mainline does not), supply timing (8 %), pads or CDR (7 %).
+- `nvt_pm_resume failed (-1)` has a separate cause: msm turns the panel on only in `.complete`, after every `.resume`, so the in-cell touch chip is still in reset. Patch 0027 leaves the restart to the panel follower.
+
 **Virtual planes cannot be turned off on this panel (ml12n, 2026-12-19).** With `msm.dpu_use_virtual_planes=0`, every gnome-shell page flip failed with `drmModeAtomicCommit: E2BIG`, and the session stayed black. The panel is 2944 pixels wide, beyond one layer mixer (2560), so the CRTC uses two mixers. A full-screen plane then needs one pipe per half. The fixed mapping can only do that with parallel multirect on one SSPP, which the buffers in use do not allow, so the commit fails. Virtual planes give each half its own SSPP.
 
 **What Android's SDE does (live DT, read-only):**
