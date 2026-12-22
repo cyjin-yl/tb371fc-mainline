@@ -176,3 +176,10 @@ To take over:
 
 - `desk-7310.sh` now follows the chain. When all six `s7310*` runs are good, it updates `repo/`, packs `s7310m` (7.3.10, all devices, the fixed boot menu from `mainline/bm2`), boots the desktop and saves a read-only hardware and performance probe to `probe-7310.out`. Log: `desk-7310.log`. After a host reboot, start it again the same way as `chain-7310.sh`.
 - `s7310m` stays in `recovery_a`, so the new menu can be tried by rebooting into recovery without a `bootmenu.once` file on the card.
+
+20:45 (12-22): **the cause is confirmed on the known-bad v7.3.9 kernel.** `st739-nomap` **good 4/4** and `st739-nofrpc` **good 4/4**. The same kernel and ramdisk without either change hangs in about 2 of 3 runs, so eight survivals in a row happen by luck about once in 6,500 tries. Both changes only keep Linux and the ADSP from sharing the remote heap.
+
+The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 objects a minute with idle CPUs, because the disk is slow and nearly full.
+- `~/tb371fc-fast/` on the workstation holds `linux/` (exported with `git archive` from branch `tb371fc-7.3.10`), `out/` and a new `ccache/`. `mainline/out` is now a link to that `out/`; the old directory is `out-hot-7310`.
+- `mlbuild.sh` mounts the exported source over `/ml/linux-7.3.9` (old script: `mlbuild.sh.pre-fast`). **A commit in `linux-7.3.9` reaches the build only after a new export**, and `SRC=` for other trees still works.
+- Start or resume the build with `fast-build.sh`; it writes `BUILD-OK` where `chain-7310.sh` waits for it.

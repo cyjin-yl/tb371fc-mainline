@@ -99,7 +99,7 @@ Notes for a bisect of the stable updates (`GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 bise
 
 ## The cause
 
-**Stable 7.3.4 to 7.3.9 give the ADSP memory that Linux is still using.** This is the explanation that fits the bisect range and the evidence. The device test that confirms it is in progress; results are in [hang-handoff.md](hang-handoff.md).
+**Stable 7.3.4 to 7.3.9 give the ADSP memory that Linux is still using.** Confirmed on 2026-12-22 on the known-bad 7.3.9 kernel, which hangs in about 2 of 3 runs: with the heap `no-map` in the DTB it survived 4 of 4, and with fastrpc blacklisted 4 of 4. The runs on 7.3.10 itself are in [hang-handoff.md](hang-handoff.md).
 
 1. `sm8250.dtsi` declared the ADSP remote heap (`adsp-rpc-remote-heap`, 8 MiB) as `reusable`. That makes it a CMA region: while no driver has allocated it, the page allocator lends its pages to ordinary movable allocations.
 2. Commit `827cf4797be` ("misc: fastrpc: Allocate entire reserved memory for Audio PD in probe", upstream `9e47ad9c562e`, first in **v7.3.4**) hands that whole region to the ADSP with `qcom_scm_assign_mem()` when fastrpc probes, and takes it away from Linux. It does not allocate it from CMA first.
