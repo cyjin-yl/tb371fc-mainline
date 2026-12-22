@@ -667,8 +667,9 @@ static int npu_probe(struct platform_device *pdev)
 		[IRQ_ERROR] = { "error", npu_error_irq },
 		[IRQ_WDOG] = { "wdog", npu_wdog_irq },
 	};
+	static const char * const pd_names[] = { "cx", "core" };
 	static const struct dev_pm_domain_attach_data pd_data = {
-		.pd_names = (const char *[]) { "cx", "core" },
+		.pd_names = pd_names,
 		.num_pd_names = 2,
 		.pd_flags = PD_FLAG_NO_DEV_LINK,
 	};
