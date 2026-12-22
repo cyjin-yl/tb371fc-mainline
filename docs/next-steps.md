@@ -30,13 +30,13 @@ Measure first, on the desktop image, then change one thing at a time.
 
 The screen stayed dark, so nothing could be chosen. `/init` loaded msm under the menu for touch. That removes the bootloader's lit framebuffer about 0.2 s after the first frame, the panel is cured about 8 s later, and the countdown ran on in the dark. Unattended tests never showed it, because `bootmenu.once` skips the menu.
 
-- Fixed in `boot/init` (msm loads after the choice) and in `tb-bootmenu` (only visible seconds count): TB371FC-6.12 PR 177. **Not yet seen on the tablet.**
+- Fixed in `boot/init` (msm loads after the choice) and in `tb-bootmenu` (only visible seconds count): TB371FC-6.12 PR 177 (merged). **Not yet seen on the tablet.**
 - The menu needs the volume and power keys for now. To bring touch back without a dark phase, msm has to take over the lit display, or the reason the first modeset leaves the panel black has to be fixed in the panel or DSI driver.
 
 ## QEMU
 
-Facts measured on the tablet go into the `qemu-tb371fc` model, so that kernel bugs show up there first. First candidate: memory given away with `qcom_scm_assign_mem()`. A model that only acknowledges the call hides the 7.3.4–7.3.9 hang.
+Facts measured on the tablet go into the `qemu-tb371fc` model, so that kernel bugs show up there first. Memory given away with `qcom_scm_assign_mem()` is done in PR 253 (option `scm-mem-assign-reference=on`, off by default): with it, the 7.3.4–7.3.9 heap bug shows up as an Oops in 3 of 3 runs, and the `no-map` heap is clean in 3 of 3. Next: accesses to the reserved GPIOs 28–31, which hang the tablet.
 
 ## UniXNU
 
-XNU on the tablet starts through kexec from this kernel, so it depends on a stable 7.3.10. The first goal on hardware is one line of XNU output on the screen. The loader has to get past the missing Image4 interface in QEMU first.
+XNU on the tablet starts through kexec from this kernel, so it depends on a stable 7.3.10. The first goal on hardware is one line of XNU output on the screen. In QEMU the loader is past the Image4 stop and waits for a root device (UniXNU-tb371fc PR 169, merged 2026-12-22). For the first try on the tablet, use the smaller image from before that change: it already writes to the panel in QEMU, and it is private.
