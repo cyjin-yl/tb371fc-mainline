@@ -76,7 +76,7 @@ Tried with the out-of-tree driver `npu/qcom_npu.c` and a run-time overlay, no ne
 | Power level message on the high priority queue | acknowledged (status `0x1806b`) |
 | Loopback command | 3 of 3 answered, reply data equal, by interrupt |
 | Firmware stop | works, GDSC goes off |
-| Second start without reloading the clock driver | **failed**: `npu_cc_pll0 failed to enable!` (-110). Cause measured (05:07): after the firmware stop, PLL0, PLL1 (L, calibration L, mode) and the four CRC registers read 0. Stopping the firmware resets the clock controller, and the driver wrote these settings only at probe. Power on/off without firmware keeps them. Fix being tested: `npucc-sm8250` configures a reset PLL again in its prepare step (the downstream driver does the same), and the NPU driver switches clocks and GDSC off *before* PAS shutdown, so that the shared RCGs save their settings while they are still valid. |
+| Second start without reloading the clock driver | **fixed**, 5 of 5 start/loopback/stop cycles (05:12, same RCG settings each time). Before: `npu_cc_pll0 failed to enable!` (-110). Cause measured (05:07): after the firmware stop, PLL0, PLL1 (L, calibration L, mode) and the four CRC registers read 0. Stopping the firmware resets the clock controller, and the driver wrote these settings only at probe. Power on/off without firmware keeps them. Fix: `npucc-sm8250` configures a reset PLL again in its prepare step (the downstream driver does the same), and the NPU driver switches clocks and GDSC off *before* PAS shutdown, so that the shared RCGs save their settings while they are still valid. |
 
 Lessons:
 - `qcom_scm_pas_supported()` returns 0 on this TrustZone for every image, also for the ADSP and CDSP that are running. Do not use it as a check.

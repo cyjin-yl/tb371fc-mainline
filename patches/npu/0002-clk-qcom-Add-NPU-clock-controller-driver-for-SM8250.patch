@@ -36,6 +36,10 @@ Changes from downstream:
   BCR 0x1130), instead of to CAL_HM0 as downstream does.
 - enable_safe_config becomes clk_rcg2_shared_ops, and HW_CLK_CTRL_MODE
   becomes hw_clk_ctrl.
+- The PLLs are configured again when they are prepared after a reset.
+  Stopping the NPU firmware through TrustZone clears the PLL and CRC
+  settings; without this the second start fails with "npu_cc_pll0 failed
+  to enable". Downstream does the same in its Lucid prepare.
 - The CRC register writes, which downstream did through the custom_reg
   PLL hooks, are done in clk_regs_configure.
 - NPU_CC_XO_CLK (CLK_IS_CRITICAL downstream) is enabled at probe and not
@@ -53,8 +57,8 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
  drivers/clk/qcom/Kconfig        |   11 +
  drivers/clk/qcom/Makefile       |    1 +
- drivers/clk/qcom/npucc-sm8250.c | 1189 +++++++++++++++++++++++++++++++
- 3 files changed, 1201 insertions(+)
+ drivers/clk/qcom/npucc-sm8250.c | 1232 +++++++++++++++++++++++++++++++
+ 3 files changed, 1244 insertions(+)
  create mode 100644 drivers/clk/qcom/npucc-sm8250.c
 
 diff --git a/drivers/clk/qcom/Kconfig b/drivers/clk/qcom/Kconfig
@@ -96,7 +100,7 @@ new file mode 100644
 index 000000000..a1bc25f33
 --- /dev/null
 +++ b/drivers/clk/qcom/npucc-sm8250.c
-@@ -0,0 +1,1189 @@
+@@ -0,0 +1,1232 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
@@ -105,6 +109,7 @@ index 000000000..a1bc25f33
 +#include <linux/clk.h>
 +#include <linux/clk-provider.h>
 +#include <linux/mod_devicetable.h>
++#include <linux/math64.h>
 +#include <linux/module.h>
 +#include <linux/platform_device.h>
 +#include <linux/pm_runtime.h>
@@ -147,6 +152,9 @@ index 000000000..a1bc25f33
 +#define NPU_CC_CRC_SID_FSM_CTRL_VAL	0x800000
 +#define NPU_CC_CRC_MND_CFG_VAL		0x15011
 +
++/* clk_alpha_pll_lucid_ops with npu_cc_pll_prepare(), filled in at probe */
++static struct clk_ops npu_cc_pll_ops;
++
 +static const struct pll_vco lucid_vco[] = {
 +	{ 249600000, 2000000000, 0 },
 +};
@@ -176,7 +184,7 @@ index 000000000..a1bc25f33
 +				.index = DT_BI_TCXO,
 +			},
 +			.num_parents = 1,
-+			.ops = &clk_alpha_pll_lucid_ops,
++			.ops = &npu_cc_pll_ops,
 +		},
 +	},
 +};
@@ -229,7 +237,7 @@ index 000000000..a1bc25f33
 +				.index = DT_BI_TCXO,
 +			},
 +			.num_parents = 1,
-+			.ops = &clk_alpha_pll_lucid_ops,
++			.ops = &npu_cc_pll_ops,
 +		},
 +	},
 +};
@@ -282,7 +290,7 @@ index 000000000..a1bc25f33
 +				.index = DT_BI_TCXO,
 +			},
 +			.num_parents = 1,
-+			.ops = &clk_alpha_pll_lucid_ops,
++			.ops = &npu_cc_pll_ops,
 +		},
 +	},
 +};
@@ -1114,6 +1122,42 @@ index 000000000..a1bc25f33
 +		     NPU_CC_CRC_SID_FSM_CTRL_VAL);
 +}
 +
++/*
++ * Stopping the NPU firmware resets the clock controller, including the PLL and
++ * CRC settings that are written at probe. The RCGs are restored by the shared
++ * ops, the PLLs have to be configured again. A PLL that has been reset is
++ * recognised by its calibration L value, which is never 0 once configured.
++ */
++static int npu_cc_pll_prepare(struct clk_hw *hw)
++{
++	struct clk_alpha_pll *pll = container_of(to_clk_regmap(hw), struct clk_alpha_pll, clkr);
++	struct regmap *regmap = pll->clkr.regmap;
++	unsigned long parent_rate;
++	struct alpha_pll_config config;
++	u32 cal_l, rem;
++	int ret;
++
++	ret = regmap_read(regmap, pll->offset + pll->regs[PLL_OFF_CAL_L_VAL], &cal_l);
++	if (ret)
++		return ret;
++
++	parent_rate = clk_hw_get_rate(clk_hw_get_parent(hw));
++	if (!cal_l && parent_rate) {
++		/* Same settings as at probe, but for the current rate */
++		config = *pll->config;
++		config.l = div_u64_rem(clk_hw_get_rate(hw), parent_rate, &rem);
++		config.alpha = DIV_ROUND_UP_ULL((u64)rem << 16, parent_rate);
++		clk_lucid_pll_configure(pll, regmap, &config);
++
++		if (pll != &npu_q6ss_pll) {
++			npu_cc_sm8250_regs_configure(NULL, regmap);
++			regmap_set_bits(regmap, npu_cc_sm8250_critical_cbcrs[0], BIT(0));
++		}
++	}
++
++	return clk_alpha_pll_lucid_ops.prepare(hw);
++}
++
 +static const struct qcom_cc_driver_data npu_cc_sm8250_driver_data = {
 +	.alpha_plls = npu_cc_sm8250_plls,
 +	.num_alpha_plls = ARRAY_SIZE(npu_cc_sm8250_plls),
@@ -1232,6 +1276,9 @@ index 000000000..a1bc25f33
 +	struct regmap *regmap;
 +	struct clk *iface;
 +	int ret;
++
++	npu_cc_pll_ops = clk_alpha_pll_lucid_ops;
++	npu_cc_pll_ops.prepare = npu_cc_pll_prepare;
 +
 +	ret = devm_pm_runtime_enable(dev);
 +	if (ret)
