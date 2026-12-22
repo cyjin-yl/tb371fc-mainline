@@ -144,6 +144,31 @@ struct qcom_npu {
 
 /* ---- power ---- */
 
+/*
+ * Bring-up: PLL0, PLL1 and the clock ramp controller lose their settings when
+ * the firmware is stopped. Read these only while the GDSC is on: reading the
+ * whole clock controller block with the NPU off hung the SoC.
+ */
+static void npu_dump_plls(struct qcom_npu *npu, const char *when)
+{
+	static const u16 offs[] = { 0x0, 0x400 };
+	int i;
+
+	dev_info(npu->dev, "%s:\n", when);
+	for (i = 0; i < ARRAY_SIZE(offs); i++) {
+		u32 r[16];
+		int j;
+
+		for (j = 0; j < ARRAY_SIZE(r); j++)
+			r[j] = readl(npu->cc + offs[i] + j * 4);
+		print_hex_dump(KERN_INFO, i ? "npu pll1 " : "npu pll0 ",
+			       DUMP_PREFIX_OFFSET, 32, 4, r, sizeof(r), false);
+	}
+	dev_info(npu->dev, "crc %08x %08x %08x %08x\n",
+		 readl(npu->cc + 0x11a0), readl(npu->cc + 0x11a4),
+		 readl(npu->cc + 0x11b0), readl(npu->cc + 0x11b4));
+}
+
 static int npu_power_on(struct qcom_npu *npu)
 {
 	int i, ret;
@@ -171,6 +196,8 @@ static int npu_power_on(struct qcom_npu *npu)
 		if (ret)
 			goto err_pds;
 	}
+
+	npu_dump_plls(npu, "GDSC on");
 
 	ret = reset_control_bulk_deassert(ARRAY_SIZE(npu->resets), npu->resets);
 	if (ret)
@@ -463,6 +490,7 @@ static void npu_stop(struct qcom_npu *npu)
 	ret = qcom_pas_shutdown(NPU_PAS_ID);
 	if (ret)
 		dev_err(npu->dev, "PAS shutdown failed: %d\n", ret);
+	npu_dump_plls(npu, "after PAS shutdown");
 	npu->booted = false;
 	npu_power_off(npu);
 }
