@@ -63,7 +63,7 @@ How it works:
 | `msm-bus` / `devfreq_devbw` votes | `icc_set_bw()` through the mainline sm8250 interconnect provider (`npu_noc` is already in the DT; check the exact path endpoints against the downstream `src-dst-ports`) |
 | `msm_dma_iommu_mapping` | `dma_buf_attach` + `dma_buf_map_attachment` against the NPU device's IOMMU domain |
 | IPCC bridge mailbox | mainline `qcom-ipcc` mailbox client |
-| char device `/dev/msm_npu` | `drivers/accel/qcom_npu/` (DRM accel node `/dev/accel/accelN`). Keep the `msm_npu.h` ioctl semantics as driver-private ioctls, so that networks compiled for stock libnpu stay usable. |
+| char device `/dev/msm_npu` | `drivers/accel/qcom_npu/` (DRM accel node `/dev/accel/accelN`). New DRM-style ioctls, see "One interface for Linux and Android". The network format stays that of the firmware. |
 
 ## State on the tablet (2026-12-23, 7.3.10, image `clean4`)
 
@@ -95,6 +95,27 @@ Order of work:
 3. **IPC (loopback done):** the `GET_INFO`/properties round trip is next.
 4. **Buffer mapping and network load/exec**, then the thermal and power levels.
 
+## One interface for Linux and Android
+
+Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody who ports Android to this kernel can use the same driver.
+
+| Layer | Choice | Reason |
+|---|---|---|
+| Kernel | **DRM accel** (`/dev/accel/accelN`), GEM buffer handles, versioned DRM ioctls | The mainline subsystem for NPUs (`rocket`, `ethosu`, `ivpu`, `amdxdna`, `qaic`). It is plain kernel UAPI, so it is the same for glibc and bionic. |
+| Buffer sharing | **dma-buf** through PRIME import/export | Used by camera, video and GPU on both systems: no copies between them and the NPU |
+| Completion | **drm_syncobj / sync_file** | Android fences are sync_file descriptors, so no second mechanism is needed |
+| Application | a **LiteRT (TensorFlow Lite) external delegate**, one source, built for glibc and for the NDK | The delegate is a shared library with a C interface that the runtime loads. Mesa's Teflon works like this on Linux. |
+
+Rules that follow:
+- No Android-only kernel interface: no `/dev/msm_npu`, no ION handles, no vendor hooks. This replaces the earlier idea of keeping the `msm_npu.h` ioctls. If the stock `libnpu.so` is ever used, a user space shim translates its ioctls.
+- Do not build on NNAPI: Google deprecated it in Android 15 and points to LiteRT.
+- Android needs only integration on top: a `ueventd` rule for the node, SELinux labels and the firmware path.
+- The Hexagon CDSP is separate and already has a mainline interface (`fastrpc`). Qualcomm has posted an accel driver for it (`accel/qda`, v2 in August 2026); it was not found merged.
+
+Not checked: whether LiteRT on Android accepts a third-party NPU delegate in every app (its own NPU path uses vendor packages), and whether Teflon builds with the NDK. Neither changes the kernel interface.
+
+Sources: [accel/rocket](https://docs.kernel.org/accel/rocket/index.html), [Teflon](https://docs.mesa3d.org/teflon.html), [NNAPI migration](https://developer.android.com/ndk/guides/neuralnetworks/migration-guide), [accel/qda](https://lwn.net/Articles/1059949/).
+
 ## User space: the open part
 
 The firmware runs networks that the Qualcomm toolchain has already compiled: SNPE/QNN, whose x86 host tools emit the NPU binary. The on-device runtime `libnpu.so` is an Android (bionic) library.
@@ -103,4 +124,4 @@ On Linux the choices are:
 - (a) run the stock `libnpu.so` through a bionic loader (libhybris-style) on top of the new driver;
 - (b) write a small native runtime that submits networks already compiled on the host, through the same ioctls.
 
-Whichever is chosen, the driver's ioctl behaviour stays compatible with stock. Quantisation is done offline and does not depend on this choice.
+Option (a) needs a shim from the stock ioctls to the DRM ones. Quantisation is done offline and does not depend on this choice.
