@@ -691,8 +691,9 @@ DEFINE_DEBUGFS_ATTRIBUTE(npu_ping_fops, NULL, npu_ping_set, "%llu\n");
 static int npu_props_show(struct seq_file *s, void *unused)
 {
 	static const struct { u32 id; const char *name; } props[] = {
-		{ 0x1003, "PERF_MODE_MAX" }, { 0x1004, "DRV_VERSION" },
-		{ 0x1005, "HARDWARE_VERSION" }, { 0x1000, "FW_VERSION" },
+		{ 0x1003, "hw_version" }, { 0x1004, "fw_version" },
+		{ 0x1005, "fw_caps" }, { 0x1000, "dcvs_mode" },
+		{ 0x1001, "dcvs_mode_max" }, { 0x1002, "clk_gating_mode" },
 	};
 	struct qcom_npu *npu = s->private;
 	int i, j, ret;
