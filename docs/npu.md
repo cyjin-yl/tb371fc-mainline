@@ -202,6 +202,8 @@ Researched 2026-12-23 from public sources. Nothing in this section has been run 
 
 Trap: SNPE's "AIP" runtime drives the NPU from the compute DSP and may never touch `/dev/msm_npu` from the CPU. Stock kernel limits: no debugfs, no kprobes, no function tracer, only signed modules.
 
+Tools and the runbook for these steps: [`npu/tools/capture/`](../npu/tools/capture/README.md). Tested off the device only. The recorder without buffer contents takes the place of `strace` in step 3.
+
 **Second path: Qualcomm's current SDK (QAIRT).** It still lists SM8250 for AIP/HTA and has arm64 Android and arm64 glibc libraries, but no x86-64 HTA library, so networks are probably compiled on arm64. Its licence has to be accepted by the owner first. If its Linux libraries only need `/dev/msm_npu`, a user space shim to our driver could run them.
 
 Stop rule: if step 3 shows no ioctls and the SDK path fails, the NPU depends on Qualcomm material. Do not guess the format by sending random data to the firmware.

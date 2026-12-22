@@ -1,0 +1,94 @@
+# Recording one network from the stock NPU driver
+
+Tools for the plan in [docs/npu.md](../../../docs/npu.md), "Getting a compiled network": on the owner's own tablet, under stock Android with root, let the vendor's NNAPI service compile one tiny network that we wrote, and record what it passes to `/dev/msm_npu`. Then run the recording on Linux.
+
+Status: tested off the device only, against toy devices (see "Tests"). **Nothing here has run on the tablet.** What the vendor's service really does is not known.
+
+| File | What it does |
+|---|---|
+| `inventory.sh` | prints what the session needs to know. Read-only, no serials or identifiers. |
+| `nnprobe.c` | NNAPI client: device list, table of supported operations, one tiny quantised convolution on `qti-hta` only, compared with an integer reference (`conv_ref.h`) |
+| `npucap.c` | the recorder, an `LD_PRELOAD` library |
+| `npucap-run.c` | starts our copy of the service with the user, groups, capabilities and environment of the original |
+| `capture.sh` | runs the session and restores the service |
+| `npucap-check.c` | is the recording complete? What moved between two recordings? |
+| `npu-replay.c`, `replay_debug.h` | runs a recording on the Linux accel driver |
+
+`npu-replay` and the tests need `qcom_npu_accel.h` of the accel driver (branch `npu-drm`): set `UAPI=` to its directory until that is merged.
+
+## Session on the tablet
+
+Before: stock Android with root, battery above 50 %, all apps closed, aeroplane mode on (no other program should use the service meanwhile). Everything runs from the Termux home directory in a root shell. Do not put the tools on `/sdcard`, it is `noexec`.
+
+| Step | Command | Time |
+|---|---|---|
+| 1. Tools | copy this directory to the Termux home, then `make device CC=clang` | unknown, 4 small C files (a PC needs 1 s) |
+| 2. Inventory | `su`, then `sh inventory.sh > inventory.txt`; read it | unknown, seconds expected |
+| 3. Decide | go on if: `/dev/msm_npu` exists, the service is a 64-bit program, one service (else give its name), `Seccomp: 0` | reading time |
+| 4. Session | `sh capture.sh session` or `sh capture.sh session SERVICE` | the script itself needs 13 s, or 24 s if it falls back to trap mode (measured on a PC with a toy service, 10 s per try are a deliberate wait); the vendor's compile and start times come on top and are unknown. Hard limit 15 minutes, then the original service comes back. |
+| 5. Read the end | `PASS: complete recording`: go on. Otherwise see the table below. | reading time |
+| 6. Copy | the directory `/data/local/tmp/npucap-*`, to a private place. Not into git. | depends on the buffer sizes, limit 256 MiB per process |
+| 7. Clean up | delete that directory on the tablet, reboot | one reboot |
+
+What `session` does:
+1. Preflight: loads the recorder into a harmless vendor program (`/vendor/bin/sh`). Stops here if that fails.
+2. Stage 1, original service: device list, operation table, one run. Nothing has changed yet.
+3. Stage 2: `ctl.stop` for the service, our copy of it with the recorder, arguments only. Waits 10 s and stops if anybody else loads a network. Tries larger networks if the small one does not reach the NPU. Falls back to trap mode.
+4. Stage 3: recording `a` (inputs 1, 2, 1) and recording `b` (a second network first, so that the buffers move; inputs 1, 2), each in a fresh service.
+5. Stage 4: check, then `ctl.start` for the original service.
+
+| Message | Meaning |
+|---|---|
+| `the recorder does not load` | linker or root problem, see `pre/log`. Nothing was changed. |
+| `there is no qti-hta` | see the printed names; `DEVICE=name sh capture.sh session` |
+| `another program uses the NPU` | close it, repeat |
+| `our copy of the service does not offer qti-hta` | `hal.log`, and `logcat -d` for SELinux denials. The root shell's domain is probably not permissive. |
+| `ran without LOAD_V2 and EXECUTE_V2` | **stop rule of docs/npu.md.** With `buffers were mapped`: the compute DSP drives the NPU. Keep `inventory.txt` and `meta*/`. |
+| `FAIL: not enough for a replay` | `check.txt` says which part is missing |
+| shell or cable lost | the service comes back by itself; or `sh capture.sh restore DIRECTORY`; or reboot |
+
+## Why a preloaded library and not ptrace
+
+| | `LD_PRELOAD` (chosen) | ptrace |
+|---|---|---|
+| Buffer contents | own read-only mapping of the dma-buf, in the same process | The tracer cannot read them: ION maps with `VM_PFNMAP`, which `process_vm_readv` and `/proc/PID/mem` refuse. `pidfd_getfd` is newer than 4.19. It would have to inject system calls. |
+| Linker namespaces | The vendor namespace is isolated, but bionic skips that check for files on **tmpfs**, and adds preloaded libraries to every namespace. So the library goes on a private tmpfs. | not affected |
+| SELinux | `init` starts the service with a domain change. The kernel then sets `AT_SECURE` and bionic drops `LD_PRELOAD`. So `init` cannot start it for us; we start it from the root shell, whose domain does not change. No policy is loaded or changed, `setenforce` is not used. Needs a permissive root domain, as Magisk has. | attach needs the same root domain, and the service, still in its own domain, could not write our files |
+| Calls that do not go through libc | missed, therefore **trap mode**: a seccomp filter that traps the eight NPU ioctl numbers, wherever they come from | seen |
+| Test off the device | the same file under glibc and bionic: it uses no C library | arm64 only in a full VM |
+
+Two points come from reading the Android 13 sources of bionic and linkerconfig (`linker.cpp`: `TMPFS_MAGIC`, `is_ld_preload`; `vendordefault.cc`). The Android version of the tablet may differ; the preflight tests both facts there.
+
+Seccomp: a service started from a root shell has no filter from Android. Trap mode sets `no_new_privs` and adds one of ours, which only that process has.
+
+## What is recorded, and what is not
+
+- Only ioctls on the device number of `/dev/msm_npu`, and only the dma-bufs that go to `MAP_BUF`. Mappings of a dma-buf are noted only for those.
+- Contents only while the file `arm` exists, only of buffers mapped and networks loaded while it existed. `capture.sh` creates it for stage 3 only. **Limit:** if another app ran a network on the NPU in these seconds, its data would be in the recording. That is why apps are closed and stage 2 listens first; `npucap-check` prints every load, and a run without our input in it is suspicious.
+- The output is in a directory that only root and the service's user can read.
+- The recorder never changes a result. It costs time, and three things are different for the service: NPU calls are serialised, buffers stay allocated until `UNMAP_BUF`, and before a run the CPU cache of all NPU buffers is written back (`DMA_BUF_IOCTL_SYNC`), so that the invalidate after the run loses nothing.
+
+Format: `trace-PID.txt` has one record per line, `kind key=value`, hex. `load`/`lpatch` and `exec`/`epatch` are the ioctl structures, `mapbuf` gives buffer number, size and NPU address, `snap` says which `blob-PID-N.bin` holds a buffer before (`post=0`) and after (`post=1`) a call. Unchanged contents are not written again. `trace.h` reads it.
+
+## Replay on Linux
+
+`npu-replay DIR`. For each recorded run it opens the node anew, puts every buffer at its recorded NPU address with its recorded contents, loads the network, runs it and compares every byte. Before the run, each byte that the recorded run changed in an input or output buffer is set to the **complement** of its expected value. If the NPU writes nothing, all of them are wrong, whatever the expected data are. Differences in other buffers (scratch memory, counters) are reported and do not fail the run.
+
+### What the driver needs
+
+The network contains NPU addresses, and there is no public description of where. So the buffers must be where they were.
+
+1. **`DRM_IOCTL_QCOM_NPU_DEBUG_MAP_AT`** `{ handle, pad, iova }`, see `replay_debug.h`. Debug builds only, off by default (module parameter) and `CAP_SYS_RAWIO`. Suggested: keep the normal DMA mapping, which also cleans the cache of new pages, and map the same pages a second time with `iommu_map_sgtable()` in the domain of the device. Check first that the range is page aligned, ends below 4 GiB, and that nothing is mapped there (`iommu_iova_to_phys()`). `npu_gem_iova()` returns the chosen address from then on, and `npu_gem_unmap()` removes it before the pages go.
+2. **Automatic addresses out of the way.** The DMA layer does not know about the second mapping, and hands out addresses from the top of the same 4 GiB. In debug mode, limit the DMA mask (for example to 31 bits if all recorded addresses are above 2 GiB; the check prints them).
+3. **`flags` of LOAD and SUBMIT**, only if the recording has values other than zero. The driver refuses them now; the stock driver copies them into the command header. `npucap-check` prints them.
+
+Not needed: priority and perf mode (the stock driver keeps them for itself), the statistics buffer, offsets.
+
+## Tests
+
+`make check` or `test/run.sh`, as root, on a PC:
+```
+UAPI=.../npu ARM64_CC=aarch64-linux-gnu-gcc QEMU=qemu-aarch64-static test/run.sh
+test/vm.sh KERNEL_SOURCE KERNEL_BUILD WORKDIR
+```
+A toy service, a mock `libneuralnetworks.so` and a toy NPU with an invented network format stand for the vendor's parts. `run.sh` (6 tests) plays the devices in user space. `vm.sh` (3 tests) boots an arm64 kernel with a module that provides `/dev/msm_npu`, real dma-bufs and seccomp. They show that our parts fit together. They say nothing about the vendor's service, bionic, SELinux or the NPU.
