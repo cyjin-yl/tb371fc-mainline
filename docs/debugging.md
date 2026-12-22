@@ -910,3 +910,10 @@ The PM8150 RTC counts seconds since it was last reset, not since 1970, and stock
 
 - **Mainline fix (pending):** `rtc-pm8xxx` can read the offset from an nvmem cell (`nvmem-cells = <&rtc_offset>; nvmem-cell-names = "offset";`, as on the X13s). The cell must sit in a PMIC SDAM region that nothing else writes. That needs read-only SDAM dumps across Android and Linux boots to find a cell that never changes. Until a cell is proven unused, nothing writes to SDAM.
 - **Now:** the Fedora overlay's `tb-rtc-offset` keeps the offset in `/var/lib/tb371fc/rtc-offset`. It restores the clock right after rtc0 appears (before `time-set.target`), and saves the offset again once chrony is synchronised. It moves the clock forward only, never back. Other root filesystems get it through the overlay pin.
+
+## Do not read the whole QFPROM
+
+On 2026-12-23 at about 07:28 the tablet (image `sd1`) stopped answering during a command that dumped the raw fuse device (`od /sys/bus/nvmem/devices/qfprom*/nvmem`), and was in stock Android a few minutes later, as after a watchdog reset. The user saw the reboot. The likely cause is a fuse range that Linux may not read. This was not repeated and there is no log that proves it.
+
+- Read a single fuse through the driver that owns the cell. For the GPU speed bin, `available_frequencies` of the GPU already gives the answer: all levels up to 670 MHz are offered.
+- The same goes for `/dev/mem` and for debugfs register maps of blocks that may be off or protected.
