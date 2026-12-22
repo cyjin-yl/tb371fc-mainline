@@ -18,7 +18,7 @@
 #include <unistd.h>
 
 #include "../msm_npu_abi.h"
-#include "../replay_debug.h"
+#include "qcom_npu_debug.h"
 #include "qcom_npu_accel.h"
 #include "toy.h"
 

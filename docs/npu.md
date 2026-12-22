@@ -112,6 +112,7 @@ An out-of-tree DRM accel driver in `npu/`, one module `qcom_npu.ko`. The interfa
 | File | Content |
 |---|---|
 | `qcom_npu_accel.h` | the ioctls, for user space too |
+| `qcom_npu_debug.h` | one more ioctl for replays, off by default, not part of the interface |
 | `npu_drv.c` | DRM device, `GET_PARAM`, power management, debugfs, probe |
 | `npu_fw.c` | power, queues, interrupts, firmware start, stop and recovery |
 | `npu_gem.c` | buffers |
@@ -143,7 +144,7 @@ subsystem accel
 
 debugfs, `/sys/kernel/debug/npu/`: `boot`, `ping`, `props`, `state` as before, `force_cold` (every start goes through TrustZone) and `inject_timeout` (ignore the next reply).
 
-Checked: `W=1`, sparse and checkpatch. The driver code also ran in a virtual machine with KASAN and lockdep, with the registers, clocks, TrustZone and firmware replaced by a simulation. That covers the locking, error paths, job order, suspend and unload. It says nothing about the hardware: the simulated firmware behaves as we think the real one does, and there was no SMMU.
+Checked: `W=1`, sparse and checkpatch. The driver code also ran in a virtual machine with KASAN and lockdep, with the registers, clocks, TrustZone and firmware replaced by a simulation. That covers the locking, error paths, job order, suspend and unload. It says nothing about the hardware: the simulated firmware behaves as we think the real one does, and there was no SMMU. For "Buffers at chosen addresses" the simulation got an IOMMU: the kernel's own DMA API, address allocator and page table code, with a simulated TLB; only `arm-smmu` itself is missing.
 
 Results on the tablet (2026-12-23 06:06–06:08, image `npu1`: 7.3.10 with `DRM_ACCEL=y`, the NPU node and `qcom_npu.ko` in the ramdisk):
 
@@ -180,6 +181,30 @@ Test plan for the tablet, in this order; look at `dmesg` and `state` after each 
 Not known: what a successful load, run or unload looks like, the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
 
 The overlay can be removed with the accel node or an exported dma-buf still open: the driver unmaps all buffers first. This was only tried in the simulation, so close them first on the tablet.
+
+### Buffers at chosen addresses
+
+Only for replaying a recorded network ([`tools/capture`](../npu/tools/capture/README.md)). Off by default. `modprobe qcom_npu debug_map_at=N` turns it on for root (`CAP_SYS_RAWIO`) and taints the kernel. Not yet tried on the tablet.
+
+| Question | Answer, from the sources of 7.3.10 |
+|---|---|
+| May a driver call `iommu_map()` in the domain of the DMA API? | Yes. The check is `__IOMMU_DOMAIN_PAGING`, which `IOMMU_DOMAIN_DMA` has. `ipa_mem.c`, for a block of the same SoC family behind the same kind of SMMU, does it. The domain cannot be replaced while a driver is bound. |
+| Can the DMA API hand out an address that is in use this way? | No. `iommu_dma_alloc_iova()` never goes above the DMA mask, neither from the tree nor from its cache of freed addresses. With `debug_map_at=N` the mask is N bits, and chosen addresses start at 2^N. The NPU does not share the domain: no other device in `sm8250.dtsi` has overlapping stream IDs. The driver also checks each automatic address, so a mistake here gives an error and not a collision. |
+| Why not reserve the range in the allocator? | `reserve_iova()` needs the `iova_domain`, which is private to `dma-iommu.c`. `dma_iova_try_alloc()` takes no address. |
+| Why not look for a mapping with `iommu_iova_to_phys()`? | If the SMMU has address translation operations, the SMMU driver uses them and prints two error lines for every page that is free. The driver compares with its own list of buffers, which is complete. The page table code would refuse to map over an entry anyway. |
+| Same attributes? | Yes. The DMA API uses read, write and, for a coherent device only, `IOMMU_CACHE`. The driver does the same. The NPU node has no `dma-coherent`, so both mappings are non-cacheable, as the write-combined CPU mapping. The CPU cache was cleaned when the first mapping was made. |
+
+Lifetime: the chosen address belongs to the buffer and goes in one place, together with the first mapping and before the pages: when the buffer is freed, when the node is closed or its client dies, and when the device goes. Networks and jobs hold their buffers. `iommu_unmap()` flushes the TLB before it returns. The first address stays valid, so moving a buffer does not disturb a network or job that has it already. Recovery and suspend do not touch mappings: the page tables are in memory, only the networks are lost.
+
+Tested in the simulation with KASAN and lockdep: all errors, free, unload, close and kill during a job, crash, timeout, runtime and system suspend, driver and device removal, failures in the middle of a mapping, four threads that place and free buffers next to running jobs, and `npu-replay` with a recording of the toy network of the capture tests. Not one page stayed mapped and no stale TLB entry was used.
+
+On the tablet, before a replay: `modprobe qcom_npu debug_map_at=31`, then `npu-test` as root. It puts buffers at chosen addresses and looks for errors; `dmesg` must show no `arm-smmu` message. This tests the page tables only. That the NPU reads and writes through such an address, only a replay can show.
+
+Then in this order, with a look at `dmesg` after each: `npu-replay -n DIR` (places the buffers, does not start the NPU), `npu-replay -r RUN DIR` for one run, `npu-replay DIR` for all. Stop at the first `arm-smmu` line, timeout, error interrupt or watchdog bite.
+
+Different from stock during a run: the lowest power level and 100 MB/s of memory bandwidth, whatever the recording asked for, and no system cache. The stock driver writes a cache slice number into 20 registers of the NPU and activates that slice at each power on. This driver does neither, and what the registers then contain is not known. It should cost speed only, but no network has shown it.
+
+Limit: chosen addresses must be at 16 MiB or above. If the stock system places buffers lower, this needs another way.
 
 ## One interface for Linux and Android
 
@@ -221,7 +246,7 @@ Researched 2026-12-23 from public sources. Nothing in this section has been run 
 2. Ask `qti-hta` which operations it supports, then compile for that device only, so that the CPU cannot take over silently. Compare the result with a CPU reference.
 3. `strace` on the NN HAL service. Go on only if LOAD_V2 (`0xc0386e07`) and EXECUTE_V2 (`0xc0286e08`) appear.
 4. Record the ioctl structures and every mapped buffer from inside the process (`strace` does not see buffer contents). Record twice with different inputs and once with moved buffers; the differences show inputs, outputs and relocations. All dumps stay private.
-5. Replay on Linux at the recorded NPU addresses. Fill the output with a marker first, then compare byte for byte with the recording, for both inputs. The driver needs a debug-only way to map a buffer at a chosen 32-bit NPU address for this.
+5. Replay on Linux at the recorded NPU addresses. Fill the output with a marker first, then compare byte for byte with the recording, for both inputs. For this the driver can put buffers at chosen addresses, see "Buffers at chosen addresses".
 
 Trap: SNPE's "AIP" runtime drives the NPU from the compute DSP and may never touch `/dev/msm_npu` from the CPU. Stock kernel limits: no debugfs, no kprobes, no function tracer, only signed modules.
 

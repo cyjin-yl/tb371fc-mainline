@@ -8,7 +8,8 @@
  *
  * Without options it tests limits, buffers and argument checks. None of that
  * starts the firmware. There is no compiled network, so running one is not
- * tested.
+ * tested. If the driver was loaded with debug_map_at=N, it also puts buffers at
+ * chosen NPU addresses (needs root).
  */
 #include <err.h>
 #include <errno.h>
@@ -25,8 +26,10 @@
 #include <unistd.h>
 
 #include "qcom_npu_accel.h"
+#include "qcom_npu_debug.h"
 
 static int fd = -1, failed;
+static unsigned int debug_bits;	/* the driver parameter debug_map_at */
 
 static int xioctl(int f, unsigned long req, void *arg)
 {
@@ -291,6 +294,86 @@ static void test_foreign_buffer(void)
 	close(a.fd);
 }
 
+static int map_at(uint32_t handle, uint64_t iova)
+{
+	struct drm_qcom_npu_debug_map_at m = { .handle = handle, .iova = iova };
+
+	return xioctl(fd, DRM_IOCTL_QCOM_NPU_DEBUG_MAP_AT, &m);
+}
+
+static uint64_t bo_iova(uint32_t handle)
+{
+	struct drm_qcom_npu_bo_info info;
+
+	return bo_info(handle, &info) ? 0 : info.iova;
+}
+
+/* Only the page tables are tested: nothing but a network reads through them */
+static void test_map_at(void)
+{
+	const uint64_t start = 1ull << debug_bits, end = 1ull << 32, size = 2 << 20;
+	struct drm_qcom_npu_debug_map_at pad = { .pad = 1, .iova = start };
+	struct drm_qcom_npu_bo_info info;
+	uint32_t a, b, c, *p;
+	int i, ret;
+
+	printf("chosen NPU addresses\n");
+	expect(bo_create(size, 0, &a), 0, "create a buffer");
+	if (!debug_bits) {
+		expect(map_at(a, 0x80000000), EPERM, "driver without debug_map_at");
+		bo_close(a);
+		return;
+	}
+	expect(bo_create(size, 0, &b), 0, "create a buffer");
+	expect(bo_create(4096, 0, &c), 0, "create a buffer");
+	check(bo_iova(a) < start && bo_iova(b) < start && bo_iova(c) < start,
+	      "automatic addresses are below 2^N");
+	pad.handle = a;
+	expect(xioctl(fd, DRM_IOCTL_QCOM_NPU_DEBUG_MAP_AT, &pad), EINVAL, "padding set");
+	expect(map_at(12345, start), ENOENT, "unknown handle");
+	expect(map_at(a, start + 1), EINVAL, "not aligned");
+	expect(map_at(a, 0), EINVAL, "address 0");
+	expect(map_at(a, start - 4096), EINVAL, "below 2^N");
+	expect(map_at(a, end - size + 4096), EINVAL, "end above 4 GiB");
+	expect(map_at(a, end), EINVAL, "start at 4 GiB");
+	expect(map_at(a, UINT64_MAX - 4095), EINVAL, "last page of 2^64");
+
+	expect(map_at(a, end - size), 0, "the last 2 MiB");
+	check(bo_iova(a) == end - size, "buffer is there");
+	expect(map_at(a, start), EBUSY, "a second address");
+	expect(map_at(b, end - size), EBUSY, "same place");
+	expect(map_at(b, end - 2 * size + 4096), EBUSY, "overlap at the end");
+	expect(map_at(c, end - 4096), EBUSY, "overlap inside");
+	check(bo_iova(b) < start && bo_iova(c) < start, "refused buffers did not move");
+	expect(map_at(b, end - 2 * size), 0, "right below it");
+	expect(map_at(c, start), 0, "at 2^N");
+
+	bo_info(a, &info);
+	p = bo_map(&info);
+	fill(p, size, 9);
+	check(verify(p, size, 9), "pattern through the accel node");
+	munmap(p, size);
+	bo_close(a);
+	expect(map_at(c, end - 4096), EBUSY, "one address for a buffer");
+	bo_close(c);
+	bo_close(b);
+
+	/* the pages are other ones each time, a mapping that stayed would show up */
+	for (i = ret = 0; i < 50 && !ret; i++) {
+		ret = bo_create(size + i * 4096, 0, &a);
+		if (!ret)
+			ret = map_at(a, end - (64ull << 20) + i * 4096);
+		if (!ret && bo_iova(a) != end - (64ull << 20) + i * 4096)
+			ret = -EIO;
+		if (!ret) {
+			struct drm_gem_close cl = { .handle = a };
+
+			ret = xioctl(fd, DRM_IOCTL_GEM_CLOSE, &cl);
+		}
+	}
+	expect(ret, 0, "50 times map and free");
+}
+
 static int load(struct drm_qcom_npu_load l)
 {
 	return xioctl(fd, DRM_IOCTL_QCOM_NPU_LOAD, &l);
@@ -342,7 +425,8 @@ static void test_arguments(void)
 		.handle = handle, .first_block_size = 4096, .num_layers = 1,
 		.patches = (uintptr_t)lp, .num_patches = 1,
 	};
-	EXPECT_WITH(load, EINVAL, l, flags, 1);
+	if (!debug_bits)	/* else this is a valid request */
+		EXPECT_WITH(load, EINVAL, l, flags, 1);
 	EXPECT_WITH(load, EINVAL, l, pad, 1);
 	EXPECT_WITH(load, EINVAL, l, offset, 4096);
 	EXPECT_WITH(load, EINVAL, l, first_block_size, 0);
@@ -369,7 +453,7 @@ static void test_arguments(void)
 		.out_syncobj = sync.handle,
 	};
 	expect(submit(s), ENOENT, "submit without a network");
-	EXPECT_WITH(submit, EINVAL, s, flags, 1);
+	EXPECT_WITH(submit, debug_bits ? ENOENT : EINVAL, s, flags, 1);
 	EXPECT_WITH(submit, EINVAL, s, pad, 1);
 	EXPECT_WITH(submit, EINVAL, s, num_patches, 0);
 	EXPECT_WITH(submit, EINVAL, s, num_patches, max_patches + 1);
@@ -433,6 +517,7 @@ int main(int argc, char **argv)
 {
 	bool caps = false, invalid = false;
 	char path[64];
+	FILE *f;
 	int opt, ret;
 
 	path[0] = '\0';
@@ -465,12 +550,22 @@ int main(int argc, char **argv)
 	ret = open_node(path);
 	expect(ret < 0 ? ret : 0, EBUSY, "second open");
 
+	f = fopen("/sys/module/qcom_npu/parameters/debug_map_at", "r");
+	if (f) {
+		if (fscanf(f, "%u", &debug_bits) != 1)
+			debug_bits = 0;
+		fclose(f);
+	}
+	if (debug_bits && geteuid())
+		errx(1, "the driver is in debug mode, run this as root");
+
 	show_params();
 	test_buffer(1);
 	test_buffer(65536);
 	test_buffer(16 << 20);
 	test_foreign_buffer();
 	test_arguments();
+	test_map_at();
 	if (caps)
 		show_caps();
 	if (invalid)

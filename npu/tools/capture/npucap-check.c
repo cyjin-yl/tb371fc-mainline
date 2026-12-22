@@ -47,6 +47,52 @@ static int find_known(const struct trace *t, const char *what, const uint8_t *p,
 	return hit;
 }
 
+/*
+ * The driver wants all recorded addresses at 2^N or above, and picks its own ones for
+ * the same buffers below that. It rounds each up to a power of two. All buffers of the
+ * trace count, a single run needs fewer.
+ */
+static void replay_limit(const struct trace *t)
+{
+	uint64_t min = UINT64_MAX, max = 0, sum = 0, r;
+	int i, n = 31;
+
+	for (i = 0; i < T_MAX_BUFS; i++) {
+		if (!t->buf[i].size)
+			continue;
+		if (t->buf[i].iova < min)
+			min = t->buf[i].iova;
+		if (t->buf[i].iova + t->buf[i].size > max)
+			max = t->buf[i].iova + t->buf[i].size;
+		for (r = 4096; r < t->buf[i].size; r *= 2)
+			;
+		sum += r;
+	}
+	if (!sum)
+		return;
+	while (n >= 24 && min < 1ull << n)
+		n--;
+	printf("lowest buffer address %#" PRIx64 ": ", min);
+	if (max > 1ull << 32)
+		printf("but the highest ends at %#" PRIx64 ", above 4 GiB, no replay with this driver\n", max);
+	else if (n < 24)
+		printf("too low for a replay with this driver\n");
+	else
+		printf("for a replay load the driver with debug_map_at=%d%s\n", n,
+		       sum >= 1ull << n ? " (its own addresses may not fit below that)" : "");
+}
+
+/* the stock driver takes buffer starts only, and so does ours. If not, say it now. */
+static void starts_at_buffer(const struct trace *t, const struct t_ev *v, uint64_t iova)
+{
+	uint32_t j;
+
+	for (j = 0; j < v->nsnap; j++)
+		if (t->buf[v->snap[j].buf].iova == iova)
+			return;
+	printf("  note: no buffer starts at %#" PRIx64 ", npu-replay cannot do that yet\n", iova);
+}
+
 static int check(struct trace *t)
 {
 	int i, loads = 0, runs = 0, bad = 0, known = 0, differ = 0;
@@ -67,12 +113,17 @@ static int check(struct trace *t)
 				       t->buf[v->snap[j].buf].iova, t->buf[v->snap[j].buf].size,
 				       t->buf[v->snap[j].buf].iova == v->iova ? " (network)" : "",
 				       v->snap[j].pre != v->snap[j].post ? " (written by the load)" : "");
+			starts_at_buffer(t, v, v->iova);
 			loads += ok;
 			bad += !ok;
 			continue;
 		}
 		printf("run %u: %s, network %#x, %u patches, flags %#x, stats %u\n", v->seq,
 		       ok ? "complete" : v->e ? "failed" : "incomplete", v->net, v->npatch, v->flags, v->stats);
+		if (v->async)
+			printf("  note: asynchronous was asked for, the public stock driver ignores that\n");
+		for (j = 0; j < v->npatch_seen && j < T_MAX_PATCHES; j++)
+			starts_at_buffer(t, v, v->patch[j].exec.iova);
 		if (!v->load) {
 			printf("  its load is not in the trace\n");
 			ok = false;
@@ -119,6 +170,9 @@ static int check(struct trace *t)
 	}
 	printf("%d loads and %d runs complete, %d not, %d recorder errors, %d unknown ioctls\n", loads,
 	       runs, bad, t->nerr, t->nother);
+	replay_limit(t);
+	if (t->nprop)
+		printf("note: %d properties were set (setprop in the trace), a replay does not set them\n", t->nprop);
 	if (!known)
 		printf("note: no run input holds the test data as they are (another layout, or not our network)\n");
 	if (!differ)

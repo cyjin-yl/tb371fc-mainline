@@ -46,7 +46,7 @@ struct trace {
 	int pid;
 	struct t_buf buf[T_MAX_BUFS];			/* index is the id */
 	struct t_ev *ev[256];
-	int nev, nerr, nother;
+	int nev, nerr, nother, nprop;
 };
 
 static inline uint64_t t_get(const char *line, const char *key, bool *found)
@@ -108,6 +108,8 @@ static inline struct trace *t_read(const char *dir, int pid)
 			t->nerr++;
 		} else if (!strcmp(kind, "other")) {
 			t->nother++;
+		} else if (!strcmp(kind, "setprop") && !G("e")) {
+			t->nprop++;
 		} else if (!strcmp(kind, "mapbuf")) {
 			i = G("buf");
 			if (i >= T_MAX_BUFS)

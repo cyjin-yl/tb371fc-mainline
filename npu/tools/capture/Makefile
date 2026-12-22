@@ -22,7 +22,7 @@ npucap-check: npucap-check.c trace.h
 	$(CC) $(CFLAGS) $(STATIC) -o $@ $<
 nnprobe: nnprobe.c conv_ref.h
 	$(CC) $(CFLAGS) -o $@ $< -ldl
-npu-replay: npu-replay.c trace.h replay_debug.h
+npu-replay: npu-replay.c trace.h $(UAPI)/qcom_npu_debug.h
 	$(CC) $(CFLAGS) $(STATIC) -I$(UAPI) -o $@ $<
 
 check:

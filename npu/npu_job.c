@@ -172,8 +172,10 @@ int npu_ioctl_load(struct drm_device *drm, void *data, struct drm_file *file)
 	 * The firmware has flags too, but their meaning is not known. The same is
 	 * true for networks that do not start at the start of the buffer.
 	 */
-	if (args->flags || args->pad || args->offset || !args->num_layers ||
+	if (args->pad || args->offset || !args->num_layers ||
 	    !args->num_patches || args->num_patches > NPU_MAX_PATCHES)
+		return -EINVAL;
+	if (args->flags && !npu_debug_allowed(npu))
 		return -EINVAL;
 	args->network = 0;
 	args->fw_status = 0;
@@ -183,6 +185,7 @@ int npu_ioctl_load(struct drm_device *drm, void *data, struct drm_file *file)
 	if (!cmd)
 		return -ENOMEM;
 	npu_cmd_init(cmd, IPC_CMD_LOAD_V2, LOAD_ARGS + patch_size / sizeof(u32));
+	cmd->flags = args->flags;
 	if (copy_from_user(&cmd->arg[LOAD_ARGS], u64_to_user_ptr(args->patches),
 			   patch_size)) {
 		ret = -EFAULT;
@@ -370,7 +373,9 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct npu_job *job;
 	int idx, ret;
 
-	if (args->flags || args->pad || !num || num > NPU_MAX_PATCHES)
+	if (args->pad || !num || num > NPU_MAX_PATCHES)
+		return -EINVAL;
+	if (args->flags && !npu_debug_allowed(npu))
 		return -EINVAL;
 
 	patches = memdup_array_user(u64_to_user_ptr(args->patches), num,
@@ -405,6 +410,7 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		goto out_job;
 	}
 	npu_cmd_init(job->cmd, IPC_CMD_EXECUTE_V2, EXEC_ARGS + 2 * num);
+	job->cmd->flags = args->flags;
 	job->cmd->arg[1] = num;
 	ret = npu_job_patch(job, file, patches, num);
 	if (ret)
