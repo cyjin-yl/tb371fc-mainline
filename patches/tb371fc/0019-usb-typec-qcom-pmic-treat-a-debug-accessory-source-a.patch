@@ -1,0 +1,61 @@
+From: tb371fc <tb371fc@localhost>
+Date: Wed, 23 Dec 2026 02:38:00 +0800
+Subject: [PATCH] usb: typec: qcom-pmic: treat a debug-accessory source as an
+ ordinary one
+
+When both CC lines carry Rp, the PM8150B reaches its attached state and
+reports SNK_DAM_* in the sink status, but CC_ATTACHED stays clear because
+no single CC line is active. The driver then reports both lines open, so
+TCPM keeps toggling with a host connected: no partner, no role and no
+orientation.
+
+Some USB-A to USB-C cables look like this. Report Rp on CC1, so that the
+port works as an ordinary USB device. The orientation is not known in
+this case.
+
+Seen on a Lenovo TB371FC: MISC_STATUS 0xa8, SNK_STATUS 0x40,
+STATE_MACHINE_STATUS 0x2c with the cable plugged in.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -384,6 +384,31 @@
+ 	*cc1 = TYPEC_CC_OPEN;
+ 	*cc2 = TYPEC_CC_OPEN;
+ 
++	/*
++	 * A source with Rp on both CC lines is a debug accessory. The hardware
++	 * reaches its attached state, but CC_ATTACHED stays clear because no
++	 * single CC line is active. Some USB-A to USB-C cables look like this,
++	 * so report an ordinary source: the port then works as a USB device.
++	 * The orientation is not known and defaults to CC1.
++	 */
++	if (!attached && !(misc & SNK_SRC_MODE)) {
++		ret = regmap_read(pmic_typec_port->regmap,
++				  pmic_typec_port->base + TYPEC_SNK_STATUS_REG,
++				  &val);
++		if (ret)
++			goto done;
++		if (!(misc & TYPEC_VBUS_DETECT) || !(val & SNK_DAM_MASK))
++			goto done;
++
++		if (val & SNK_DAM_3000MA)
++			*cc1 = TYPEC_CC_RP_3_0;
++		else if (val & SNK_DAM_1500MA)
++			*cc1 = TYPEC_CC_RP_1_5;
++		else
++			*cc1 = TYPEC_CC_RP_DEF;
++		goto done;
++	}
++
+ 	if (!attached)
+ 		goto done;
+ 
+-- 
+2.43.0
