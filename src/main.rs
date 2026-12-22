@@ -524,9 +524,10 @@ fn menu(args: &[String]) -> io::Result<()> {
     let mut hits = ui::Hits::new();
     let (mut fw, mut fh) = (1.0f32, 1.0f32);
     let chosen = loop {
-        // the display driver replaces simplefb while the menu runs (touch needs it): follow it
+        // simplefb, or KMS if /init loaded the display driver under the menu
         out = Out::follow(out);
         inputs.rescan();
+        let drawn = out.is_some();
         if let Some(o) = out.as_mut() {
             let status = left.map(|s| format!("{s} 秒后启动 {}", entries[default].title)).unwrap_or_default();
             let f = Frame { entries: &entries, st: &st, settings, cur, status };
@@ -553,7 +554,8 @@ fn menu(args: &[String]) -> io::Result<()> {
         };
         let Some(k) = k else {
             inputs.rescan();
-            if let Some(s) = left.as_mut() {
+            // count only seconds the menu was on the screen: nobody can choose from a dark one
+            if let (Some(s), true) = (left.as_mut(), drawn) {
                 *s -= 1;
                 if *s == 0 {
                     break default;

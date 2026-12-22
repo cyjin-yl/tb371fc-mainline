@@ -98,6 +98,8 @@ The menu runs on the same drivers and settings as every installed system, so a f
 - **Keys:** the PON keys (`qcom-pon`) and the gpio Vol+ come from the same DT and modules as the systems.
 - **Kernel and modules:** card systems run this very kernel, with its signed modules overlaid read-only.
 
+**2026-12-22: the menu stayed dark again, so `/init` loads msm only after the choice.** Loading it under the menu took the screen away about 0.2 s after the first frame, until the panel cure and touch were done about 8 s later. The countdown ran on in the dark. Now the menu stays on the bootloader's lit framebuffer, and the countdown only counts seconds in which a frame was shown. The cost is touch: the menu is used with the volume keys and the power key. Touch can return once msm takes over the lit display without blanking it.
+
 Still open on the device: whether a vendor kernel started with kexec copes with a display that msm already drove (the menu leaves msm unloaded, so this only matters once touch arrives).
 
 ## On the device
