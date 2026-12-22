@@ -83,7 +83,7 @@ Tried with the out-of-tree driver `npu/qcom_npu.c` and a run-time overlay, no ne
 The sequence now also waits for the DSP core's power controller to go off (TCSR `0x01f7700c` bit 0) before the clocks stop, and reports power level 1, the lowest one in the downstream DT.
 
 Open before networks can run:
-1. **A compiled network.** The firmware takes only networks compiled for it (ACO). The format is not in any source we have, and no open compiler was found. Candidates, neither checked: an SNPE release that still targets SM8250, on an x86 host; or tracing one load and run on stock Android. Without a test vector, load and run cannot be proven.
+1. **A compiled network.** The firmware takes only networks compiled for it (ACO). The format is not public and there is no open compiler. See "Getting a compiled network" below.
 2. **Upstream rule:** DRM drivers need a real open user space before they can be merged. Until there is one, the driver stays out of tree and its ioctls are unstable.
 3. Driver work: GEM buffers in the 32-bit SMMU address space, a reply dispatcher outside `ping`, recovery after a firmware crash, warm stop/start without TrustZone, stop and restart around suspend (it refuses to suspend while powered now).
 
@@ -135,3 +135,25 @@ On Linux the choices are:
 - (b) write a small native runtime that submits networks already compiled on the host, through the same ioctls.
 
 Option (a) needs a shim from the stock ioctls to the DRM ones. Quantisation is done offline and does not depend on this choice.
+
+## Getting a compiled network
+
+Researched 2026-12-23 from public sources. Nothing in this section has been run on the tablet yet.
+
+**Main path: capture on the owner's own stock Android.** The vendor's NNAPI driver compiles networks for this NPU on the device. Let it compile one tiny network that we write (one uint8 `CONV_2D`, NHWC, batch 1, up to 16 channels, known weights), and record what it sends to `/dev/msm_npu`. No Qualcomm account or SDK is needed, nothing is flashed, a reboot restores the original state.
+1. Read-only inventory: the NPU libraries, the NNAPI device list (`qti-hta` expected), and that the stock firmware is the file that Linux loads.
+2. Ask `qti-hta` which operations it supports, then compile for that device only, so that the CPU cannot take over silently. Compare the result with a CPU reference.
+3. `strace` on the NN HAL service. Go on only if LOAD_V2 (`0xc0386e07`) and EXECUTE_V2 (`0xc0286e08`) appear.
+4. Record the ioctl structures and every mapped buffer from inside the process (`strace` does not see buffer contents). Record twice with different inputs and once with moved buffers; the differences show inputs, outputs and relocations. All dumps stay private.
+5. Replay on Linux at the recorded NPU addresses. Fill the output with a marker first, then compare byte for byte with the recording, for both inputs. The driver needs a debug-only way to map a buffer at a chosen 32-bit NPU address for this.
+
+Trap: SNPE's "AIP" runtime drives the NPU from the compute DSP and may never touch `/dev/msm_npu` from the CPU. Stock kernel limits: no debugfs, no kprobes, no function tracer, only signed modules.
+
+**Second path: Qualcomm's current SDK (QAIRT).** It still lists SM8250 for AIP/HTA and has arm64 Android and arm64 glibc libraries, but no x86-64 HTA library, so networks are probably compiled on arm64. Its licence has to be accepted by the owner first. If its Linux libraries only need `/dev/msm_npu`, a user space shim to our driver could run them.
+
+Stop rule: if step 3 shows no ioctls and the SDK path fails, the NPU depends on Qualcomm material. Do not guess the format by sending random data to the firmware.
+
+**What to expect.** Qualcomm's published Inception v3 figures for the RB5 (same SoC family; AIP = NPU plus HVX): 193 to 260 inferences/s at 60 inferences/W, against 125/s at 35/W for three DSP threads. Its strength is quantized convolution networks, not language models.
+
+**Usable sooner on Linux** (published by one author on another SM8250 device, not measured here): LiteRT GPU over Turnip for vision (yolo11n-320 in 17.7 ms), and the compute DSP over FastRPC for language models (Qwen3-1.7B at 20 tokens/s with about one CPU core instead of four). Both free the CPU more than they speed things up.
+Sources: [RB5 Inception v3](https://docs.qualcomm.com/bundle/publicresource/80-88500-4/topics/151_Inception_v3_performance.md), [HTA software](https://docs.qualcomm.com/bundle/publicresource/80-88500-4/topics/150_HTA_software.md), [AIP runtime](https://docs.qualcomm.com/bundle/publicresource/80-63442-10/topics/aip_runtime.md), [S20 FE measurements](https://github.com/andpushkin/s20fe-play).
