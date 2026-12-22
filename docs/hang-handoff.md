@@ -183,3 +183,5 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
 - `~/tb371fc-fast/` on the workstation holds `linux/` (exported with `git archive` from branch `tb371fc-7.3.10`), `out/` and a new `ccache/`. `mainline/out` is now a link to that `out/`; the old directory is `out-hot-7310`.
 - `mlbuild.sh` mounts the exported source over `/ml/linux-7.3.9` (old script: `mlbuild.sh.pre-fast`). **A commit in `linux-7.3.9` reaches the build only after a new export**, and `SRC=` for other trees still works.
 - Start or resume the build with `fast-build.sh`; it writes `BUILD-OK` where `chain-7310.sh` waits for it.
+- The compiler and binutils (173 MB) are copied to `~/tb371fc-fast/` too and mounted over the originals. With only the source and output moved, every compiler start still read from the slow disk, and `olddefconfig` alone took over two minutes. With both moved, the build does about 140 log lines a minute instead of about 10 (20:52).
+- When a build crawls while CPUs are idle, check `head -2 /proc/pressure/io` first, then move everything a compile reads: source, output, ccache **and toolchain**.
