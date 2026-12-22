@@ -128,3 +128,5 @@ Read these in order after any `bad` or `stuck` run. Paths are on the build host.
 12:41 (12-22): the board came back after charging, and step 6 (dd14cc2bb808) was recorded bad at 11:11. Step 7 (ed81b5ad5903) is building slowly on the busy host: 387 build-log lines after 90 min. 56 commits are left, about 6 steps.
 
 14:13 (12-22): the build host rebooted at about 13:02, during step 7's final link, and took the bisect with it. The git bisect state survives in the worktree, so `bisect-run.sh` was restarted with the same arguments; it rebuilds the same commit (ed81b5ad5903), mostly from the existing objects. After a host reboot, restart it like this: `GOOD=v7.3 BAD=v7.3.9 CONFIRMED=1 setsid nohup ./bisect-run.sh >> bisect-run.out 2>&1 < /dev/null &` in `mainline/`. The adb server on port 5038 restarts on its own.
+
+15:31 (12-22): the host rebooted again (about 15:18) and the bisect was restarted the same way, still at step 7 (ed81b5ad5903). Note: `pgrep -f bisect-run.sh` run through a remote shell matches its own command line and wrongly reports RUNNING. Use `ps -eo args | grep '[b]isect-run'` instead.
