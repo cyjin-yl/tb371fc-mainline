@@ -35,6 +35,8 @@ On top of that:
 |---|---|
 | [`KERNEL_BASE`](KERNEL_BASE) | The upstream tag the series applies to. |
 | [`patches/tb371fc/`](patches/tb371fc/) | The series: every TB371FC driver and change, then the board DT. Applies with `git am` to `KERNEL_BASE`. It needs nothing from the 6.12 repository. |
+| [`patches/mainline-7.3/`](patches/mainline-7.3/) | Two fixes for mainline code, applied after the series. |
+| [`patches/perf/`](patches/perf/), [`configs/perf/`](configs/perf/), [`settings/perf/`](settings/perf/) | Performance variants, off unless named in `PERF=`, and Fedora settings to try ([docs/performance.md](docs/performance.md)). |
 | [`patches/npu/`](patches/npu/) | NPU clock controller and device tree node. Both work on hardware. Applied only with `NPU=1`. |
 | [`npu/`](npu/) | The NPU driver, out of tree until it is complete. |
 | [`configs/tb371fc_defconfig`](configs/tb371fc_defconfig) | Kernel configuration (`savedefconfig` form). Only the Qualcomm platform is enabled. |

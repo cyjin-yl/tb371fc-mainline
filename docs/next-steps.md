@@ -30,14 +30,13 @@ State on 2026-12-23 (image `all2`, patches 0018 to 0020):
 
 ## Graphics and CPU performance
 
-Measure first, on the desktop image, then change one thing at a time.
+Causes, images and tools are in [performance.md](performance.md). In this order:
 
-1. **GPU top frequency.** The DT offers 670 MHz only to some speed bins (`opp-supported-hw`). Read the bin and the `available_frequencies`. Stock Android was seen running the GPU at up to 683 MHz.
-2. **CPU boost.** `qcom-cpufreq-hw` marks the prime core's last frequency as a boost frequency, which stays off unless `cpufreq/boost` is on. Check whether that is what limits CPU 7.
-3. **Debug overhead in the normal image.** The hang is fixed, so these can go: `irqchip.gicv3_pseudo_nmi=1`, `ignore_loglevel`, and `CONFIG_FTRACE` (on in the test build, off in `configs/tb371fc_defconfig`).
-4. **Power.** `clk_ignore_unused`, `pd_ignore_unused` and `regulator_ignore_unused` keep unused hardware powered. That costs heat, and so sustained speed. Remove them one at a time.
-5. **Settings made while hunting the hang.** Review each one again: CX and MMCX pinned at TURBO, and any frequency or bandwidth cap.
-6. **Frame pacing** at 120 and 144 Hz, with `planestorm` and a scrolling browser. Resolution and refresh changes must not flash.
+1. **Baseline:** three `tools/perf/tbperf.py` runs on image sd1, and the read-outs in Android.
+2. **Image 1:** the 3.19 GHz step of CPU 7, the DPU and MX patches, no pseudo-NMI.
+3. **Image 2:** GPU memory bandwidth, multi-gen LRU, UFS sleep.
+4. **One at a time:** `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused`, HZ=1000, DDR level for CPU 7.
+5. **Frame pacing** at 120 and 144 Hz, with `planestorm` and a scrolling browser. Resolution and refresh changes must not flash.
 
 ## Boot menu
 
