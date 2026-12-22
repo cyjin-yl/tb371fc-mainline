@@ -9,6 +9,11 @@ last cpufreq bandwidth vote is also in the sleep set and keeps DDR up
 after all CPUs are power collapsed. The vendor kernel marks its CPU
 bandwidth votes active-only. Mainline sm8250.dtsi now does the same.
 
+This needs a bandwidth vote from every other user of DDR. Both bandwidth
+monitors already vote active-only, so while all CPUs sleep, the CPU OPP
+vote is the only floor for a master without a vote of its own. The GPU is
+such a master until its node has an interconnect path, and so is SDHC2.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---

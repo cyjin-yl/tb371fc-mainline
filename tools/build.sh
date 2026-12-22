@@ -26,6 +26,10 @@ for v in $PERF; do
 	[ -d "$R/patches/perf/$v" ] || [ -f "$R/configs/perf/$v.config" ] || [ -f "$R/configs/perf/$v.cmdline" ] ||
 		{ echo "no performance variant $v"; exit 1; }
 done
+case " $PERF " in
+*" cpu-ddr-ao "*)	# the GPU would lose its only DDR floor while the CPUs sleep
+	case " $PERF " in *" gpu-bw "*) ;; *) echo "cpu-ddr-ao needs gpu-bw"; exit 1 ;; esac ;;
+esac
 
 cd "$SRC"
 git rev-parse -q --verify "refs/tags/$BASE" >/dev/null || { echo "no tag $BASE in $SRC: git fetch --depth=1 origin tag $BASE"; exit 1; }

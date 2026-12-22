@@ -18,6 +18,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CPUFREQ = '/sys/devices/system/cpu/cpufreq'
 GPU = '/sys/class/devfreq/3d00000.gpu'
 W, H = 2944, 1840
+# The heat run ends here. The kernel slows the CPUs from 90 C and powers off at 110 C.
+STOP_C = {'cpu': 100, 'gpu': 95, 'other': 95, 'battery': 45}
 
 
 def rd(path, default=None):
@@ -95,6 +97,16 @@ def battery_w():
     return None
 
 
+def battery_c():
+    """Battery temperature in C, or None."""
+    for d in glob.glob('/sys/class/power_supply/*'):
+        if rd(d + '/type') == 'Battery' and rd(d + '/scope') != 'Device':
+            t = num(d + '/temp')    # tenths of a degree
+            if t is not None:
+                return t / 10
+    return None
+
+
 class Sampler(threading.Thread):
     """Once a second: temperatures and battery power."""
     def __init__(self):
@@ -114,6 +126,14 @@ class Sampler(threading.Thread):
         self.join()
         return {'max_c': {k: round(v, 1) for k, v in self.max.items()},
                 'battery_w': round(sum(self.watts) / len(self.watts), 2) if self.watts else None}
+
+
+def temps_all():
+    """hottest() with the battery."""
+    t, b = hottest(temps()), battery_c()
+    if b is not None:
+        t['battery'] = b
+    return t
 
 
 def cpu_residency():
@@ -189,6 +209,7 @@ class Report:
         print('  %-34s %10s %s' % (key, self.r[key]['value'], unit), flush=True)
 
     def note(self, text):
+        text = text.replace(os.path.expanduser('~'), '~')     # no user name in the JSON
         self.notes.append(text)
         print('  note: ' + text, flush=True)
 
@@ -527,7 +548,7 @@ def run(a):
         s.start()
         try:
             TESTS[name](rep, exe, *([a.sd_mib] if name == 'sd' else []))
-        except (RuntimeError, OSError, AttributeError) as e:
+        except Exception as e:      # keep the results of the other parts
             rep.note('%s test failed: %s' % (name, e))
         st, after = s.finish(), cpu_residency()
         st['cpu_mhz_share'] = {p: delta(before.get(p, {}), v) for p, v in after.items()}
@@ -566,24 +587,30 @@ def compare(a):
 
 
 def sustain(a):
+    if 'cpu' not in temps_all():
+        sys.exit('no CPU temperature: the heat run would have no limit')
     exe, rows, end, t0 = loader(), [], time.monotonic() + a.minutes * 60, time.monotonic()
     gpu = subprocess.Popen([sys.executable, os.path.abspath(__file__), '_gpuload', str(a.minutes * 60)])
-    print('%6s %10s %8s %8s %6s %6s %6s %6s' % ('s', 'Mop/s', 'MHz cpu7', 'GPU MHz', 'cpu C', 'gpu C', 'other', 'W'))
+    print('%6s %10s %8s %8s %6s %6s %6s %6s' % ('s', 'Mop/s', 'MHz cpu7', 'GPU MHz', 'cpu C', 'gpu C', 'batt C', 'W'))
     try:
         while time.monotonic() < end:
             n = os.cpu_count()
-            r = load(exe, 'run', 'int', '0-%d' % (n - 1), 8000)['rate']
+            r = load(exe, 'run', 'int', '0-%d' % (n - 1), 4000)['rate']
             clk = load(exe, 'run', 'chain', n - 1, 300)['rate']
-            t, w = hottest(temps()), battery_w()
+            t, w = temps_all(), battery_w()
             row = {'s': round(time.monotonic() - t0), 'mops': round(r), 'mhz': round(clk),
                    'gpu_mhz': (num(GPU + '/cur_freq') or 0) // 1000000, 'c': {k: round(v, 1) for k, v in t.items()},
                    'w': None if w is None else round(w, 2)}
             rows.append(row)
             print('%6d %10d %8d %8d %6.1f %6.1f %6.1f %6s' % (
                 row['s'], row['mops'], row['mhz'], row['gpu_mhz'], t.get('cpu', 0), t.get('gpu', 0),
-                t.get('other', 0), row['w']), flush=True)
-            if t.get('other', 0) > 100 or t.get('cpu', 0) > 105:
-                print('stopped: too hot')
+                t.get('battery', 0), row['w']), flush=True)
+            hot = ['%s %.0f C' % (k, v) for k, v in t.items() if v >= STOP_C[k]]
+            if hot or 'cpu' not in t:
+                print('stopped: ' + (', '.join(hot) or 'no CPU temperature'))
+                break
+            if gpu.poll() is not None and time.monotonic() < end:
+                print('stopped: the GPU load ended early')
                 break
     finally:
         gpu.terminate()

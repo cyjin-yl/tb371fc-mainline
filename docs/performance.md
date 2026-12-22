@@ -46,11 +46,11 @@ This tablet runs it with "forced ICC_PMR_EL1 synchronisation" (measured, [debugg
 
 ### CPU requests keep DDR up while all CPUs sleep
 
-The CPU paths have tag 0, which counts as "always", so the last request also applies in the sleep set (source). The vendor and current mainline use active-only. This helps battery only.
+The CPU paths have tag 0, which counts as "always", so the last request also applies in the sleep set (source). The vendor and current mainline use active-only. It should only help the battery, and it needs `gpu-bw`. Both bandwidth monitors already vote active-only, and neither the GPU nor the SD controller has a vote of its own. While all CPUs sleep, the CPU request is therefore the floor these two run on, next to what the display and USB ask for (source). Taking it away first could slow frames that wait for the GPU. So it is the variant `cpu-ddr-ao`, and `build.sh` refuses it without `gpu-bw`. The SD controller still has no vote then: compare the SD results.
 
 ### The display patches were not in the build
 
-`tools/build.sh` skipped `patches/mainline-7.3`. Without 0001, the DPU's bandwidth check and clock use the previous frame, and one frame over the limit makes every later commit fail (seen with `planestorm`). Both patches were verified on the tablet earlier.
+`tools/build.sh` skipped `patches/mainline-7.3`, so a build from this repository lacked them. Images packed from the maintained kernel tree, probably including sd1, have them already: expect no difference to those. Without 0001, the DPU's bandwidth check and clock use the previous frame, and one frame over the limit makes every later commit fail (seen with `planestorm`). Both patches were verified on the tablet earlier.
 
 ### Runnable real-time tasks force the top CPU clock
 
@@ -73,13 +73,16 @@ Without utilisation clamping, a runnable RT task (threaded interrupts, audio) ma
 
 | Change | Expect | Risk |
 |---|---|---|
-| 0030: 3187.2 MHz for CPU 7 | up to 12 % for one busy thread, if the row exists | more heat at the top step; hardware limits still apply |
-| 0031: CPU DDR requests active-only | battery | low |
+| 0030: 3187.2 MHz for CPU 7 | up to 12 % for one busy thread, if the row exists | more heat at the top step, see below |
 | 0033: no kernel flags in the board DT | none; needed to test the flags later | none: the image has the same flags |
-| `mainline-7.3` 0001 and 0002 | no stuck display after one heavy frame | low, tested before |
+| `mainline-7.3` 0001 and 0002 | nothing new if the old image had them | low, tested before |
 | No pseudo-NMI | cheaper interrupts and locks | a hang reports less |
 | `loglevel=4`, no `ignore_loglevel` | faster boot; `dmesg` keeps everything | none |
 | `UCLAMP_TASK` | none by itself | low |
+
+**Heat at 3.19 GHz.** What limits it (source): the kernel lowers the clocks of CPUs 4 to 7 when a sensor of theirs reaches 90 °C, and powers off at 110 °C. The clock hardware can also throttle by itself, but the limits it uses come from the firmware, and mainline sets none for this chip. There is no battery current limit and no case temperature limit. On earlier all-core loads, CPUs 4 to 7 already sat at 86 to 92 °C (measured, [debugging.md](debugging.md)), so 0030 cannot help there: it is for one or two busy threads. Do the first runs with the battery above 50 %. To go back without a new image:
+
+    echo 2841600 > /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq
 
 ### Image 2: after image 1 is stable
 
@@ -99,6 +102,7 @@ Add one name to the list of image 2.
 
 | Variant | Question |
 |---|---|
+| `cpu-ddr-ao` | less power with the screen on and little to do? The memory-limited GPU test and the SD test must not get worse |
 | `cpu7-turbo` | only if 3187200 shows up in `scaling_boost_frequencies` |
 | `cpu7-ddr-top` | does DDR at 2736 MHz (vendor LPDDR5 table) for CPU 7's top steps lower the latency enough to pay for the power? |
 | `hz1000` | steadier frames under CPU load? More timer interrupts |
@@ -126,7 +130,7 @@ GPU polling can be tried after `gpu-bw`: `echo 20 > /sys/class/devfreq/3d00000.g
 ### Not in this plan
 
 - **Mutter frame deadlines.** Mutter 51 waits for the GPU fence itself and never tells the kernel when the frame is due, so the kernel's deadline boost cannot work (source). That needs a Mutter patch.
-- **Thermal zones for the case.** The board DT has none, so only the chip limits protect against a hot case. Watch this in the 10-minute run with 3.19 GHz.
+- **Thermal zones for the case.** The board DT has none, so nothing in the kernel protects against a hot case. Watch this in the 10-minute run with 3.19 GHz.
 - **Left as they are:** schedutil's rate limit, LLCC and L3 tables, bfq, read-ahead, zstd zram, CPU errata workarounds, GPU preemption and idle clamp.
 
 ## Measure
@@ -140,7 +144,7 @@ Copy both to the tablet. Use the same `tbperf-load` for every run. Without it, t
     tbperf.py run --label sd1 -o sd1-1.json      # as the desktop user, on the desktop
     sudo tbperf.py run --only sd,gpu -o sd1-root.json
     tbperf.py compare sd1-1.json image1-1.json
-    tbperf.py sustain 10 -o sd1-heat.json
+    tbperf.py sustain 10 -o sd1-heat.json        # stay with it
 
 A full run is planned for about a minute; the first one also writes a 256 MiB test file to `~/.cache/tbperf`.
 
@@ -163,6 +167,8 @@ What the results decide:
 - `cpu7 clock` near 3187 MHz: 0030 works. If it stays at 2841, look at the `dmesg` lines above.
 - The memory-limited GPU test gains and the shader-limited one does not: `gpu-bw` does what it should. Before image 2, run the GPU part once with all CPUs on the `performance` governor. If the memory-limited result rises, the diagnosis is right.
 - `sustain` falls over 10 minutes: the top clock is not sustainable, and lower temperatures matter more than another step.
+
+`sustain` stops by itself at 100 °C (CPU), 95 °C (GPU and other chip sensors) or 45 °C (battery). It cannot see the case temperature.
 
 The JSON has no host name, serial number or full command line (Android's bootloader puts the serial number there).
 

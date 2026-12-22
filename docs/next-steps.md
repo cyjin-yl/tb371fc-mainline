@@ -35,7 +35,7 @@ Causes, images and tools are in [performance.md](performance.md). In this order:
 1. **Baseline:** three `tools/perf/tbperf.py` runs on image sd1, and the read-outs in Android.
 2. **Image 1:** the 3.19 GHz step of CPU 7, the DPU and MX patches, no pseudo-NMI.
 3. **Image 2:** GPU memory bandwidth, multi-gen LRU, UFS sleep.
-4. **One at a time:** `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused`, HZ=1000, DDR level for CPU 7.
+4. **One at a time:** CPU DDR requests active-only (`cpu-ddr-ao`), `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused`, HZ=1000, DDR level for CPU 7.
 5. **Frame pacing** at 120 and 144 Hz, with `planestorm` and a scrolling browser. Resolution and refresh changes must not flash.
 
 ## Boot menu
