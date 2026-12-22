@@ -1,0 +1,98 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+/*
+ * Test overlay for npu-overlay-test.ko. The numbers are phandles of the running
+ * TB371FC DTB (check them in /proc/device-tree before use, they change with the
+ * DTB); 0xf01-0xf03 are assigned by the helper module.
+ */
+/dts-v1/;
+#include <dt-bindings/interconnect/qcom,sm8250.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/qcom,rpmhpd.h>
+#include "qcom,sm8250-npucc.h"
+#define NPUCC 0xf01
+#define COMPUTE_NOC 0xf02
+#define NPU_MEM 0xf03
+#define GEM_NOC 0x08
+#define MC_VIRT 0x09
+#define CONFIG_NOC 0x37
+#define SMMU 0x32
+#define AOSS 0x8a
+#define RPMHPD_PH 0x35
+
+/ {
+	fragment@0 {
+		target-path = "/soc@0";
+		__overlay__ {
+			#address-cells = <2>;
+			#size-cells = <2>;
+
+			npu@9900000 {
+				compatible = "qcom,sm8250-npu";
+				reg = <0 0x09900000 0 0x20000>,
+				      <0 0x099f0000 0 0x10000>,
+				      <0 0x09980000 0 0x10000>,
+				      <0 0x17c00000 0 0x1000>;
+				reg-names = "tcm", "core", "cc", "apss";
+				interrupts = <GIC_SPI 368 IRQ_TYPE_EDGE_RISING>,
+					     <GIC_SPI 365 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 364 IRQ_TYPE_LEVEL_HIGH>,
+					     <GIC_SPI 366 IRQ_TYPE_EDGE_RISING>;
+				interrupt-names = "ipc", "general", "error", "wdog";
+				iommus = <SMMU 0x1081 0x400>, <SMMU 0x1082 0x400>,
+					 <SMMU 0x10a1 0x400>, <SMMU 0x10a2 0x400>,
+					 <SMMU 0x10c1 0x400>, <SMMU 0x10c2 0x400>;
+				clocks = <NPUCC NPU_CC_XO_CLK_SRC>,
+					 <NPUCC NPU_CC_CORE_CLK>,
+					 <NPUCC NPU_CC_CAL_HM0_CLK>,
+					 <NPUCC NPU_CC_CAL_HM1_CLK>,
+					 <NPUCC NPU_CC_CAL_HM0_CDC_CLK>,
+					 <NPUCC NPU_CC_CAL_HM1_CDC_CLK>,
+					 <NPUCC NPU_CC_NOC_AXI_CLK>,
+					 <NPUCC NPU_CC_NOC_AHB_CLK>,
+					 <NPUCC NPU_CC_NOC_DMA_CLK>,
+					 <NPUCC NPU_CC_LLM_CLK>,
+					 <NPUCC NPU_CC_LLM_XO_CLK>,
+					 <NPUCC NPU_CC_LLM_TEMP_CLK>,
+					 <NPUCC NPU_CC_LLM_CURR_CLK>,
+					 <NPUCC NPU_CC_DL_LLM_CLK>,
+					 <NPUCC NPU_CC_ISENSE_CLK>,
+					 <NPUCC NPU_CC_DPM_CLK>,
+					 <NPUCC NPU_CC_DPM_XO_CLK>,
+					 <NPUCC NPU_CC_DL_DPM_CLK>,
+					 <NPUCC NPU_CC_RSC_XO_CLK>,
+					 <NPUCC NPU_CC_DPM_TEMP_CLK>,
+					 <NPUCC NPU_CC_CAL_HM0_DPM_IP_CLK>,
+					 <NPUCC NPU_CC_CAL_HM1_DPM_IP_CLK>,
+					 <NPUCC NPU_CC_S2P_CLK>,
+					 <NPUCC NPU_CC_BWMON_CLK>,
+					 <NPUCC NPU_CC_CAL_HM0_PERF_CNT_CLK>,
+					 <NPUCC NPU_CC_CAL_HM1_PERF_CNT_CLK>,
+					 <NPUCC NPU_CC_BTO_CORE_CLK>,
+					 <NPUCC NPU_DSP_CORE_CLK_SRC>;
+				clock-names = "xo", "core", "cal_hm0", "cal_hm1",
+					      "cal_hm0_cdc", "cal_hm1_cdc",
+					      "axi", "ahb", "dma", "llm", "llm_xo",
+					      "llm_temp", "llm_curr", "dl_llm",
+					      "isense", "dpm", "dpm_xo", "dl_dpm",
+					      "rsc_xo", "dpm_temp",
+					      "cal_hm0_dpm_ip", "cal_hm1_dpm_ip",
+					      "s2p", "bwmon", "cal_hm0_perf_cnt",
+					      "cal_hm1_perf_cnt", "bto_core",
+					      "dsp_core";
+				resets = <NPUCC NPU_CC_DPM_TEMP_CLK_ARES>,
+					 <NPUCC NPU_CC_LLM_TEMP_CLK_ARES>,
+					 <NPUCC NPU_CC_LLM_CURR_CLK_ARES>;
+				reset-names = "dpm_temp", "llm_temp", "llm_curr";
+				power-domains = <RPMHPD_PH RPMHPD_CX>,
+						<NPUCC NPU_CORE_GDSC>;
+				power-domain-names = "cx", "core";
+				interconnects = <COMPUTE_NOC MASTER_NPU 0 MC_VIRT SLAVE_EBI_CH0 0>,
+						<GEM_NOC MASTER_AMPSS_M0 0 CONFIG_NOC SLAVE_NPU_CFG 0>;
+				interconnect-names = "npu-mem", "cpu-cfg";
+				qcom,qmp = <AOSS>;
+				memory-region = <NPU_MEM>;
+				firmware-name = "qcom/sm8250/lenovo/tb371fc/npu.mdt";
+			};
+		};
+	};
+};

@@ -1,0 +1,1 @@
+obj-m := qcom_npu.o npu-overlay-test.o
