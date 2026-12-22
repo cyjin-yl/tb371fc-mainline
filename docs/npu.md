@@ -11,7 +11,7 @@ Firmware stays on the device: it is read from the tablet's `modem`/`firmware_mnt
 |---|---|---|
 | NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Probes on the tablet (2026-12-23, 7.3.10, image `clean4`)**: loaded by hand, no hang, all clocks registered, and the GDSC shows as off. PLL rates read back as 600 (PLL0), 1500 (PLL1) and 300 MHz (Q6SS). Since then the GDSC and all clocks have been switched on too, see "State on the tablet". | [`patches/npu/`](../patches/npu/) 0001–0003 |
 | Firmware start (PAS 23) | **works** with the first bring-up driver; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
-| DRM accel driver: buffers, networks, jobs, recovery, power management | written, builds, passes against a simulated firmware. **Not run on the tablet yet** | `npu/`, see "The driver" |
+| DRM accel driver: buffers, networks, jobs, recovery, power management | works on the tablet (2026-12-23). No real network has run | `npu/`, see "The driver" |
 
 Notes on `npucc` (details in the patch commit messages):
 - Per-clock `vdd_cx` voting is dropped. The controller sits on CX through `power-domains`/`required-opps`. CX levels per NPU power level belong in the consumer's OPP table.
@@ -160,7 +160,11 @@ Results on the tablet (2026-12-23 06:06–06:08, image `npu1`: 7.3.10 with `DRM_
 | `rmmod` and load again | the node goes and comes back, cold start and ping ok |
 | Firmware from `/usr/lib/firmware/qcom/sm8250/lenovo/tb371fc/` | ok, no firmware path setting needed |
 
-Not run on the tablet: the invalid network (`npu-test -L`, step 7; it can crash the firmware, so it waits for a moment when a reboot is due anyway), suspend (step 6), a crash or watchdog bite of the firmware, and any real network.
+Also run: the invalid network (`npu-test -L`, 06:09). The firmware **accepted** it (status 0), the unload worked and property reads and a ping still answered. So a successful load does not prove that a network is valid; a wrong one may only fail when it is executed. The test does not execute it.
+
+Autoload (06:11): after a restart `npucc_sm8250` and `qcom_npu` load by themselves at about 8 s, the node has mode 0660 `root:render`, the firmware loads from `/usr/lib/firmware` (cold start 80 ms) and answers a ping.
+
+Not run on the tablet: suspend (step 6, waits for the SD card fix), a crash or watchdog bite of the firmware, executing an invalid network, and any real network.
 
 Test plan for the tablet, in this order; look at `dmesg` and `state` after each step:
 1. `ls -l /dev/accel/accel0` and `getfacl`: only the group chosen above has access. Then `npu-test`: buffers and argument checks. Does not start the firmware.
