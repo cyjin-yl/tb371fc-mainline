@@ -1,0 +1,26 @@
+From: tb371fc <tb371fc@localhost>
+Date: Wed, 23 Dec 2026 04:40:00 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: charge at up to 3 A
+
+The stock device tree charges this battery with 3.0 A between 0 and 50
+degrees C. The 2 A in the battery node was a cautious first value.
+
+The float voltage stays at 4.40 V, which the boot firmware programs, below
+the 4.45 V of the stock tables.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -83,7 +83,7 @@
+ 
+ 	battery: battery {
+ 		compatible = "simple-battery";
+-		constant-charge-current-max-microamp = <2000000>;
++		constant-charge-current-max-microamp = <3000000>;
+ 		constant-charge-voltage-max-microvolt = <4400000>;
+ 	};
+ 
+-- 
+2.43.0

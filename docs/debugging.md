@@ -873,9 +873,20 @@ What the kernel side needed is in the [import log](import-log.md#parity-with-612
 - **`/dev/dma_heap/*` for the seat user.** libcamera's soft ISP allocates its buffers from the dma-buf heap. The heap was mode 0660, group `video`, and the desktop user is not in that group, so GNOME Snapshot said no camera was found. The fix is `TAG+="uaccess"` for `SUBSYSTEM=="dma_heap"` (`70-tb371fc-dma-heap.rules`), which gives the heap to the active seat's user like every other camera node, not a group membership.
 - **The sensors' black level.** Both sensors output a pedestal of 64 (10-bit). libcamera's simple pipeline has no `CameraSensorHelper` for HI-1339 or S5K4H7, so it does not know it, and the picture came out grey and washed out. `/etc/libcamera/ipa/simple/<sensor>.yaml` sets `BlackLevel: blackLevel: 4096` (the 16-bit scale) and keeps the default `Awb`, `Adjust` and `Agc`. The back camera has looked right since then.
 - **Orientation.** The DT `rotation` is the angle by which the image must be turned counter-clockwise to be upright. The front sensor's `rotation = <270>` is correct (the image needs 90° clockwise); applications that honour the property, such as Snapshot, turn it.
+- **Bayer order of the front camera (2026-12-23, patch 0024).** `hi1339` reported `SGRBG10`; it is `SRGGB10`. The strong green cast is gone: green/red in the bright areas went from 1.65 to 0.92. The green position is measured. That red is (0,0) is inferred from the stock white points; the colours still need a look by a person. If faces look blue, red and blue are swapped and it is `SBGGR10`. An earlier note here had the green pixels on (0,0) and (1,1), which was wrong.
+- **Colour matrices of both cameras (2026-12-23).** The software ISP had none, so colours were pale and off. The `Ccm` entries in both yaml files are the stock matrices (`cc13`, 7 colour temperatures). The yaml files were also missing on the tablet, so the black level was not removed either.
+
+How to check a Bayer order, without looking at a picture:
+1. Capture a raw frame with `cam -c N -s role=raw --capture=25 --file=...` and average the four phases per tile, after removing the pedestal (64).
+2. The two phases that are equal in every tile are green. In white light they are also the brightest.
+3. Divide the other two by green and compare with the stock white points (`refPtV1` in the `com.qti.tuned.*` file: pairs of R/G and B/G). One assignment lies near the curve, the other does not. If both do, photograph something red.
+4. An average of the processed picture shows a green cast, but not a red/blue swap: the white balance hides that.
+
+To replace a sensor driver without a reboot: stop `wireplumber` (it holds the camera nodes), `modprobe -r qcom_camss`, `rmmod` the sensor, `insmod` the signed new one, `modprobe qcom_camss`, start `wireplumber`. Capture a frame afterwards.
+
+To read stock tuning: the files are in `/vendor/lib64/camera` (mount `vendor_a` read-only). A symbol entry has a name and, at +48 and +56, the offset and size of its data. Offsets count from the start of the data section, which you find by matching one known block. Colour matrices are 72-byte records: start and end of the colour temperature range, then nine floats. The files stay on the device.
 
 Open:
-- **Front camera colour.** Still grey and bluish after the black level fix. Raw frames show the green pairs on (0,0) and (1,1) and the other two phases unequal, which fits red and blue being swapped: the driver reports `SGRBG10`, and ml11 tests `SGBRG10`. If confirmed, the change becomes a series patch.
 - **Sensor helpers.** Without a `CameraSensorHelper`, libcamera's AGC does not know the gain model: S5K4H7 gain = code / 32 (0x20–0x400), HI-1339 gain = code / 16 (16–256). Helpers for both belong upstream in libcamera.
 
 ## Clock at boot (RTC)

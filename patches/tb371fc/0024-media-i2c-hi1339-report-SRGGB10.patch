@@ -1,0 +1,47 @@
+From: tb371fc <tb371fc@localhost>
+Date: Wed, 23 Dec 2026 04:40:00 +0800
+Subject: [PATCH] media: i2c: hi1339: report SRGGB10
+
+The driver reported SGRBG10. In raw frames of both modes the two equal, and
+brightest, phases are (1,0) and (0,1), so those are the green pixels and
+(0,0) and (1,1) are red and blue. Demosaicing with the wrong pattern gave a
+strong green cast.
+
+Red is (0,0): the ratios to green of the two phases then fall on the white
+points of the stock tuning (R/G 0.513, B/G 0.391 for TL84; about 0.50 and
+0.42 measured). With blue there they fall far from all of them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+--- a/drivers/media/i2c/hi1339.c
++++ b/drivers/media/i2c/hi1339.c
+@@ -258,7 +258,7 @@
+ static void hi1339_update_format(const struct hi1339_mode *mode,
+ 				 struct v4l2_mbus_framefmt *fmt)
+ {
+-	fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	fmt->code = MEDIA_BUS_FMT_SRGGB10_1X10;
+ 	fmt->width = mode->width;
+ 	fmt->height = mode->height;
+ 	fmt->field = V4L2_FIELD_NONE;
+@@ -303,7 +303,7 @@
+ {
+ 	if (code->index)
+ 		return -EINVAL;
+-	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
++	code->code = MEDIA_BUS_FMT_SRGGB10_1X10;
+ 	return 0;
+ }
+ 
+@@ -312,7 +312,7 @@
+ 				  struct v4l2_subdev_frame_size_enum *fse)
+ {
+ 	if (fse->index >= ARRAY_SIZE(hi1339_modes) ||
+-	    fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
++	    fse->code != MEDIA_BUS_FMT_SRGGB10_1X10)
+ 		return -EINVAL;
+ 	fse->min_width = hi1339_modes[fse->index].width;
+ 	fse->max_width = fse->min_width;
+-- 
+2.43.0

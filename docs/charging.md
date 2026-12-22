@@ -4,7 +4,7 @@ The vendor values were read on 2026-12-23 from `dtbo_a` on the tablet, entry 2 (
 
 | Item | Vendor DT property | Vendor | Ours |
 | --- | --- | --- | --- |
-| Battery current, 0-50 °C | `qcom,jeita-fcc-ranges` | **3.0 A** in all three ranges (0-15, 15-45, 45-50 °C) | 2.0 A, 0-45 °C |
+| Battery current, 0-50 °C | `qcom,jeita-fcc-ranges` | **3.0 A** in all three ranges (0-15, 15-45, 45-50 °C) | 3.0 A, 0-45 °C (patch 0025, not booted yet; 2.0 A before) |
 | Absolute battery current | `qcom,fcc-max-ua`, `qcom,fastchg-current-ma` | 6.0 A | - |
 | Float voltage | `qcom,jeita-fv-ranges` | 4.45 V | 4.40 V |
 | Absolute float voltage | `qcom,fv-max-uv` | 4.49 V | - |
@@ -22,6 +22,6 @@ The battery has 597 cycles and a full capacity of 7.92 Ah of 10.0 Ah, so 3 A is 
 
 What limits the rate now: at 5 V 3 A the input is 15 W and the system takes part of it, so 3 A into the battery (about 12 W) is out of reach at 5 V. It takes 9 V. The order is:
 
-1. battery limit 2 A to 3 A, float voltage kept at 4.40 V;
+1. battery limit 2 A to 3 A, float voltage kept at 4.40 V (patch 0025, in the next image);
 2. current steps by temperature, before more input power;
 3. 9 V: allow 9 V on USBIN (`USBIN_ADAPTER_ALLOW_OVERRIDE`), set the AICL threshold, then offer the 9 V PDO.
