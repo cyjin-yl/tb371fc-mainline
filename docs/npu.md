@@ -164,7 +164,9 @@ Also run: the invalid network (`npu-test -L`, 06:09). The firmware **accepted** 
 
 Autoload (06:11): after a restart `npucc_sm8250` and `qcom_npu` load by themselves at about 8 s, the node has mode 0660 `root:render`, the firmware loads from `/usr/lib/firmware` (cold start 80 ms) and answers a ping.
 
-Not run on the tablet: suspend (step 6, waits for the SD card fix), a crash or watchdog bite of the firmware, executing an invalid network, and any real network.
+Suspend (06:38, image `sd1`): `systemctl suspend` with `boot` at 1. The firmware was stopped, and after the resume it started warm (9 ms) and answered. Also ok after seven suspends with the NPU off.
+
+Not run on the tablet: suspend with a network loaded, a crash or watchdog bite of the firmware, executing an invalid network, and any real network.
 
 Test plan for the tablet, in this order; look at `dmesg` and `state` after each step:
 1. `ls -l /dev/accel/accel0` and `getfacl`: only the group chosen above has access. Then `npu-test`: buffers and argument checks. Does not start the firmware.
@@ -172,7 +174,7 @@ Test plan for the tablet, in this order; look at `dmesg` and `state` after each 
 3. `force_cold` off: `echo 0 > boot`, `echo 1 > boot`, `ping`. **First test of the warm stop and start.**
 4. `inject_timeout`, then `ping` twice: the first fails, the second must work. Then `echo 0 > boot`, else the next step cannot see the firmware stop.
 5. `npu-test -f`, wait two seconds: `state` must say `loaded`, powered 0.
-6. System suspend and resume, idle and with `boot` at 1. Only from a root that is not on the SD card: the card is lost on resume ([debugging.md](debugging.md)), which has nothing to do with the NPU.
+6. System suspend and resume, idle and with `boot` at 1. Needs the SD card fix (patch 0026) when the root is on the card.
 7. Last, because it can crash the firmware: `npu-test -L` loads an invalid network.
 
 Not known: what a successful load, run or unload looks like, the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).

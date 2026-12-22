@@ -22,13 +22,15 @@ only gates clocks and leaves the card powered.
 
 The vendor's own sdhci-msm code (posted to linux-mmc in 2022) lowers
 this GPIO on every BUS_OFF, raises it on every BUS_ON and waits 100 ms.
-Do the same: drop the hog and hand the line to sdhci-msm, which already
+Do likewise: drop the hog and hand the line to sdhci-msm, which already
 switches an optional "redriver-power" GPIO with the bus power. The wait is
 the generic post-power-on-delay-ms. The core applies it twice per power-up,
 so a card power-up now takes 200 ms instead of 20 ms.
 
-That the redriver keeps its mode while powered, and that this is what
-breaks the re-initialisation, is inferred; there is no public datasheet.
+With this the card survived 8 of 8 s2idle cycles with the root file
+system on it. That the redriver keeps its mode while powered is inferred;
+there is no public datasheet. Unlike the vendor code, the wait comes after
+the card supplies are on, not before.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
