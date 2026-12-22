@@ -10,8 +10,8 @@ Firmware stays on the device: it is read from the tablet's `modem`/`firmware_mnt
 | Piece | State | Where |
 |---|---|---|
 | NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Probes on the tablet (2026-12-23, 7.3.10, image `clean4`)**: loaded by hand, no hang, all clocks registered, and the GDSC shows as off. PLL rates read back as 600 (PLL0), 1500 (PLL1) and 300 MHz (Q6SS). Since then the GDSC and all clocks have been switched on too, see "State on the tablet". | [`patches/npu/`](../patches/npu/) 0001–0003 |
-| Firmware start (PAS 23) | **works** in `npu/qcom_npu.c`; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
-| IPC, buffers, network exec | not started | |
+| Firmware start (PAS 23) | **works** with the first bring-up driver; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
+| DRM accel driver: buffers, networks, jobs, recovery, power management | written, builds, passes against a simulated firmware. **Not run on the tablet yet** | `npu/`, see "The driver" |
 
 Notes on `npucc` (details in the patch commit messages):
 - Per-clock `vdd_cx` voting is dropped. The controller sits on CX through `power-domains`/`required-opps`. CX levels per NPU power level belong in the consumer's OPP table.
@@ -67,7 +67,7 @@ How it works:
 
 ## State on the tablet (2026-12-23, 7.3.10, image `clean4`)
 
-Tried with the out-of-tree driver `npu/qcom_npu.c` and a run-time overlay, no new boot image needed.
+Tried with the single-file bring-up driver that `npu/npu_fw.c` comes from, and a run-time overlay, no new boot image needed.
 
 | Step | Result |
 |---|---|
@@ -85,7 +85,7 @@ The sequence now also waits for the DSP core's power controller to go off (TCSR 
 Open before networks can run:
 1. **A compiled network.** The firmware takes only networks compiled for it (ACO). The format is not public and there is no open compiler. See "Getting a compiled network" below.
 2. **Upstream rule:** DRM drivers need a real open user space before they can be merged. Until there is one, the driver stays out of tree and its ioctls are unstable.
-3. Driver work: GEM buffers in the 32-bit SMMU address space, a reply dispatcher outside `ping`, recovery after a firmware crash, warm stop/start without TrustZone, stop and restart around suspend (it refuses to suspend while powered now).
+3. The new driver on the tablet: see "The driver".
 
 Lessons:
 - `qcom_scm_pas_supported()` returns 0 on this TrustZone for every image, also for the ADSP and CDSP that are running. Do not use it as a check.
@@ -105,6 +105,59 @@ Order of work:
 3. **IPC (loopback done):** the `GET_INFO`/properties round trip is next.
 4. **Buffer mapping and network load/exec**, then the thermal and power levels.
 
+## The driver
+
+An out-of-tree DRM accel driver in `npu/`, one module `qcom_npu.ko`. The interface is unstable until a network has run through it.
+
+| File | Content |
+|---|---|
+| `qcom_npu_accel.h` | the ioctls, for user space too |
+| `npu_drv.c` | DRM device, `GET_PARAM`, power management, debugfs, probe |
+| `npu_fw.c` | power, queues, interrupts, firmware start, stop and recovery |
+| `npu_gem.c` | buffers |
+| `npu_job.c` | networks and jobs |
+| `tools/npu-test.c` | test program, only libc and kernel headers |
+
+How it behaves:
+- One open client at a time (`EBUSY` for the second), because all networks share one address space and addresses inside a network cannot be checked. Closing the node ends the mapping of every buffer for the NPU, also of buffers that another process still holds as a dma-buf.
+- The driver refuses to start without an SMMU domain that translates (`iommu.passthrough=1`), because a network could then reach physical memory.
+- A job waits for its input fence. Closing the node ends that wait and cancels the jobs that have not started; only the running job is waited for.
+- The firmware starts at the first use. One second after the last use it is stopped warm: it stays in memory and TrustZone is not involved. While a network is loaded it stays on.
+- After a timeout, a watchdog bite or an error interrupt the firmware is stopped completely, all networks are lost, and waiting jobs fail. The next use starts it again.
+- System suspend waits for the running job and stops the firmware. Networks are lost; load them again. If one was loaded, the firmware is stopped completely and the next start is a cold one, because it is not known if it would remember the network. The downstream driver never stops the firmware with a network loaded.
+
+Who may open the node: the file mode is the only access control, and whoever may open it can load networks nobody has checked, crash the firmware and keep the only client slot. Give it to one group. The kernel creates the node with mode 0600, but systemd's default rules are believed to give accel nodes to `render`, often with 0666 (not checked on the tablet). A udev rule, for example `/etc/udev/rules.d/71-npu.rules`, with a group `npu` made by `groupadd -r npu`:
+
+```
+SUBSYSTEM=="accel", KERNEL=="accel*", DRIVERS=="qcom-npu", GROUP="npu", MODE="0660", TAG-="uaccess"
+```
+
+On Android the same in `ueventd.rc` (not tried; pick the group of the service that uses the NPU):
+
+```
+subsystem accel
+    devname uevent_devname
+
+/dev/accel/accel0    0660    system    system
+```
+
+debugfs, `/sys/kernel/debug/npu/`: `boot`, `ping`, `props`, `state` as before, `force_cold` (every start goes through TrustZone) and `inject_timeout` (ignore the next reply).
+
+Checked: `W=1`, sparse and checkpatch. The driver code also ran in a virtual machine with KASAN and lockdep, with the registers, clocks, TrustZone and firmware replaced by a simulation. That covers the locking, error paths, job order, suspend and unload. It says nothing about the hardware: the simulated firmware behaves as we think the real one does, and there was no SMMU.
+
+Test plan for the tablet, in this order; look at `dmesg` and `state` after each step:
+1. `ls -l /dev/accel/accel0` and `getfacl`: only the group chosen above has access. Then `npu-test`: buffers and argument checks. Does not start the firmware.
+2. `force_cold` on: `echo 1 > boot`, `ping`, `props`, then `echo 0 > boot`, `echo 1 > boot`, `ping`. `dmesg` must say `cold start` both times. This is the path that is known to work.
+3. `force_cold` off: `echo 0 > boot`, `echo 1 > boot`, `ping`. **First test of the warm stop and start.**
+4. `inject_timeout`, then `ping` twice: the first fails, the second must work. Then `echo 0 > boot`, else the next step cannot see the firmware stop.
+5. `npu-test -f`, wait two seconds: `state` must say `loaded`, powered 0.
+6. System suspend and resume, idle and with `boot` at 1.
+7. Last, because it can crash the firmware: `npu-test -L` loads an invalid network.
+
+Not known: what a successful load, run or unload looks like, the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
+
+The overlay can be removed with the accel node or an exported dma-buf still open: the driver unmaps all buffers first. This was only tried in the simulation, so close them first on the tablet.
+
 ## One interface for Linux and Android
 
 Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody who ports Android to this kernel can use the same driver.
@@ -119,7 +172,7 @@ Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody wh
 Rules that follow:
 - No Android-only kernel interface: no `/dev/msm_npu`, no ION handles, no vendor hooks. This replaces the earlier idea of keeping the `msm_npu.h` ioctls. If the stock `libnpu.so` is ever used, a user space shim translates its ioctls.
 - Do not build on NNAPI: Google deprecated it in Android 15 and points to LiteRT.
-- Android needs only integration on top: a `ueventd` rule for the node, SELinux labels and the firmware path.
+- Android needs only integration on top: a `ueventd` rule for the node (see "The driver"), SELinux labels and the firmware path.
 - The Hexagon CDSP is separate and already has a mainline interface (`fastrpc`). Qualcomm has posted an accel driver for it (`accel/qda`, v2 in August 2026); it was not found merged.
 
 Not checked: whether LiteRT on Android accepts a third-party NPU delegate in every app (its own NPU path uses vendor packages), and whether Teflon builds with the NDK. Neither changes the kernel interface.

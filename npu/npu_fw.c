@@ -1,40 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Qualcomm SM8250 NPU (NPU v2, "msm_npu" downstream): bring-up driver.
+ * Qualcomm SM8250 NPU (NPU v2, "msm_npu" downstream) driver: power, firmware
+ * and messages.
  *
  * Powers the block, lets TrustZone authenticate and start the firmware (PAS
  * 23) and talks to it through the HFI queues in TCM. The sequence and register
  * layout follow the GPL-2.0 downstream driver:
  *   Copyright (c) 2017-2021, The Linux Foundation. All rights reserved.
- *
- * There is no user interface for running networks yet, only debugfs:
- *   npu/power  1/0: power the block without starting firmware
- *   npu/boot   1/0: start or stop the firmware
- *   npu/ping   write: send a loopback command and wait for the reply
- *   npu/props  ask the firmware for its version and capabilities
- *   npu/state  registers and queue indices
  */
-#include <linux/bitfield.h>
-#include <linux/clk.h>
-#include <linux/completion.h>
-#include <linux/debugfs.h>
-#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
-#include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
-#include <linux/reset.h>
+#include <linux/seq_file.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <dt-bindings/power/qcom,rpmhpd.h>
+
+#include "npu.h"
 
 #define NPU_PAS_ID			23
 
@@ -74,7 +66,6 @@
 #define IPC_TCM_OFFSET			0x18000
 #define QTBL_VERSION			0x87654321
 #define QHDR_TYPE			0x01010000
-#define NPU_IPC_BUF_WORDS		1024
 
 enum { Q_CMD_HIGH, Q_APPS_EXEC, Q_DSP_EXEC, Q_APPS_RSP, Q_DSP_RSP, Q_LOG, Q_NUM };
 
@@ -90,30 +81,20 @@ struct npu_qhdr {
 	u32 read_idx, write_idx;
 };
 
-#define IPC_CMD_LOOPBACK		0x00000008
-#define IPC_CMD_NOTIFY_PWR		0x0000000b
-#define IPC_CMD_GET_PROPERTY		0x0000000d
-#define IPC_MSG_LOOPBACK_DONE		0x00010005
-#define IPC_MSG_GET_PROPERTY_DONE	0x00010009
-#define NPU_PROP_WORDS			8
 #define PWR_PRE_NOTIFY			1
 #define PWR_POST_NOTIFY			2
 #define PWRLEVEL_LOWSVS			1	/* lowest level in the downstream DT */
 #define PWRLEVEL_OFF			0xffffffff
 
-struct npu_cmd {
-	u32 size, type, trans_id, flags;
-	u32 arg[3 + NPU_PROP_WORDS];
-};
-
-#define NPU_CMD_SIZE(args)	(offsetof(struct npu_cmd, arg) + (args) * sizeof(u32))
+#define NPU_CMD_TIMEOUT_MS		20000	/* as downstream */
+#define NPU_ACK_TIMEOUT_MS		5000
 
 struct npu_clk {
 	const char *name;
 	unsigned long rate;	/* at the lowest power level, 0: leave alone */
 };
 
-static const struct npu_clk npu_clks[] = {
+static const struct npu_clk npu_clks[NPU_NUM_CLKS] = {
 	{ "xo" }, { "core", 100000000 },
 	{ "cal_hm0", 300000000 }, { "cal_hm1", 300000000 },
 	{ "cal_hm0_cdc", 300000000 }, { "cal_hm1_cdc", 300000000 },
@@ -127,29 +108,6 @@ static const struct npu_clk npu_clks[] = {
 	{ "s2p" }, { "bwmon" },
 	{ "cal_hm0_perf_cnt" }, { "cal_hm1_perf_cnt" }, { "bto_core" },
 	{ "dsp_core", 300000000 },
-};
-
-enum { IRQ_IPC, IRQ_GENERAL, IRQ_ERROR, IRQ_WDOG, IRQ_NUM };
-
-struct qcom_npu {
-	struct device *dev;
-	void __iomem *tcm, *core, *cc, *apss, *cpc;
-	phys_addr_t tcm_phys;
-	struct clk_bulk_data clks[ARRAY_SIZE(npu_clks)];
-	struct reset_control_bulk_data resets[3];
-	struct dev_pm_domain_list *pds;
-	struct icc_path *mem_path, *cfg_path;
-	struct qmp *qmp;
-	struct qcom_pas_context *pas;
-	const char *fw_name;
-	int irq[IRQ_NUM];
-	struct dentry *debugfs;
-
-	struct mutex lock;	/* power, firmware state and queues */
-	bool powered, booted, dead;
-	u32 trans_id;
-	struct completion msg, rsc_down;
-	u32 rx[NPU_IPC_BUF_WORDS];
 };
 
 /* ---- power ---- */
@@ -297,15 +255,22 @@ static int npu_send(struct qcom_npu *npu, int q, struct npu_cmd *cmd)
 	u32 *p = (u32 *)cmd, size = npu_q_size[q];
 	u32 rd = qhdr_read(npu, q, read_idx);
 	u32 wr = qhdr_read(npu, q, write_idx);
-	u32 i, space;
+	u32 i, space, tries = 5;
 
-	if (rd >= size || wr >= size || !IS_ALIGNED(rd | wr, 4))
-		return -EIO;
-	space = wr >= rd ? size - (wr - rd) : rd - wr;
-	if (space <= cmd->size)
-		return -ENOSPC;
+	for (;;) {
+		if (rd >= size || wr >= size || !IS_ALIGNED(rd | wr, 4))
+			return -EIO;
+		space = wr >= rd ? size - (wr - rd) : rd - wr;
+		if (space > cmd->size)
+			break;
+		if (!tries--)
+			return -ETIMEDOUT;
+		/* ask to be told about free space, but do not depend on it */
+		qhdr_write(npu, q, tx_req, 1);
+		msleep(20);
+		rd = qhdr_read(npu, q, read_idx);
+	}
 
-	cmd->trans_id = ++npu->trans_id;
 	for (i = 0; i < cmd->size / 4; i++) {
 		writel(p[i], data + wr);
 		wr = (wr + 4) % size;
@@ -317,10 +282,13 @@ static int npu_send(struct qcom_npu *npu, int q, struct npu_cmd *cmd)
 	return 0;
 }
 
-/* Returns the number of words, 0 if the queue is empty */
+/*
+ * Read one message into npu->msg. Returns the number of words, 0 if the queue is
+ * empty. After an error the queue cannot be used any more.
+ */
 static int npu_recv(struct qcom_npu *npu, int q)
 {
-	u32 *buf = npu->rx;
+	u32 *buf = npu->msg;
 	void __iomem *data = npu->tcm + IPC_TCM_OFFSET + npu_q_start(q);
 	u32 size = npu_q_size[q];
 	u32 rd = qhdr_read(npu, q, read_idx);
@@ -340,10 +308,9 @@ static int npu_recv(struct qcom_npu *npu, int q)
 	}
 
 	len = readl(data + rd);
-	if (len < 5 * sizeof(u32) || !IS_ALIGNED(len, 4) ||
-	    len > sizeof(npu->rx) || len > (wr + size - rd) % size) {
+	if (len < MSG_ARG * sizeof(u32) || !IS_ALIGNED(len, 4) ||
+	    len > sizeof(npu->msg) || len > (wr + size - rd) % size) {
 		dev_err(npu->dev, "queue %d: bad message length %u\n", q, len);
-		WRITE_ONCE(npu->dead, true);
 		return -EIO;
 	}
 	for (i = 0; i < len / 4; i++) {
@@ -359,11 +326,65 @@ static int npu_recv(struct qcom_npu *npu, int q)
 
 /* ---- interrupts ---- */
 
+/* The firmware is beyond help. Wakes every waiter, whoever is first recovers. */
+static void npu_fault(struct qcom_npu *npu)
+{
+	WRITE_ONCE(npu->dead, true);
+	complete(&npu->reply_done);
+	complete(&npu->rsc_down);
+	complete(&npu->rsc_up);
+	queue_work(system_dfl_long_wq, &npu->recover_work);
+}
+
+static void npu_recover_work(struct work_struct *work)
+{
+	struct qcom_npu *npu = container_of(work, struct qcom_npu, recover_work);
+
+	guard(mutex)(&npu->lock);
+	if (READ_ONCE(npu->dead))
+		npu_recover(npu);
+}
+
+/* Read all messages and hand the expected reply to npu_exec() */
+static void npu_receive(struct qcom_npu *npu)
+{
+	u32 *msg = npu->msg;
+	int words;
+
+	guard(mutex)(&npu->rx_lock);
+	while ((words = npu_recv(npu, Q_APPS_RSP)) > 0) {
+		if (npu->want_type && msg[MSG_TYPE] == npu->want_type &&
+		    msg[MSG_TRANS_ID] == npu->trans_id) {
+			memcpy(npu->reply, msg, words * sizeof(u32));
+			npu->reply_words = words;
+			npu->want_type = 0;
+			complete(&npu->reply_done);
+		} else if (msg[MSG_TYPE] == IPC_MSG_GENERAL_NOTIFY) {
+			dev_dbg(npu->dev, "notification %#x\n",
+				words > MSG_ARG ? msg[MSG_ARG] : 0);
+		} else {
+			/* for example the late reply to a command given up on */
+			dev_info_ratelimited(npu->dev, "dropped message %#x status %#x id %u\n",
+					     msg[MSG_TYPE], msg[MSG_STATUS],
+					     msg[MSG_TRANS_ID]);
+		}
+	}
+	if (words < 0)
+		npu_fault(npu);
+}
+
+/*
+ * The line is edge triggered. A new edge while the thread runs makes it run
+ * again, which IRQF_ONESHOT would leave to the interrupt controller.
+ */
 static irqreturn_t npu_ipc_irq(int irq, void *data)
 {
-	struct qcom_npu *npu = data;
+	return IRQ_WAKE_THREAD;
+}
 
-	complete(&npu->msg);
+static irqreturn_t npu_ipc_thread(int irq, void *data)
+{
+	npu_receive(data);
 	return IRQ_HANDLED;
 }
 
@@ -384,6 +405,8 @@ static irqreturn_t npu_general_irq(int irq, void *data)
 	writel(sts, npu->cc + NPU_CC_GENERAL_IRQ_CLEAR);
 	if (sts & RSC_SHUTDOWN_REQ)
 		complete(&npu->rsc_down);
+	if (sts & RSC_BRINGUP_REQ)
+		complete(&npu->rsc_up);
 	return IRQ_HANDLED;
 }
 
@@ -396,9 +419,7 @@ static irqreturn_t npu_error_irq(int irq, void *data)
 		return IRQ_NONE;
 	writel(sts, npu->cc + NPU_CC_ERROR_IRQ_CLEAR);
 	dev_err_ratelimited(npu->dev, "error interrupt, status %#x\n", sts);
-	WRITE_ONCE(npu->dead, true);
-	complete(&npu->msg);
-	complete(&npu->rsc_down);
+	npu_fault(npu);
 	return IRQ_HANDLED;
 }
 
@@ -411,9 +432,8 @@ static irqreturn_t npu_wdog_irq(int irq, void *data)
 	if (!sts)
 		return IRQ_NONE;
 	dev_err_ratelimited(npu->dev, "firmware watchdog bite, status %#x\n", sts);
-	WRITE_ONCE(npu->dead, true);
-	complete(&npu->msg);
-	complete(&npu->rsc_down);
+	WRITE_ONCE(npu->bitten, true);
+	npu_fault(npu);
 	return IRQ_HANDLED;
 }
 
@@ -447,30 +467,66 @@ static void npu_irqs_off(struct qcom_npu *npu)
 
 /* ---- firmware ---- */
 
+void npu_cmd_init(struct npu_cmd *cmd, u32 type, u32 args)
+{
+	cmd->size = struct_size(cmd, arg, args);
+	cmd->type = type;
+	cmd->flags = 0;
+}
+
+/*
+ * The firmware acknowledges in a register, not with a message. An error interrupt
+ * does not end the wait: the firmware may still be able to power down.
+ */
 static int npu_notify_power(struct qcom_npu *npu, u32 level, u32 when)
 {
-	struct npu_cmd cmd = {
-		.size = NPU_CMD_SIZE(2),
-		.type = IPC_CMD_NOTIFY_PWR,
-		.arg = { level, when },
-	};
+	DEFINE_RAW_FLEX(struct npu_cmd, cmd, arg, 2);
 	u32 val;
 	int ret;
+
+	npu_cmd_init(cmd, IPC_CMD_NOTIFY_PWR, 2);
+	cmd->arg[0] = level;
+	cmd->arg[1] = when;
 
 	val = readl(npu->core + NPU_FW_CTRL_STATUS);
 	writel(val & ~(FW_PWR_NOTIFY_DONE | FW_PWR_NOTIFY_ERR),
 	       npu->core + NPU_FW_CTRL_STATUS);
 	readl(npu->core + NPU_FW_CTRL_STATUS);
 
-	ret = npu_send(npu, Q_CMD_HIGH, &cmd);
+	scoped_guard(mutex, &npu->rx_lock)
+		cmd->trans_id = ++npu->trans_id;
+	ret = npu_send(npu, Q_CMD_HIGH, cmd);
 	if (ret)
 		return ret;
 	ret = readl_poll_timeout(npu->core + NPU_FW_CTRL_STATUS, val,
 				 (val & (FW_PWR_NOTIFY_DONE | FW_PWR_NOTIFY_ERR)) ||
-				 READ_ONCE(npu->dead), 10000, 5000000);
+				 READ_ONCE(npu->bitten),
+				 10000, NPU_ACK_TIMEOUT_MS * 1000);
 	if (ret)
 		return ret;
 	return val & FW_PWR_NOTIFY_DONE && !(val & FW_PWR_NOTIFY_ERR) ? 0 : -EIO;
+}
+
+/*
+ * Tell the firmware about a power change and wait for the DSP's power
+ * controller to ask for it. That request is acknowledged by npu_general_irq().
+ */
+static int npu_change_power(struct qcom_npu *npu, u32 level, u32 when,
+			    struct completion *rsc)
+{
+	int ret;
+
+	writel(RSC_BRINGUP_ACK_EN | RSC_SHUTDOWN_ACK_EN,
+	       npu->cc + NPU_CC_CPC_RSC_CTRL);
+	reinit_completion(rsc);
+	ret = npu_notify_power(npu, level, when);
+	if (ret)
+		return ret;
+	/* a fault before reinit_completion() did not leave a wake-up behind */
+	if (!READ_ONCE(npu->dead) &&
+	    !wait_for_completion_timeout(rsc, msecs_to_jiffies(NPU_ACK_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+	return READ_ONCE(npu->dead) ? -EIO : 0;
 }
 
 /*
@@ -488,54 +544,17 @@ static void npu_pas_stop(struct qcom_npu *npu)
 	if (ret)
 		dev_err(npu->dev, "PAS shutdown failed: %d\n", ret);
 	icc_set_bw(npu->mem_path, 0, 0);
+	npu->state = NPU_UNLOADED;
+	npu->caps_valid = false;
 }
 
-static void npu_stop(struct qcom_npu *npu)
+/* Power up and prepare everything the firmware reads when it starts */
+static int npu_prepare(struct qcom_npu *npu)
 {
-	u32 val;
-	int ret;
+	int ret = npu_power_on(npu);
 
-	if (!npu->booted)
-		return;
-
-	if (!READ_ONCE(npu->dead)) {
-		reinit_completion(&npu->rsc_down);
-		ret = npu_notify_power(npu, PWRLEVEL_OFF, PWR_PRE_NOTIFY);
-		if (!ret && !wait_for_completion_timeout(&npu->rsc_down, 5 * HZ))
-			ret = -ETIMEDOUT;
-		/* the interrupt is only the request, wait for the power off */
-		if (!ret)
-			ret = readl_poll_timeout(npu->cpc, val,
-						 !(val & NPU_CPC_PWR_ON) ||
-						 READ_ONCE(npu->dead),
-						 10000, 5000000);
-		if (ret)
-			dev_warn(npu->dev, "firmware did not shut down: %d\n", ret);
-	}
-	npu_irqs_off(npu);
-	npu->booted = false;
-	npu_pas_stop(npu);
-}
-
-static int npu_boot(struct qcom_npu *npu)
-{
-	const struct firmware *fw;
-	ktime_t start = ktime_get();
-	phys_addr_t reloc;
-	u32 val;
-	int ret;
-
-	if (npu->booted)
-		return 0;
-
-	ret = request_firmware(&fw, npu->fw_name, npu->dev);
 	if (ret)
 		return ret;
-
-	ret = npu_power_on(npu);
-	if (ret)
-		goto out_fw;
-
 	/* the block may have been left powered, start from known registers */
 	writel(RSC_BRINGUP_ACK_EN | RSC_SHUTDOWN_ACK_EN,
 	       npu->cc + NPU_CC_CPC_RSC_CTRL);
@@ -544,6 +563,111 @@ static int npu_boot(struct qcom_npu *npu)
 	writel(0, npu->core + NPU_FW_TO_HOST_EVENT);
 	writel(0, npu->core + NPU_HOST_CTRL_STATUS);
 	npu_queues_init(npu);
+	npu->dead = false;
+	npu->bitten = false;
+	return 0;
+}
+
+/*
+ * Stop a firmware that does not behave. The order matters: ask it to power down
+ * if it can still listen, else give the DSP time to finish its own crash
+ * handling; interrupts off; clocks and GDSC off; PAS shutdown. Only then nothing
+ * accesses the buffers any more and they can go. The next user starts it again.
+ */
+void npu_recover(struct qcom_npu *npu)
+{
+	u32 val;
+
+	lockdep_assert_held(&npu->lock);
+	if (npu->state != NPU_ENABLED)
+		return;
+
+	dev_warn(npu->dev, "stopping the firmware, status %#x, debug %#x\n",
+		 readl(npu->core + NPU_FW_CTRL_STATUS),
+		 readl(npu->core + NPU_FW_DEBUG_DATA));
+	WRITE_ONCE(npu->dead, true);
+	if (READ_ONCE(npu->bitten) ||
+	    npu_notify_power(npu, PWRLEVEL_OFF, PWR_PRE_NOTIFY) ||
+	    readl_poll_timeout(npu->cpc, val, !(val & NPU_CPC_PWR_ON), 10000, 500000))
+		msleep(500);
+	npu_irqs_off(npu);
+	npu->dead = false;
+	npu_pas_stop(npu);
+	npu_networks_lost(npu);
+}
+
+/*
+ * Power down and leave the firmware ready for a quick start. With a network loaded,
+ * which only system suspend does, it is stopped completely instead: it might
+ * remember the network after a warm start, but the buffer and the id get reused.
+ */
+void npu_fw_stop(struct qcom_npu *npu)
+{
+	u32 val;
+	int ret;
+
+	lockdep_assert_held(&npu->lock);
+	if (npu->state != NPU_ENABLED)
+		return;
+
+	ret = READ_ONCE(npu->dead) ? -EIO :
+	      npu_change_power(npu, PWRLEVEL_OFF, PWR_PRE_NOTIFY, &npu->rsc_down);
+	/* the interrupt is only the request, wait for the power off */
+	if (!ret)
+		ret = readl_poll_timeout(npu->cpc, val,
+					 !(val & NPU_CPC_PWR_ON) ||
+					 READ_ONCE(npu->dead),
+					 10000, NPU_ACK_TIMEOUT_MS * 1000);
+	if (ret || READ_ONCE(npu->dead)) {
+		dev_warn(npu->dev, "firmware did not power down: %d\n", ret);
+		npu_recover(npu);
+		return;
+	}
+	npu_irqs_off(npu);
+	if (npu_networks_alive(npu)) {
+		npu_pas_stop(npu);
+		npu_networks_lost(npu);
+	} else {
+		npu_power_off(npu);
+		npu->state = NPU_LOADED;
+	}
+}
+
+/* Give the firmware back to TrustZone */
+void npu_fw_unload(struct qcom_npu *npu)
+{
+	npu_fw_stop(npu);
+	if (npu->state == NPU_LOADED)
+		npu_pas_stop(npu);
+}
+
+static int npu_start_warm(struct qcom_npu *npu)
+{
+	int ret = npu_prepare(npu);
+
+	if (ret)
+		return ret;
+	npu_irqs_on(npu);
+	npu->state = NPU_ENABLED;
+	ret = npu_change_power(npu, PWRLEVEL_LOWSVS, PWR_POST_NOTIFY, &npu->rsc_up);
+	if (ret)
+		npu_recover(npu);
+	return ret;
+}
+
+static int npu_start_cold(struct qcom_npu *npu)
+{
+	const struct firmware *fw;
+	phys_addr_t reloc;
+	u32 val;
+	int ret;
+
+	ret = request_firmware(&fw, npu->fw_name, npu->dev);
+	if (ret)
+		return ret;
+	ret = npu_prepare(npu);
+	if (ret)
+		goto out_fw;
 
 	ret = qcom_mdt_pas_load(npu->pas, fw, npu->fw_name, &reloc);
 	if (ret) {
@@ -557,30 +681,24 @@ static int npu_boot(struct qcom_npu *npu)
 	}
 	qcom_pas_metadata_release(npu->pas);
 
-	npu->dead = false;
 	ret = readl_poll_timeout(npu->core + NPU_FW_CTRL_STATUS, val,
 				 val & FW_MAIN_THREAD_READY, 10000, 10000000);
 	if (ret) {
 		dev_err(npu->dev, "firmware not ready, status %#x, debug %#x\n",
 			val, readl(npu->core + NPU_FW_DEBUG_DATA));
-		goto err_shutdown;
+		npu_pas_stop(npu);
+		goto out_fw;
 	}
 
 	npu_irqs_on(npu);
-	npu->booted = true;
-	dev_info(npu->dev, "firmware ready after %lld ms, status %#x\n",
-		 ktime_ms_delta(ktime_get(), start), val);
-
+	npu->state = NPU_ENABLED;
 	ret = npu_notify_power(npu, PWRLEVEL_LOWSVS, PWR_POST_NOTIFY);
 	if (ret) {
 		dev_err(npu->dev, "power level not acknowledged: %d\n", ret);
-		npu_stop(npu);
+		npu_recover(npu);
 	}
 	goto out_fw;
 
-err_shutdown:
-	npu_pas_stop(npu);
-	goto out_fw;
 err_metadata:
 	qcom_pas_metadata_release(npu->pas);
 	npu_power_off(npu);
@@ -589,148 +707,168 @@ out_fw:
 	return ret;
 }
 
-/*
- * Send a command and wait for its reply, which is left in npu->rx. Returns the
- * number of words. Other messages are only logged.
- */
-static int npu_exec(struct qcom_npu *npu, struct npu_cmd *cmd, u32 reply)
+static int npu_fw_start(struct qcom_npu *npu)
 {
-	unsigned long end = jiffies + 5 * HZ;
+	ktime_t start = ktime_get();
+	bool warm;
 	int ret;
 
-	if (!npu->booted)
-		return -ENODEV;
+	/* the recovery work may not have run yet */
+	if (npu->state == NPU_ENABLED && READ_ONCE(npu->dead))
+		npu_recover(npu);
+	if (npu->state == NPU_ENABLED)
+		return 0;
+	if (npu->state == NPU_LOADED && READ_ONCE(npu->force_cold))
+		npu_fw_unload(npu);
 
-	reinit_completion(&npu->msg);
-	if (READ_ONCE(npu->dead))
-		return -EIO;
-	ret = npu_send(npu, Q_APPS_EXEC, cmd);
-	if (ret)
-		return ret;
-
-	do {
-		wait_for_completion_timeout(&npu->msg, HZ / 10);
-		while ((ret = npu_recv(npu, Q_APPS_RSP)) > 0) {
-			if (npu->rx[1] == reply && npu->rx[3] == cmd->trans_id)
-				return ret;
-			dev_info(npu->dev, "message %#x status %#x id %u, %d words\n",
-				 npu->rx[1], npu->rx[2], npu->rx[3], ret);
+	warm = npu->state == NPU_LOADED;
+	if (warm) {
+		ret = npu_start_warm(npu);
+		if (ret) {
+			dev_warn(npu->dev, "warm start failed: %d\n", ret);
+			if (npu->state != NPU_UNLOADED)
+				return ret;	/* no power */
+			warm = false;
 		}
+	}
+	if (!warm) {
+		ret = npu_start_cold(npu);
+		if (ret)
+			return ret;
+	}
+	dev_info(npu->dev, "firmware ready after %lld ms, %s start\n",
+		 ktime_ms_delta(ktime_get(), start), warm ? "warm" : "cold");
+	return 0;
+}
+
+/*
+ * Lock the NPU with the firmware running. The runtime PM reference comes before
+ * the lock, because the suspend callback takes the lock. It only keeps the
+ * firmware from being stopped; starting it is up to us, since recovery and system
+ * suspend stop it behind the back of runtime PM.
+ */
+int npu_get(struct qcom_npu *npu)
+{
+	int ret;
+
+	for (;;) {
+		ret = wait_event_interruptible(npu->resumed,
+					       !READ_ONCE(npu->suspended));
+		if (ret)
+			return ret;
+		ret = pm_runtime_resume_and_get(npu->dev);
 		if (ret < 0)
 			return ret;
-		if (READ_ONCE(npu->dead))
-			return -EIO;
-	} while (time_before(jiffies, end));
-
-	return -ETIMEDOUT;
+		if (mutex_lock_interruptible(&npu->lock)) {
+			ret = -ERESTARTSYS;
+			break;
+		}
+		if (!npu->suspended) {
+			ret = npu_fw_start(npu);
+			if (!ret)
+				return 0;
+			mutex_unlock(&npu->lock);
+			break;
+		}
+		mutex_unlock(&npu->lock);
+		pm_runtime_put_autosuspend(npu->dev);
+	}
+	pm_runtime_put_autosuspend(npu->dev);
+	return ret;
 }
 
-static int npu_ping(struct qcom_npu *npu)
+void npu_put(struct qcom_npu *npu)
 {
-	struct npu_cmd cmd = {
-		.size = NPU_CMD_SIZE(1),
-		.type = IPC_CMD_LOOPBACK,
-		.arg = { 0x0a5a5a5a },
-	};
-	int ret = npu_exec(npu, &cmd, IPC_MSG_LOOPBACK_DONE);
+	mutex_unlock(&npu->lock);
+	pm_runtime_put_autosuspend(npu->dev);
+}
 
+/*
+ * Send a command and wait for its reply, which is left in npu->reply. Returns the
+ * number of words, at least min_words. After an error the firmware has been
+ * stopped, so it does not use any buffer, and all networks are lost.
+ */
+int npu_exec(struct qcom_npu *npu, struct npu_cmd *cmd, u32 reply, u32 min_words)
+{
+	unsigned int timeout = NPU_CMD_TIMEOUT_MS;
+	int ret, words;
+
+	lockdep_assert_held(&npu->lock);
+	if (npu->state != NPU_ENABLED)
+		return -EIO;
+
+	if (READ_ONCE(npu->inject_timeout)) {
+		WRITE_ONCE(npu->inject_timeout, false);
+		dev_info(npu->dev, "ignoring the reply to the next command\n");
+		reply = 0;
+		timeout = 100;
+	}
+
+	reinit_completion(&npu->reply_done);
+	scoped_guard(mutex, &npu->rx_lock) {
+		cmd->trans_id = ++npu->trans_id;
+		npu->want_type = reply;
+		npu->reply_words = 0;
+	}
+	ret = READ_ONCE(npu->dead) ? -EIO : npu_send(npu, Q_APPS_EXEC, cmd);
+	/* if nothing came, look once more in case a doorbell was lost */
+	if (!ret && !wait_for_completion_timeout(&npu->reply_done,
+						 msecs_to_jiffies(timeout)))
+		npu_receive(npu);
+	scoped_guard(mutex, &npu->rx_lock) {
+		npu->want_type = 0;
+		words = npu->reply_words;
+	}
+	if (words && words >= min_words)
+		return words;
+
+	if (!ret)
+		ret = words || READ_ONCE(npu->dead) ? -EIO : -ETIMEDOUT;
+	dev_err(npu->dev, "command %#x failed: %d\n", cmd->type, ret);
+	npu_recover(npu);
+	return ret;
+}
+
+/* Returns the number of words in npu->reply; its status says if they are valid */
+int npu_get_property(struct qcom_npu *npu, u32 id)
+{
+	DEFINE_RAW_FLEX(struct npu_cmd, cmd, arg, 3 + NPU_NUM_CAPS);
+
+	npu_cmd_init(cmd, IPC_CMD_GET_PROPERTY, 3 + NPU_NUM_CAPS);
+	cmd->arg[0] = id;
+	cmd->arg[1] = NPU_NUM_CAPS;
+	return npu_exec(npu, cmd, IPC_MSG_GET_PROPERTY_DONE, MSG_ARG);
+}
+
+int npu_ping(struct qcom_npu *npu)
+{
+	DEFINE_RAW_FLEX(struct npu_cmd, cmd, arg, 1);
+	int ret;
+
+	npu_cmd_init(cmd, IPC_CMD_LOOPBACK, 1);
+	cmd->arg[0] = 0x0a5a5a5a;
+	ret = npu_exec(npu, cmd, IPC_MSG_LOOPBACK_DONE, MSG_ARG + 1);
 	if (ret < 0)
 		return ret;
-	return ret >= 6 && !npu->rx[2] && npu->rx[5] == cmd.arg[0] ? 0 : -EIO;
+	return !npu->reply[MSG_STATUS] && npu->reply[MSG_ARG] == cmd->arg[0] ? 0 : -EIO;
 }
 
-/* ---- debugfs ---- */
-
-static int npu_power_set(void *data, u64 val)
+void npu_state_print(struct qcom_npu *npu, struct seq_file *s)
 {
-	struct qcom_npu *npu = data;
-
-	guard(mutex)(&npu->lock);
-	if (npu->booted)
-		return -EBUSY;
-	if (val)
-		return npu_power_on(npu);
-	npu_power_off(npu);
-	return 0;
-}
-
-static int npu_power_get(void *data, u64 *val)
-{
-	*val = ((struct qcom_npu *)data)->powered;
-	return 0;
-}
-DEFINE_DEBUGFS_ATTRIBUTE(npu_power_fops, npu_power_get, npu_power_set, "%llu\n");
-
-static int npu_boot_set(void *data, u64 val)
-{
-	struct qcom_npu *npu = data;
-
-	guard(mutex)(&npu->lock);
-	if (val)
-		return npu_boot(npu);
-	npu_stop(npu);
-	return 0;
-}
-
-static int npu_boot_get(void *data, u64 *val)
-{
-	*val = ((struct qcom_npu *)data)->booted;
-	return 0;
-}
-DEFINE_DEBUGFS_ATTRIBUTE(npu_boot_fops, npu_boot_get, npu_boot_set, "%llu\n");
-
-static int npu_ping_set(void *data, u64 val)
-{
-	struct qcom_npu *npu = data;
-
-	guard(mutex)(&npu->lock);
-	return npu_ping(npu);
-}
-DEFINE_DEBUGFS_ATTRIBUTE(npu_ping_fops, NULL, npu_ping_set, "%llu\n");
-
-static int npu_props_show(struct seq_file *s, void *unused)
-{
-	static const struct { u32 id; const char *name; } props[] = {
-		{ 0x1003, "hw_version" }, { 0x1004, "fw_version" },
-		{ 0x1005, "fw_caps" }, { 0x1000, "dcvs_mode" },
-		{ 0x1001, "dcvs_mode_max" }, { 0x1002, "clk_gating_mode" },
-	};
-	struct qcom_npu *npu = s->private;
-	int i, j, ret;
-
-	guard(mutex)(&npu->lock);
-	for (i = 0; i < ARRAY_SIZE(props); i++) {
-		struct npu_cmd cmd = {
-			.size = NPU_CMD_SIZE(3 + NPU_PROP_WORDS),
-			.type = IPC_CMD_GET_PROPERTY,
-			.arg = { props[i].id, NPU_PROP_WORDS },
-		};
-
-		ret = npu_exec(npu, &cmd, IPC_MSG_GET_PROPERTY_DONE);
-		seq_printf(s, "%#x %-17s", props[i].id, props[i].name);
-		if (ret < 0) {
-			seq_printf(s, "error %d\n", ret);
-			continue;
-		}
-		seq_printf(s, "status %#x:", npu->rx[2]);
-		for (j = 5; j < ret; j++)
-			seq_printf(s, " %08x", npu->rx[j]);
-		seq_putc(s, '\n');
-	}
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(npu_props);
-
-static int npu_state_show(struct seq_file *s, void *unused)
-{
-	struct qcom_npu *npu = s->private;
+	static const char * const names[] = { "unloaded", "loaded", "enabled" };
 	int i;
 
 	guard(mutex)(&npu->lock);
-	seq_printf(s, "powered %d booted %d dead %d\n", npu->powered,
-		   npu->booted, npu->dead);
+	seq_printf(s, "firmware %s powered %d dead %d suspended %d client %d jobs %d\n",
+		   names[npu->state], npu->powered, READ_ONCE(npu->dead),
+		   npu->suspended, atomic_read(&npu->client), atomic_read(&npu->num_jobs));
+	for (i = 0; i < NPU_MAX_NETWORKS; i++)
+		if (npu->networks[i].used)
+			seq_printf(s, "network %d handle %#x %s\n", i + 1,
+				   npu->networks[i].hdl,
+				   npu->networks[i].alive ? "loaded" : "lost");
 	if (!npu->powered)
-		return 0;
+		return;
 	for (i = 0; i < 16; i++)
 		seq_printf(s, "gpr%-2d %08x%s", i, readl(npu->core + 0x100 + i * 4),
 			   i % 4 == 3 ? "\n" : "  ");
@@ -747,24 +885,22 @@ static int npu_state_show(struct seq_file *s, void *unused)
 	for (i = 0; i < ARRAY_SIZE(npu_clks); i++)
 		seq_printf(s, "%-18s %lu\n", npu_clks[i].name,
 			   clk_get_rate(npu->clks[i].clk));
-	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(npu_state);
 
-/* ---- probe ---- */
+/* ---- resources ---- */
 
 static void npu_qmp_put(void *data)
 {
 	qmp_put(data);
 }
 
-static int npu_probe(struct platform_device *pdev)
+int npu_fw_init(struct qcom_npu *npu)
 {
 	static const struct {
 		const char *name;
-		irq_handler_t handler;
+		irq_handler_t handler, thread;
 	} irqs[IRQ_NUM] = {
-		[IRQ_IPC] = { "ipc", npu_ipc_irq },
+		[IRQ_IPC] = { "ipc", npu_ipc_irq, npu_ipc_thread },
 		[IRQ_GENERAL] = { "general", npu_general_irq },
 		[IRQ_ERROR] = { "error", npu_error_irq },
 		[IRQ_WDOG] = { "wdog", npu_wdog_irq },
@@ -775,27 +911,32 @@ static int npu_probe(struct platform_device *pdev)
 		.num_pd_names = 2,
 		.pd_flags = PD_FLAG_NO_DEV_LINK,
 	};
-	struct device *dev = &pdev->dev;
+	struct device *dev = npu->dev;
+	struct platform_device *pdev = to_platform_device(dev);
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
 	struct resource *res, mem;
-	struct qcom_npu *npu;
 	int i, ret;
 
+	/*
+	 * A network can contain any address. Without translation that would be
+	 * physical memory, for everyone who may open the accel node.
+	 */
+	if (!domain || !(domain->type & __IOMMU_DOMAIN_PAGING))
+		return dev_err_probe(dev, -EINVAL,
+				     "needs an IOMMU that translates (iommu.passthrough=0)\n");
 	if (!qcom_pas_is_available())
 		return -EPROBE_DEFER;
-	/* bring-up: compare the answer with images that are known to work */
-	dev_info(dev, "PAS supported: npu %d adsp %d venus %d zap %d cdsp %d\n",
-		 qcom_pas_supported(NPU_PAS_ID), qcom_pas_supported(1),
-		 qcom_pas_supported(9), qcom_pas_supported(13),
-		 qcom_pas_supported(18));
 
-	npu = devm_kzalloc(dev, sizeof(*npu), GFP_KERNEL);
-	if (!npu)
-		return -ENOMEM;
-	npu->dev = dev;
 	mutex_init(&npu->lock);
-	init_completion(&npu->msg);
+	mutex_init(&npu->net_lock);
+	mutex_init(&npu->rx_lock);
+	mutex_init(&npu->bo_lock);
+	INIT_LIST_HEAD(&npu->bos);
+	init_completion(&npu->reply_done);
 	init_completion(&npu->rsc_down);
-	platform_set_drvdata(pdev, npu);
+	init_completion(&npu->rsc_up);
+	init_waitqueue_head(&npu->resumed);
+	INIT_WORK(&npu->recover_work, npu_recover_work);
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "tcm");
 	npu->tcm = devm_ioremap_resource(dev, res);
@@ -863,74 +1004,17 @@ static int npu_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
+	dma_set_max_seg_size(dev, UINT_MAX);
 
 	for (i = 0; i < IRQ_NUM; i++) {
 		npu->irq[i] = platform_get_irq_byname(pdev, irqs[i].name);
 		if (npu->irq[i] < 0)
 			return npu->irq[i];
-		ret = devm_request_irq(dev, npu->irq[i], irqs[i].handler,
-				       IRQF_NO_AUTOEN, dev_name(dev), npu);
+		ret = devm_request_threaded_irq(dev, npu->irq[i], irqs[i].handler,
+						irqs[i].thread, IRQF_NO_AUTOEN,
+						dev_name(dev), npu);
 		if (ret)
 			return dev_err_probe(dev, ret, "%s irq\n", irqs[i].name);
 	}
-
-	npu->debugfs = debugfs_create_dir("npu", NULL);
-	debugfs_create_file_unsafe("power", 0600, npu->debugfs, npu, &npu_power_fops);
-	debugfs_create_file_unsafe("boot", 0600, npu->debugfs, npu, &npu_boot_fops);
-	debugfs_create_file_unsafe("ping", 0200, npu->debugfs, npu, &npu_ping_fops);
-	debugfs_create_file("props", 0400, npu->debugfs, npu, &npu_props_fops);
-	debugfs_create_file("state", 0400, npu->debugfs, npu, &npu_state_fops);
-	dev_info(dev, "ready, firmware not started\n");
 	return 0;
 }
-
-static void npu_remove(struct platform_device *pdev)
-{
-	struct qcom_npu *npu = platform_get_drvdata(pdev);
-
-	debugfs_remove_recursive(npu->debugfs);
-	guard(mutex)(&npu->lock);
-	npu_stop(npu);
-	npu_power_off(npu);
-}
-
-/*
- * genpd switches the GDSC off in the noirq phase whatever our reference count
- * is. Until the driver can stop and restart the firmware around suspend, refuse
- * to suspend while the block is powered.
- */
-static int npu_suspend(struct device *dev)
-{
-	struct qcom_npu *npu = dev_get_drvdata(dev);
-
-	guard(mutex)(&npu->lock);
-	return npu->powered ? -EBUSY : 0;
-}
-
-static int npu_resume(struct device *dev)
-{
-	return 0;
-}
-
-static DEFINE_SIMPLE_DEV_PM_OPS(npu_pm_ops, npu_suspend, npu_resume);
-
-static const struct of_device_id npu_of_match[] = {
-	{ .compatible = "qcom,sm8250-npu" },
-	{ }
-};
-MODULE_DEVICE_TABLE(of, npu_of_match);
-
-static struct platform_driver npu_driver = {
-	.probe = npu_probe,
-	.remove = npu_remove,
-	.shutdown = npu_remove,
-	.driver = {
-		.name = "qcom-npu",
-		.of_match_table = npu_of_match,
-		.pm = pm_sleep_ptr(&npu_pm_ops),
-	},
-};
-module_platform_driver(npu_driver);
-
-MODULE_DESCRIPTION("Qualcomm SM8250 NPU driver");
-MODULE_LICENSE("GPL");
