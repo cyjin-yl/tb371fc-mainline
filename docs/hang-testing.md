@@ -52,8 +52,9 @@ The board must come back by itself, or an overnight queue stops at the first han
 1. **tb-wdtd** (`tools/wdtd.py`, installed as `tb-wdtd.service`; `bisect-test.sh` refreshes it on every boot) feeds the qcom hardware watchdog (15 s) only while these all pass:
    - fork+exec and a fresh anonymous allocation finish within 5 s;
    - a pty round trip works;
-   - the `TB-BAT` heartbeat is younger than 30 s;
-   - the USB gadget has not been out of `configured` for more than 20 s.
+   - the `TB-BAT` heartbeat is younger than 30 s.
+
+   It used to check the USB gadget state as well. That reset a healthy tablet 20 s after its PC was unplugged, so the check is gone.
 
    Before it stops feeding, it writes `dmesg`, meminfo and memory PSI to `/var/log/wdtd-dump-*.txt` and syncs. Those files are device-local: never commit them. Requires `RuntimeWatchdogSec=0` for systemd, because the watchdog device can be opened only once.
 2. **A poweroff that hangs** still ends in a watchdog reset, because the watchdog is never stopped ("watchdog did not stop").
