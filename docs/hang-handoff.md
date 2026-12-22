@@ -158,3 +158,16 @@ Range now: ed81b5ad5903 (good)..dd14cc2bb808 (bad), 28 commits, about 5 steps.
 - **Console logger.** `conlog.py` does not come back after a host reboot, and nothing was recorded from 11:06 to 20:09. Start it again as root after every host reboot: `setsid nohup python3 conlog.py …/console.log &` in `tablet-sd-rescue/`.
 
 Next: finish the 4+4 runs; pack 7.3.10 with **its own DTB**, run the reproducer at least 4 times, then use the desktop normally; then do "Restore when done".
+
+20:18 (12-22): `st739-nomap` run 2 **good** (2/2 so far; `st739-nofrpc` 1/1). The 7.3.10 build is compiling. Everything after it runs by itself, in `mainline/` on the workstation:
+
+| Script | What it does | Where to look |
+|---|---|---|
+| `build-7310.sh` | builds v7.3.10 + series into `out/` | `build-7310.out` ends in `BUILD-OK` or `BUILD-FAIL`; errors are in `build-7310.log` |
+| `exp-heap.sh` | the 4+4 runs on the known-bad 7.3.9 kernel | `exp-heap.log` |
+| `chain-7310.sh` | waits for the build, checks that the new DTB has the heap `no-map`, packs `s7310` (test cmdline) and `s7310p` (normal cmdline), waits for `exp-heap.sh`, then runs the reproducer 4 and 2 times | `chain-7310.log`, `test-s7310*-N.out` |
+
+To take over:
+- **The host rebooted** (`uptime -s`): none of the three comes back. Start `conlog.py` again, then `./mlbuild.sh Image modules dtbs` (it continues from the existing objects), append a `BUILD-OK` line to `build-7310.out` once it succeeds, and start `chain-7310.sh` with `setsid nohup`. Do not run `build-7310.sh` again: it would overwrite the saved 7.3.9 config. Rerun missing `exp-heap` runs one at a time with `sudo bash ../tablet-sd-rescue/bisect-test.sh st739-nomap`.
+- **`stuck` in a log:** the scripts stop there. Hold the power key until the tablet restarts into Android, then start the remaining runs.
+- **How to read the result:** 4 of 4 good on a kernel that hangs in 2 of 3 runs happens by luck about once in 80 tries. Both variants good means the ADSP heap is the cause. `nomap` bad and `nofrpc` good means fastrpc does more harm than this one region. Both bad means the cause is elsewhere: resume the bisect. If `s7310` hangs although both variants are good, there is a second cause in the board series.
