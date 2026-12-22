@@ -77,6 +77,15 @@ Tried with the out-of-tree driver `npu/qcom_npu.c` and a run-time overlay, no ne
 | Loopback command | 3 of 3 answered, reply data equal, by interrupt |
 | Firmware stop | works, GDSC goes off |
 | Second start without reloading the clock driver | **fixed**, 5 of 5 start/loopback/stop cycles (05:12, same RCG settings each time). Before: `npu_cc_pll0 failed to enable!` (-110). Cause measured (05:07): after the firmware stop, PLL0, PLL1 (L, calibration L, mode) and the four CRC registers read 0. Stopping the firmware resets the clock controller, and the driver wrote these settings only at probe. Power on/off without firmware keeps them. Fix: `npucc-sm8250` configures a reset PLL again in its prepare step (the downstream driver does the same), and the NPU driver switches clocks and GDSC off *before* PAS shutdown, so that the shared RCGs save their settings while they are still valid. |
+| Property queries (`cat props`, 05:14) | the firmware answers without a network loaded. `fw_caps` (0x1005): status 0, 8 values `2007 80000005 0 0 0 0 0 0` (meaning not known). `dcvs_mode` 0, `dcvs_mode_max` 5. `hw_version`, `fw_version` and `clk_gating_mode` return status 0x2714 (10004) with no values, so probably not supported by this firmware. |
+| Load and run a network | **not done**, needs buffers in the driver and a compiled network |
+
+The sequence now also waits for the DSP core's power controller to go off (TCSR `0x01f7700c` bit 0) before the clocks stop, and reports power level 1, the lowest one in the downstream DT.
+
+Open before networks can run:
+1. **A compiled network.** The firmware takes only networks compiled for it (ACO). The format is not in any source we have, and no open compiler was found. Candidates, neither checked: an SNPE release that still targets SM8250, on an x86 host; or tracing one load and run on stock Android. Without a test vector, load and run cannot be proven.
+2. **Upstream rule:** DRM drivers need a real open user space before they can be merged. Until there is one, the driver stays out of tree and its ioctls are unstable.
+3. Driver work: GEM buffers in the 32-bit SMMU address space, a reply dispatcher outside `ping`, recovery after a firmware crash, warm stop/start without TrustZone, stop and restart around suspend (it refuses to suspend while powered now).
 
 Lessons:
 - `qcom_scm_pas_supported()` returns 0 on this TrustZone for every image, also for the ADSP and CDSP that are running. Do not use it as a check.
