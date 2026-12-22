@@ -68,13 +68,12 @@ i=0
 while [ $i -lt 15 ]; do usb_up && break; i=$((i+1)); sleep 1; done
 echo "usb tries=$i udc=$(ls /sys/class/udc 2>&1)" > /run/usb.log
 say "TB371FC-R38B $(cat /run/usb.log)"
-# Display and touch start under the menu, so it can be tapped. msm replaces
-# simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing, and its
-# first modeset leaves this panel black until one fbdev blank cycle (r30).
-# The menu waits for /run/display.done (cured panel, touch loaded) and then
-# draws through KMS (tb-bootmenu src/drm.rs).
-# Open: whether a vendor kernel started with kexec copes with a display msm
-# already drove.
+# The display driver starts only after the menu. msm replaces simplefb, the
+# framebuffer the bootloader left lit, and the panel then stays dark until the
+# blank cycle below: loaded under the menu, it blacked the screen out while
+# the countdown ran (2026-12-22). A kernel started with kexec also gets the
+# display as the bootloader left it. The menu is used with the volume and
+# power keys; touch needs msm (the touch panel follows the DRM panel).
 # modprobe resolves each module's dependencies from modules.dep, so a kernel
 # that moves helpers into new modules (7.3: drm_gpuvm, the DSC/DP helpers) still
 # loads; insmod by name is only the fallback.
@@ -197,13 +196,13 @@ rootboot() {
 # Its settings live on the tablet, in the 4 KiB before recovery_a's last (AVB footer) block. It performs
 # kexec itself and prints the other choices as TB_* assignments.
 mount_sd || say "TB371FC-R38B no exFAT microSD partition"
-load_display_bg
 # keep the logs on the card while the menu runs, so a forced reboot keeps them too
 ( while [ ! -e /run/menu.done ]; do sleep 3; save_logs; done ) &
 TB_ACTION=shell
 eval "$(/bin/tb-bootmenu menu --card $L 2>/run/bootmenu.log)"
 touch /run/menu.done
 say "TB371FC-R38B boot menu: $TB_ACTION ${TB_TITLE:-} ${TB_ERROR:-}"
+case "$TB_ACTION" in android|fastboot|poweroff) ;; *) load_display_bg ;; esac
 case "$TB_ACTION" in
 root)
 	rootboot "$TB_ROOT" "$TB_ROOTFS" "$TB_ROOTFLAGS"
