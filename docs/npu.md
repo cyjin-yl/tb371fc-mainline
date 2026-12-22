@@ -126,7 +126,7 @@ How it behaves:
 - After a timeout, a watchdog bite or an error interrupt the firmware is stopped completely, all networks are lost, and waiting jobs fail. The next use starts it again.
 - System suspend waits for the running job and stops the firmware. Networks are lost; load them again. If one was loaded, the firmware is stopped completely and the next start is a cold one, because it is not known if it would remember the network. The downstream driver never stops the firmware with a network loaded.
 
-Who may open the node: the file mode is the only access control, and whoever may open it can load networks nobody has checked, crash the firmware and keep the only client slot. Give it to one group. The kernel creates the node with mode 0600, but systemd's default rules are believed to give accel nodes to `render`, often with 0666 (not checked on the tablet). A udev rule, for example `/etc/udev/rules.d/71-npu.rules`, with a group `npu` made by `groupadd -r npu`:
+Who may open the node: the file mode is the only access control, and whoever may open it can load networks nobody has checked, crash the firmware and keep the only client slot. Give it to one group. The kernel creates the node with mode 0600, but systemd's default rules give accel nodes to `render` with mode 0666 (seen in Fedora on the tablet). A udev rule, for example `/etc/udev/rules.d/71-npu.rules`, with a group `npu` made by `groupadd -r npu`:
 
 ```
 SUBSYSTEM=="accel", KERNEL=="accel*", DRIVERS=="qcom-npu", GROUP="npu", MODE="0660", TAG-="uaccess"
@@ -145,13 +145,24 @@ debugfs, `/sys/kernel/debug/npu/`: `boot`, `ping`, `props`, `state` as before, `
 
 Checked: `W=1`, sparse and checkpatch. The driver code also ran in a virtual machine with KASAN and lockdep, with the registers, clocks, TrustZone and firmware replaced by a simulation. That covers the locking, error paths, job order, suspend and unload. It says nothing about the hardware: the simulated firmware behaves as we think the real one does, and there was no SMMU.
 
+Results on the tablet (2026-12-23 06:06–06:08, image `npu1`: 7.3.10 with `DRM_ACCEL=y`, the NPU node and `qcom_npu.ko` in the ramdisk):
+
+| Step | Result |
+| --- | --- |
+| Boot with the NPU node, drivers not autoloaded | desktop, Wi-Fi, services normal, no new kernel errors |
+| `modprobe npucc-sm8250`, `modprobe qcom_npu` | `/dev/accel/accel0` appears, firmware stays off, IOMMU group type `DMA` |
+| Node mode | systemd's default is `0666 root:render`. Set to `0660 root:render` with a udev rule |
+| `npu-test` | 0 failed: buffers up to 16 MiB contiguous below 4 GiB behind the real SMMU, dma-buf export and import, a buffer from the system heap, all argument checks |
+| Cold start (`force_cold`) | 7 of 7, 56 to 67 ms, ping ok, properties as before |
+| **Warm start** | 22 of 22, 7 to 11 ms (average 8 ms, cold average 62 ms), ping ok |
+
 Test plan for the tablet, in this order; look at `dmesg` and `state` after each step:
 1. `ls -l /dev/accel/accel0` and `getfacl`: only the group chosen above has access. Then `npu-test`: buffers and argument checks. Does not start the firmware.
 2. `force_cold` on: `echo 1 > boot`, `ping`, `props`, then `echo 0 > boot`, `echo 1 > boot`, `ping`. `dmesg` must say `cold start` both times. This is the path that is known to work.
 3. `force_cold` off: `echo 0 > boot`, `echo 1 > boot`, `ping`. **First test of the warm stop and start.**
 4. `inject_timeout`, then `ping` twice: the first fails, the second must work. Then `echo 0 > boot`, else the next step cannot see the firmware stop.
 5. `npu-test -f`, wait two seconds: `state` must say `loaded`, powered 0.
-6. System suspend and resume, idle and with `boot` at 1.
+6. System suspend and resume, idle and with `boot` at 1. Only from a root that is not on the SD card: the card is lost on resume ([debugging.md](debugging.md)), which has nothing to do with the NPU.
 7. Last, because it can crash the firmware: `npu-test -L` loads an invalid network.
 
 Not known: what a successful load, run or unload looks like, the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
