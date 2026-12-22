@@ -1,0 +1,6 @@
+# TEST: batch the SMMU TLB invalidations of the SD controller and of Wi-Fi
+# instead of one sync for each unmap. A device can reach a buffer for up to
+# about 10 ms after the unmap. Other devices stay strict. Undo: reboot without
+# this file.
+ACTION=="add", SUBSYSTEM=="platform", KERNEL=="8804000.mmc", ATTR{iommu_group/type}="DMA-FQ"
+ACTION=="add", SUBSYSTEM=="pci", ATTR{vendor}=="0x17cb", ATTR{device}=="0x1101", ATTR{iommu_group/type}="DMA-FQ"

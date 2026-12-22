@@ -1,0 +1,32 @@
+From 2092df7f5e995b55ec2a4660633f1148ee330fdb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 23:39:35 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: take the command
+ line from the image
+
+The board DT sets clk_ignore_unused and pd_ignore_unused in bootargs. The
+boot image already carries both on its command line (configs/cmdline.txt).
+If the bootloader joins the two, taking a flag out of the image has no
+effect. Keep them in one place.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 2ca2fd463..0fc238197 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -36,7 +36,6 @@ chosen {
+ 		#size-cells = <2>;
+ 		ranges;
+ 
+-		bootargs = "clk_ignore_unused pd_ignore_unused";
+ 		stdout-path = "framebuffer0";
+ 
+ 		framebuffer0: framebuffer@9c000000 {
+-- 
+2.43.0
+
