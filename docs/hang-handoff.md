@@ -124,3 +124,5 @@ Read these in order after any `bad` or `stuck` run. Paths are on the build host.
 14:13 (12-21): step 5 (abd42823f88c) is still building after an hour. Only one cc1 is running, with 20–25 % I/O wait, and the host has 21 GB in swap from other users' work. With /tank/hot 92 % full, ZFS reads are slow. Nothing of ours to stop. The build gets there, but expect steps to take longer while the host is busy.
 
 11:10 (12-22): bisect step 5, **abd42823f88c: good 4/4** (21:22–21:37 on 12-21; its build took 8 h on the busy host). 113 commits are left. Step 6, **dd14cc2bb808: bad** on run 1 (11:06:51, 43 s after membw). The console stopped at the membw mark and the board is hung in Fedora again, waiting for a power-key reset. The script records bad as soon as it is back. About 6 steps remain.
+
+12:41 (12-22): the board came back after charging, and step 6 (dd14cc2bb808) was recorded bad at 11:11. Step 7 (ed81b5ad5903) is building slowly on the busy host: 387 build-log lines after 90 min. 56 commits are left, about 6 steps.
