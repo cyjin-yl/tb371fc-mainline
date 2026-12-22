@@ -1,0 +1,89 @@
+From: tb371fc <tb371fc@localhost>
+Date: Wed, 23 Dec 2026 08:00:00 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8250: vote for GPU memory bandwidth
+
+The GPU node has no interconnect path and its OPPs carry no bandwidth, so
+nothing asks for memory bandwidth on behalf of the GPU. The driver also
+sends the A650 GMU a bandwidth table with only an "off" entry
+(a650_build_bw_table()).
+
+GPU traffic therefore runs at whatever the CPUs, the display and the
+bandwidth monitors request. The LLCC monitor raises only LLCC -> DDR, after
+the fact, and nothing raises the GEM NoC/LLCC clock (BCM SH0) for the GPU:
+the CPU monitor counts CPU traffic only.
+
+Describe the path and give each OPP the default DDR level that the
+downstream kona-v2 GPU table uses for LPDDR5: 2736 MHz at 587 and 670 MHz,
+1555 MHz from 400 to 525 MHz, 451 MHz at 305 MHz. RPMh limits a vote above
+the top level of the fitted memory. The votes are dropped when the GPU
+suspends. SDM845 and SC8280XP already work this way.
+
+Built with dtc and checked in the resulting DTB. Not yet run on hardware.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+--- a/arch/arm64/boot/dts/qcom/sm8250.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8250.dtsi
+@@ -2950,6 +2950,9 @@
+ 
+ 			operating-points-v2 = <&gpu_opp_table>;
+ 
++			interconnects = <&gem_noc MASTER_GRAPHICS_3D 0 &mc_virt SLAVE_EBI_CH0 0>;
++			interconnect-names = "gfx-mem";
++
+ 			qcom,gmu = <&gmu>;
+ 
+ 			nvmem-cells = <&gpu_speed_bin>;
+@@ -2968,42 +2971,49 @@
+ 				opp-670000000 {
+ 					opp-hz = /bits/ 64 <670000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_NOM_L1>;
++					opp-peak-kBps = <(2736 * 4 * 1000)>;
+ 					opp-supported-hw = <0xa>;
+ 				};
+ 
+ 				opp-587000000 {
+ 					opp-hz = /bits/ 64 <587000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_NOM>;
++					opp-peak-kBps = <(2736 * 4 * 1000)>;
+ 					opp-supported-hw = <0xb>;
+ 				};
+ 
+ 				opp-525000000 {
+ 					opp-hz = /bits/ 64 <525000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L2>;
++					opp-peak-kBps = <(1555 * 4 * 1000)>;
+ 					opp-supported-hw = <0xf>;
+ 				};
+ 
+ 				opp-490000000 {
+ 					opp-hz = /bits/ 64 <490000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L1>;
++					opp-peak-kBps = <(1555 * 4 * 1000)>;
+ 					opp-supported-hw = <0xf>;
+ 				};
+ 
+ 				opp-441600000 {
+ 					opp-hz = /bits/ 64 <441600000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS_L0>;
++					opp-peak-kBps = <(1555 * 4 * 1000)>;
+ 					opp-supported-hw = <0xf>;
+ 				};
+ 
+ 				opp-400000000 {
+ 					opp-hz = /bits/ 64 <400000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_SVS>;
++					opp-peak-kBps = <(1555 * 4 * 1000)>;
+ 					opp-supported-hw = <0xf>;
+ 				};
+ 
+ 				opp-305000000 {
+ 					opp-hz = /bits/ 64 <305000000>;
+ 					opp-level = <RPMH_REGULATOR_LEVEL_LOW_SVS>;
++					opp-peak-kBps = <(451 * 4 * 1000)>;
+ 					opp-supported-hw = <0xf>;
+ 				};
+ 			};
+-- 
+2.43.0
