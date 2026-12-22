@@ -9,9 +9,11 @@ set -u
 cd /tank/hot/tb371fc-work/tablet-sd-rescue
 # one test on the board at a time (variants and side tests may overlap)
 exec 8> /run/tb-bisect-test.lock; flock 8
+# children that outlive the test (the adb server, live-boot) must not inherit fd 8,
+# or they hold the lock for ever: every such call gets 8>&-
 M=/tank/hot/tb371fc-work/mainline; N=$1; IMG=$M/img-$N/tb371fc-$N.img
 log() { echo "$(date +%T) $*"; }
-adb_state() { timeout 5 env ADB_PORT=5038 HOME=/root ./adbc get-state 2>/dev/null; }
+adb_state() { timeout 5 env ADB_PORT=5038 HOME=/root ./adbc get-state 2>/dev/null 8>&-; }
 wait_android() { local end=$(( $(date +%s) + $1 ))
   while [ $(date +%s) -lt $end ]; do [ "$(adb_state)" = device ] && return 0; sleep 5; done; return 1; }
 result() { log "RESULT $1"; echo "RESULT $1"; exit 0; }
@@ -23,7 +25,7 @@ log "live-boot $N"
 # live-boot.sh returns only once the board is back in Android (LIVE-DONE): run it
 # in the background and wait for "card ready"
 rm -f live-$N.out
-(setsid env ADB_PORT=5038 bash live-boot.sh $N $IMG > live-$N.out 2>&1 < /dev/null &)
+(setsid env ADB_PORT=5038 bash live-boot.sh $N $IMG > live-$N.out 2>&1 < /dev/null 8>&- &)
 end=$(( $(date +%s) + 400 ))
 until grep -q "card ready" live-$N.out 2>/dev/null; do
   [ $(date +%s) -lt $end ] || { log "live-boot failed: $(tail -1 live-$N.out)"; result stuck; }
