@@ -9,8 +9,8 @@ Firmware stays on the device: it is read from the tablet's `modem`/`firmware_mnt
 
 | Piece | State | Where |
 |---|---|---|
-| NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Probes on the tablet (2026-12-23, 7.3.10, image `clean4`)**: loaded by hand, no hang, all clocks registered, and the GDSC shows as off. PLL rates read back as 600 (PLL0), 1500 (PLL1) and 300 MHz (Q6SS). **Nothing has been switched on yet**: neither the GDSC nor a clock. | [`patches/npu/`](../patches/npu/) 0001–0003 |
-| Remoteproc PAS 23 | not started. A plain PAS node is not enough: the host must power the block and write the IPC queue table and its address (`NPU_GPR1`/`NPU_GPR2`) around the firmware start, so this belongs in the NPU driver. | |
+| NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Probes on the tablet (2026-12-23, 7.3.10, image `clean4`)**: loaded by hand, no hang, all clocks registered, and the GDSC shows as off. PLL rates read back as 600 (PLL0), 1500 (PLL1) and 300 MHz (Q6SS). Since then the GDSC and all clocks have been switched on too, see "State on the tablet". | [`patches/npu/`](../patches/npu/) 0001–0003 |
+| Firmware start (PAS 23) | **works** in `npu/qcom_npu.c`; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
 | IPC, buffers, network exec | not started | |
 
 Notes on `npucc` (details in the patch commit messages):
@@ -65,10 +65,34 @@ How it works:
 | IPCC bridge mailbox | mainline `qcom-ipcc` mailbox client |
 | char device `/dev/msm_npu` | `drivers/accel/qcom_npu/` (DRM accel node `/dev/accel/accelN`). Keep the `msm_npu.h` ioctl semantics as driver-private ioctls, so that networks compiled for stock libnpu stay usable. |
 
+## State on the tablet (2026-12-23, 7.3.10, image `clean4`)
+
+Tried with the out-of-tree driver `npu/qcom_npu.c` and a run-time overlay, no new boot image needed.
+
+| Step | Result |
+|---|---|
+| CX, GDSC and all 28 clocks on, no firmware | works, registers and TCM readable, off again works |
+| Firmware start (PAS 23, split `npu.mdt`/`npu.b0x` from the tablet's own modem partition) | **works**: `MAIN_THREAD_READY` 52 ms after the request, status `0x6b` |
+| Power level message on the high priority queue | acknowledged (status `0x1806b`) |
+| Loopback command | 3 of 3 answered, reply data equal, by interrupt |
+| Firmware stop | works, GDSC goes off |
+| Second start without reloading the clock driver | **fails**: `npu_cc_pll0 failed to enable!` (-110). Suspected: stopping the firmware resets the NPU clock block, and the clock driver writes the PLL settings only at probe. Not confirmed yet. |
+
+Lessons:
+- `qcom_scm_pas_supported()` returns 0 on this TrustZone for every image, also for the ADSP and CDSP that are running. Do not use it as a check.
+- **Do not dump the whole NPU clock controller through regmap debugfs.** The tablet stopped responding during a command that did this with the NPU off and then reloaded the clock driver. Which of the two did it is not known. Read single registers, with the GDSC on.
+- The boot DTB has no `__symbols__`, and nodes nobody refers to have no phandle. `npu/npu-overlay-test.c` gives them fixed ones. The other numbers in `npu/npu-overlay.dts` belong to one DTB: check them in `/proc/device-tree`.
+
+How to try it:
+1. Build `npu/` with `make M=...` against the running kernel's build tree and sign both modules.
+2. Copy `npu.*` from the read-only mounted modem partition to `<dir>/qcom/sm8250/lenovo/tb371fc/` and the compiled overlay to `<dir>/npu-test.dtbo`. Write `<dir>` to `/sys/module/firmware_class/parameters/path`. Keep `<dir>` under `/run`; the firmware is never committed.
+3. `modprobe npucc-sm8250`, then `insmod` the driver and the overlay module.
+4. In `/sys/kernel/debug/npu`: `echo 1 > boot`, `echo 1 > ping`, `cat state`, `echo 0 > boot`.
+
 Order of work:
 1. **Clock controller:** ported (`patches/npu/`, probes on the device). On the tablet `/etc/modprobe.d/tb-npucc.conf` keeps it from loading by itself; use `modprobe npucc-sm8250`. Next, check against stock that the NPU GDSC turns on and that `npu_core_clk` runs. Do the read-only checks first.
-2. **Remoteproc PAS 23:** boot the firmware and read `FW_CTRL_STATUS` in TCM for `MAIN_THREAD_READY`. This is the first proof the block is alive.
-3. **IPC:** port the queues and the `GET_INFO` round trip.
+2. **Firmware start (done):** boot the firmware and read `FW_CTRL_STATUS` in TCM for `MAIN_THREAD_READY`. This is the first proof the block is alive.
+3. **IPC (loopback done):** the `GET_INFO`/properties round trip is next.
 4. **Buffer mapping and network load/exec**, then the thermal and power levels.
 
 ## User space: the open part
