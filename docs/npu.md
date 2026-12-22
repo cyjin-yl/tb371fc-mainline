@@ -10,8 +10,8 @@ Firmware stays on the device: it is read from the tablet's `modem`/`firmware_mnt
 | Piece | State | Where |
 |---|---|---|
 | NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Probes on the tablet (2026-12-23, 7.3.10, image `clean4`)**: loaded by hand, no hang, all clocks registered, and the GDSC shows as off. PLL rates read back as 600 (PLL0), 1500 (PLL1) and 300 MHz (Q6SS). Since then the GDSC and all clocks have been switched on too, see "State on the tablet". | [`patches/npu/`](../patches/npu/) 0001–0003 |
-| Firmware start (PAS 23) | **works** in `npu/qcom_npu.c`; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
-| IPC, buffers, network exec | not started | |
+| Firmware start (PAS 23) | **works** with the first bring-up driver; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
+| DRM accel driver: buffers, networks, jobs, recovery, power management | written, builds, passes against a simulated firmware. **Not run on the tablet yet** | `npu/`, see "The driver" |
 
 Notes on `npucc` (details in the patch commit messages):
 - Per-clock `vdd_cx` voting is dropped. The controller sits on CX through `power-domains`/`required-opps`. CX levels per NPU power level belong in the consumer's OPP table.
@@ -67,7 +67,7 @@ How it works:
 
 ## State on the tablet (2026-12-23, 7.3.10, image `clean4`)
 
-Tried with the out-of-tree driver `npu/qcom_npu.c` and a run-time overlay, no new boot image needed.
+Tried with the single-file bring-up driver that `npu/npu_fw.c` comes from, and a run-time overlay, no new boot image needed.
 
 | Step | Result |
 |---|---|
@@ -85,7 +85,7 @@ The sequence now also waits for the DSP core's power controller to go off (TCSR 
 Open before networks can run:
 1. **A compiled network.** The firmware takes only networks compiled for it (ACO). The format is not in any source we have, and no open compiler was found. Candidates, neither checked: an SNPE release that still targets SM8250, on an x86 host; or tracing one load and run on stock Android. Without a test vector, load and run cannot be proven.
 2. **Upstream rule:** DRM drivers need a real open user space before they can be merged. Until there is one, the driver stays out of tree and its ioctls are unstable.
-3. Driver work: GEM buffers in the 32-bit SMMU address space, a reply dispatcher outside `ping`, recovery after a firmware crash, warm stop/start without TrustZone, stop and restart around suspend (it refuses to suspend while powered now).
+3. The new driver on the tablet: see "The driver".
 
 Lessons:
 - `qcom_scm_pas_supported()` returns 0 on this TrustZone for every image, also for the ADSP and CDSP that are running. Do not use it as a check.
@@ -104,6 +104,42 @@ Order of work:
 2. **Firmware start (done):** boot the firmware and read `FW_CTRL_STATUS` in TCM for `MAIN_THREAD_READY`. This is the first proof the block is alive.
 3. **IPC (loopback done):** the `GET_INFO`/properties round trip is next.
 4. **Buffer mapping and network load/exec**, then the thermal and power levels.
+
+## The driver
+
+An out-of-tree DRM accel driver in `npu/`, one module `qcom_npu.ko`. The interface is unstable until a network has run through it.
+
+| File | Content |
+|---|---|
+| `qcom_npu_accel.h` | the ioctls, for user space too |
+| `npu_drv.c` | DRM device, `GET_PARAM`, power management, debugfs, probe |
+| `npu_fw.c` | power, queues, interrupts, firmware start, stop and recovery |
+| `npu_gem.c` | buffers |
+| `npu_job.c` | networks and jobs |
+| `tools/npu-test.c` | test program, only libc and kernel headers |
+
+How it behaves:
+- One open client at a time (`EBUSY` for the second), because all networks share one address space and addresses inside a network cannot be checked.
+- The firmware starts at the first use. One second after the last use it is stopped warm: it stays in memory and TrustZone is not involved. While a network is loaded it stays on.
+- After a timeout, a watchdog bite or an error interrupt the firmware is stopped completely, all networks are lost, and waiting jobs fail. The next use starts it again.
+- System suspend waits for the running job and stops the firmware. Networks are lost; load them again.
+
+debugfs, `/sys/kernel/debug/npu/`: `boot`, `ping`, `props`, `state` as before, `force_cold` (every start goes through TrustZone) and `inject_timeout` (ignore the next reply).
+
+Checked: `W=1`, sparse and checkpatch. The driver code also ran in a virtual machine with KASAN and lockdep, with the registers, clocks, TrustZone and firmware replaced by a simulation. That covers the locking, error paths, job order, suspend and unload. It says nothing about the hardware: the simulated firmware behaves as we think the real one does.
+
+Test plan for the tablet, in this order; look at `dmesg` and `state` after each step:
+1. `npu-test`: buffers and argument checks. Does not start the firmware.
+2. `boot`, `ping`, `props` with `force_cold` on: the path that is known to work.
+3. `force_cold` off: `echo 0 > boot`, `echo 1 > boot`, `ping`. **First test of the warm stop and start.**
+4. `inject_timeout`, then `ping` twice: the first fails, the second must work.
+5. `npu-test -f`, wait two seconds: `state` must say `loaded`, powered 0.
+6. System suspend and resume, idle and with `boot` at 1.
+7. Last, because it can crash the firmware: `npu-test -L` loads an invalid network.
+
+Not known: what a successful load, run or unload looks like, the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
+
+Close the accel node before removing the overlay.
 
 ## One interface for Linux and Android
 
