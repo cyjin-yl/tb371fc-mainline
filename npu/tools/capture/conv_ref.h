@@ -2,7 +2,8 @@
 /*
  * Integer reference for one quantised NHWC convolution, SAME padding, batch 1.
  * The scales are powers of two, so the requantisation is a shift, rounded half
- * away from zero as in TensorFlow Lite. No headers: the test module uses it too.
+ * away from zero. NNAPI does not define the rounding: TensorFlow Lite rounds twice
+ * and is one step off in a few cases. No headers: the test module uses it too.
  */
 #ifndef CONV_REF_H
 #define CONV_REF_H

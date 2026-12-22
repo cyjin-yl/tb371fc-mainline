@@ -48,7 +48,7 @@ static int add(int fd, uint64_t iova)
 		return -1;
 	b[i].size = lseek(fd, 0, SEEK_END);
 	/* system calls: npucap.so holds its lock here and hooks the functions */
-	b[i].map = (void *)syscall(SYS_mmap, NULL, b[i].size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	b[i].map = (void *)syscall(SYS_mmap, NULL, b[i].size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0L);
 	if (b[i].map == MAP_FAILED)
 		return -1;
 	next -= (b[i].size + 0xffff) & ~0xffffull;

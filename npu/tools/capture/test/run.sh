@@ -4,13 +4,14 @@
 # against devices played in user space. test/vm.sh does the same against a kernel.
 #
 #   test/run.sh [WORKDIR]            needs root (tmpfs mount, in a private namespace)
+#   TEST_SH=mksh                     the shell for capture.sh, Android has mksh
 #   UAPI=DIR                         where qcom_npu_accel.h is
 #   ARM64_CC=, QEMU=                 also run the arm64 build under qemu-user
 [ -n "$TEST_INNER" ] || exec env TEST_INNER=1 unshare -m "$0" "$@"
 set -eu
 T=$(cd "$(dirname "$0")" && pwd)
 W=${1:-$(mktemp -d)}
-UAPI=$(cd "${UAPI:-$T/../..}" && pwd)
+UAPI=$(cd "${UAPI:-$T/../../..}" && pwd)
 mkdir -p "$W"
 W=$(cd "$W" && pwd)
 n=0
@@ -45,17 +46,20 @@ session() {	# session NAME ENV...: capture.sh with an init and a service of our 
 		#!/bin/sh
 		echo "\$1 \$2" >> "$s/setprop.log"
 		case \$1 in
-		ctl.stop) kill \$(cat "$s/svc.pid") ;;
+		ctl.stop) kill \$(cat "$s/svc.pid")
+			# what hwservicemanager does when a client asks for a service that is not there
+			[ -z "\$TOY_RESPAWN" ] || [ -e "$s/respawned" ] || { touch "$s/respawned"; (sleep 0.5; exec "$s/bin/setprop" ctl.start again) & } ;;
 		ctl.start) env LD_PRELOAD="$W/x86/fake.so" setsid "$W/x86/neuralnetworks-toy" > "$s/svc.log" 2>&1 & echo \$! > "$s/svc.pid" ;;
 		esac
 	EOF
 	chmod +x "$s/bin/setprop"
 	env "$@" TOY_DIR="$s/toy" "$s/bin/setprop" ctl.start vendor.nn-toy
 	sleep 0.3
-	env "$@" PATH="$s/bin:$PATH" TOY_DIR="$s/toy" BASE="$s/out" RC_FILES="$s/toy.rc" IDLE="${IDLE:-1}" VENDOR_BIN=/bin/true \
+	env "$@" PATH="$s/bin:$PATH" TOY_DIR="$s/toy" BASE="$s/out" RC_FILES="$s/toy.rc" IDLE="${IDLE:-1}" SETTLE="${SETTLE:-1}" VENDOR_BIN=/bin/true \
 		EXTRA_PRELOAD="$W/x86/fake.so" NNPROBE_LIB="$W/x86/libneuralnetworks.so" \
-		sh "$W/x86/capture.sh" session > "$s/log" 2>&1 || { cat "$s/log"; kill "$(cat "$s/svc.pid")"; return 1; }
-	[ "$(tr '\n' ' ' < "$s/setprop.log")" = "ctl.start vendor.nn-toy ctl.stop vendor.nn-toy ctl.start vendor.nn-toy " ] || return 1
+		${TEST_SH:-sh} "$W/x86/capture.sh" session > "$s/log" 2>&1 || { cat "$s/log"; kill "$(cat "$s/svc.pid")"; return 1; }
+	[ "$(tr '\n' ' ' < "$s/setprop.log")" = "ctl.start vendor.nn-toy ctl.stop vendor.nn-toy ${AGAIN:-}ctl.start vendor.nn-toy " ] || return 1
+	tail -n 1 "$s/log" | grep -q 'RESULT: PASS' || return 1
 	kill "$(cat "$s/svc.pid")" || return 1		# it was running again
 	! mount | grep -q "$s"
 }
@@ -75,6 +79,11 @@ ok "session: complete, service restored, stage 2 without contents, 3 addresses m
 session raw TOY_RAW=1 || bad "session falls back to trap mode"
 ls -d "$W"/raw/out/npucap-*/meta-trap > /dev/null
 ok "session falls back to trap mode"
+AGAIN="ctl.start again ctl.stop vendor.nn-toy "
+session respawn TOY_RESPAWN=1 || bad "session when init starts the original again"
+AGAIN=
+grep -q 'stopping both' "$W/respawn/log" || bad "session notices the second service"
+ok "session notices that init started the original again"
 
 replay "$W/x86" "$A" > "$W/replay.txt" || { cat "$W/replay.txt"; bad "replay"; }
 grep -q '^PASS: 3 of 3' "$W/replay.txt" || bad "replay of all runs"

@@ -41,7 +41,7 @@
 #define MAX_BUFS	256
 #define MAX_CPUMAPS	64
 #define MAX_NETS	64
-#define EFAULT_		14
+#define ENOTTY_		25
 
 /* ---- system calls; the filter lets this one instruction through ---- */
 
@@ -125,7 +125,8 @@ struct buf {
 static struct buf bufs[MAX_BUFS];
 static struct { uint64_t addr, len; uint32_t buf; int fd, prot; } cpumaps[MAX_CPUMAPS];
 static struct { int used, npufd; uint32_t hdl; } nets[MAX_NETS];
-static int on, dirfd = -1, logfd = -1, copy[2] = { -1, -1 }, pid, last_npufd = -1;
+static int on, dirfd = -1, logfd = -1, copy[2] = { -1, -1 }, pid;
+static uint8_t npufds[1024];		/* fds that were seen as the NPU */
 static uint32_t next_buf, next_blob, seq;
 static uint64_t bytes_left = 256ull << 20;
 static uint64_t dev_rdev;
@@ -205,15 +206,23 @@ static void dec(struct line *l, uint32_t v)
 
 /*
  * The caller's pointer may be bad. The kernel answers that with EFAULT and so does
- * a write to a pipe, while a plain read would crash. n is always less than a pipe holds.
+ * a write to a pipe, while a plain read would crash.
  */
 static int peek(void *to, uint64_t from, size_t n)
 {
-	long w = S3(write, copy[1], from, n);
+	size_t done, part;
+	long w;
 
-	if (w > 0)
-		S3(read, copy[0], to, w);
-	return w == (long)n;
+	/* in pages: a user who has many pipes gets new ones that hold only one page */
+	for (done = 0; done < n; done += part) {
+		part = n - done > 4096 ? 4096 : n - done;
+		w = S3(write, copy[1], from + done, part);
+		if (w > 0)
+			S3(read, copy[0], (char *)to + done, w);
+		if (w != (long)part)
+			return 0;
+	}
+	return 1;
 }
 
 static uint64_t fd_rdev(int fd)
@@ -283,17 +292,34 @@ static void buf_drop(struct buf *b)
 	b->id = 0;
 }
 
-static struct buf *buf_find(int npufd, uint64_t iova)
+/* the driver looks for the fd and only warns if the address is another one */
+static struct buf *buf_find(int npufd, int fd)
 {
 	for (int i = 0; i < MAX_BUFS; i++)
-		if (bufs[i].id && bufs[i].npufd == npufd && bufs[i].iova == iova)
+		if (bufs[i].id && bufs[i].npufd == npufd && bufs[i].fd == fd)
 			return &bufs[i];
 	return NULL;
 }
 
+/*
+ * All clients share one NPU address space. So a buffer that overlaps a new one is
+ * gone and we missed its end, unless it is the same dma-buf in another client.
+ */
+static void bufs_drop_stale(const struct buf *n)
+{
+	for (int i = 0; i < MAX_BUFS; i++) {
+		struct buf *b = &bufs[i];
+
+		if (!b->id || b == n || b->iova >= n->iova + n->size || n->iova >= b->iova + b->size)
+			continue;
+		if (b->npufd == n->npufd || b->iova != n->iova || b->size != n->size || !is_npu(b->npufd))
+			buf_drop(b);
+	}
+}
+
 static void buf_mapped(int npufd, const struct npu_map_buf *m)
 {
-	struct buf *b = buf_find(npufd, m->iova);
+	struct buf *b = buf_find(npufd, m->fd);
 	long r = 0;
 	int i;
 
@@ -314,6 +340,7 @@ static void buf_mapped(int npufd, const struct npu_map_buf *m)
 		b->own = S3(fcntl, m->fd, F_DUPFD_CLOEXEC, 64);
 	if (b->own >= 0 && (r = S3(lseek, b->own, 0, 2 /* SEEK_END */)) > 0)
 		b->size = r;		/* the kernel maps the whole dma-buf */
+	bufs_drop_stale(b);
 	b->armed = armed();
 	say("mapbuf", "seq", V(seq), "e", V(0), "npufd", V(npufd), "fd", V(m->fd), "req", V(m->size),
 	    "size", b->size, "iova", b->iova, "buf", V(b->id), "armed", V(b->armed), NULL);
@@ -383,29 +410,46 @@ static uint32_t blob_write(const void *data, uint64_t size, uint32_t buf)
 	return ++next_blob;
 }
 
-/*
- * before: clean the CPU cache, so that the invalidate after the run cannot lose
- * data that the caller wrote and did not flush. after: see what the NPU wrote.
- */
-static void snapshot(int npufd, int after, uint32_t s)
+/* START and END always in pairs: ION may count them */
+static void sync_buf(const struct buf *b, uint64_t flags)
 {
-	struct dma_buf_sync sync = {
-		.flags = after ? DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ
-			       : DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
-	int i;
+	struct dma_buf_sync sync = { .flags = flags };
+
+	if (!npu_fake_ioctl)
+		S3(ioctl, b->own, DMA_BUF_IOCTL_SYNC, &sync);
+}
+
+/*
+ * Buffers of all clients: a network can use an address that another client mapped.
+ *
+ * before: clean the CPU cache, so that the invalidate after the run cannot lose
+ * data that the caller wrote and did not flush. START for writing only does not
+ * invalidate. after: see what the NPU wrote.
+ */
+static void snapshot(int after, uint32_t s)
+{
+	int i, j;
 
 	for (i = 0; i < MAX_BUFS; i++) {
 		struct buf *b = &bufs[i];
 		uint64_t sum;
 
-		if (!b->id || b->npufd != npufd)
+		if (!b->id)
 			continue;
+		for (j = 0; j < i && !(bufs[j].id && bufs[j].iova == b->iova); j++)
+			;
+		if (j < i)
+			continue;		/* the same dma-buf, mapped by two clients */
 		if (!b->map) {
 			say("snap", "seq", V(s), "post", V(after), "buf", V(b->id), "blob", V(0), NULL);
 			continue;
 		}
-		if (!npu_fake_ioctl)
-			S3(ioctl, b->own, DMA_BUF_IOCTL_SYNC, &sync);
+		if (after) {
+			sync_buf(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+		} else {
+			sync_buf(b, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+			sync_buf(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+		}
 		sum = checksum(b->map, b->size);
 		if (!b->blob || sum != b->sum) {
 			b->blob = blob_write(b->map, b->size, b->id);
@@ -413,11 +457,8 @@ static void snapshot(int npufd, int after, uint32_t s)
 		}
 		say("snap", "seq", V(s), "post", V(after), "buf", V(b->id), "blob", V(b->blob),
 		    "sum", sum, NULL);
-		if (after && !npu_fake_ioctl) {
-			sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-			S3(ioctl, b->own, DMA_BUF_IOCTL_SYNC, &sync);
-			sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-		}
+		if (after)
+			sync_buf(b, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 	}
 }
 
@@ -438,7 +479,7 @@ static long do_load(int fd, void *arg, uint32_t s)
 	if (ok && q.num_patches <= NPU_MAX_PATCHES)
 		have = peek(p, q.patches, q.num_patches * sizeof(*p));
 	if (arm)
-		snapshot(fd, 0, s);
+		snapshot(0, s);
 	r = real_ioctl(fd, NPU_IOC_LOAD_V2, arg);
 	if (!ok) {
 		say("err", "loadarg", V(s), "e", ERR(r), NULL);
@@ -458,7 +499,7 @@ static long do_load(int fd, void *arg, uint32_t s)
 		    "isize", V(p[i].instr_bytes), "vbits", V(p[i].var_bits),
 		    "shift", V(p[i].shift_bits), "loc", V(p[i].loc_offset), NULL);
 	if (arm)
-		snapshot(fd, 1, s);
+		snapshot(1, s);
 	if (!r && arm) {
 		for (i = 0; i < MAX_NETS && nets[i].used; i++)
 			;
@@ -487,7 +528,7 @@ static long do_exec(int fd, void *arg, uint32_t s)
 		if (nets[i].used && nets[i].hdl == q.network && nets[i].npufd == fd)
 			arm = armed();
 	if (arm)
-		snapshot(fd, 0, s);
+		snapshot(0, s);
 	r = real_ioctl(fd, NPU_IOC_EXEC_V2, arg);
 	if (!ok) {
 		say("err", "execarg", V(s), "e", ERR(r), NULL);
@@ -506,7 +547,7 @@ static long do_exec(int fd, void *arg, uint32_t s)
 	for (i = 0; have && i < (int)q.num_patches; i++)
 		say("epatch", "seq", V(s), "i", V(i), "iova", V(p[i].iova), "id", V(p[i].id), NULL);
 	if (arm)
-		snapshot(fd, 1, s);
+		snapshot(1, s);
 	return r;
 }
 
@@ -522,6 +563,16 @@ static void npufd_gone(int fd)
 			nets[i].used = 0;
 }
 
+static int known(uint32_t cmd)
+{
+	switch (cmd) {
+	case NPU_IOC_GET_INFO: case NPU_IOC_MAP_BUF: case NPU_IOC_UNMAP_BUF: case NPU_IOC_UNLOAD:
+	case NPU_IOC_LOAD_V2: case NPU_IOC_EXEC_V2: case NPU_IOC_SET_PROP: case NPU_IOC_GET_PROP:
+		return 1;
+	}
+	return 0;
+}
+
 /* returns 0 or a negative errno, like the system call */
 static long npu_ioctl(int fd, unsigned long cmd, void *arg)
 {
@@ -534,9 +585,18 @@ static long npu_ioctl(int fd, unsigned long cmd, void *arg)
 	int i, ok;
 	long r;
 
+	/* not ours: perhaps one that waits for an event, so never with the lock held */
+	if (!known((uint32_t)cmd)) {
+		r = real_ioctl(fd, cmd, arg);
+		lock();
+		say("other", "seq", V(++seq), "e", ERR(r), "cmd", V((uint32_t)cmd), NULL);
+		unlock();
+		return r;
+	}
 	/* A command waits for the firmware up to 20 s. The driver does not run them in parallel. */
 	lock();
-	last_npufd = fd;
+	if (fd < (int)sizeof(npufds))
+		npufds[fd] = 1;
 	s = ++seq;
 	switch ((uint32_t)cmd) {
 	case NPU_IOC_MAP_BUF:
@@ -549,7 +609,7 @@ static long npu_ioctl(int fd, unsigned long cmd, void *arg)
 	case NPU_IOC_UNMAP_BUF:
 		ok = peek(&u, (uintptr_t)arg, sizeof(u));
 		r = real_ioctl(fd, cmd, arg);
-		b = ok ? buf_find(fd, u.iova) : NULL;
+		b = ok ? buf_find(fd, u.fd) : NULL;
 		say("unmapbuf", "seq", V(s), "e", ERR(r), "iova", ok ? u.iova : 0,
 		    "buf", V(b ? b->id : 0), NULL);
 		if (b && !r)
@@ -588,8 +648,7 @@ static long npu_ioctl(int fd, unsigned long cmd, void *arg)
 			say("info", "seq", V(s), "e", V(0), "fw", V(in.fw_version), "flags", V(in.flags), NULL);
 		break;
 	default:
-		r = real_ioctl(fd, cmd, arg);
-		say("other", "seq", V(s), "e", ERR(r), "cmd", V((uint32_t)cmd), NULL);
+		r = -ENOTTY_;		/* not reached, see known() */
 	}
 	unlock();
 	return r;
@@ -621,7 +680,8 @@ static int opened(long r, const char *path)
 {
 	if (on && r >= 0 && streq(path, NPU_DEV)) {
 		lock();
-		last_npufd = r;
+		if (r < (long)sizeof(npufds))
+			npufds[r] = 1;
 		npufd_gone(r);		/* the number was used before and we missed the close */
 		say("open", "npufd", V(r), NULL);
 		unlock();
@@ -659,13 +719,13 @@ API int __open_2(const char *path, int flags)
 
 API int close(int fd)
 {
-	if (on && fd >= 0 && fd == last_npufd) {
+	if (on && fd >= 0 && fd < (int)sizeof(npufds) && npufds[fd]) {
 		lock();
 		if (is_npu(fd)) {
 			say("close", "npufd", V(fd), NULL);
 			npufd_gone(fd);
 		}
-		last_npufd = -1;
+		npufds[fd] = 0;
 		unlock();
 	}
 	return ret_errno(S3(close, fd, 0, 0));

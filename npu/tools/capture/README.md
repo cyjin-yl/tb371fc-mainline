@@ -18,15 +18,15 @@ Status: tested off the device only, against toy devices (see "Tests"). **Nothing
 
 ## Session on the tablet
 
-Before: stock Android with root, battery above 50 %, all apps closed, aeroplane mode on (no other program should use the service meanwhile). Everything runs from the Termux home directory in a root shell. Do not put the tools on `/sdcard`, it is `noexec`.
+Before: stock Android with root, battery above 50 %, 600 MiB free in `/data`, screen kept on, all apps closed, aeroplane mode on (no other program should use the service meanwhile). Everything runs from the Termux home directory in a root shell. Do not put the tools on `/sdcard`, it is `noexec`.
 
 | Step | Command | Time |
 |---|---|---|
 | 1. Tools | copy this directory to the Termux home, then `make device CC=clang` | unknown, 4 small C files (a PC needs 1 s) |
 | 2. Inventory | `su`, then `sh inventory.sh > inventory.txt`; read it | unknown, seconds expected |
 | 3. Decide | go on if: `/dev/msm_npu` exists, the service is a 64-bit program, one service (else give its name), `Seccomp: 0` | reading time |
-| 4. Session | `sh capture.sh session` or `sh capture.sh session SERVICE` | the script itself needs 13 s, or 24 s if it falls back to trap mode (measured on a PC with a toy service, 10 s per try are a deliberate wait); the vendor's compile and start times come on top and are unknown. Hard limit 15 minutes, then the original service comes back. |
-| 5. Read the end | `PASS: complete recording`: go on. Otherwise see the table below. | reading time |
+| 4. Session | `sh capture.sh session` or `sh capture.sh session SERVICE` | the script itself needs 20 s, or 34 s if it falls back to trap mode (measured on a PC with a toy service; most of it are deliberate waits); the vendor's compile and start times come on top and are unknown. Hard limit 15 minutes, then the original service comes back. |
+| 5. Read the end | last line `RESULT: PASS, complete recording`: go on. Otherwise see the table below. | reading time |
 | 6. Copy | the directory `/data/local/tmp/npucap-*`, to a private place. Not into git. | depends on the buffer sizes, limit 256 MiB per process |
 | 7. Clean up | delete that directory on the tablet, reboot | one reboot |
 
@@ -41,6 +41,8 @@ What `session` does:
 |---|---|
 | `the recorder does not load` | linker or root problem, see `pre/log`. Nothing was changed. |
 | `there is no qti-hta` | see the printed names; `DEVICE=name sh capture.sh session` |
+| `init started the original service again` | A client asked for the service while it was down, and init answered with the original. The script stops it and tries once more by itself. If it still ends with this: close all apps, repeat. |
+| `the time limit is over` | the 15 minutes were not enough, the original service is back; repeat with `LIMIT=1800` |
 | `another program uses the NPU` | close it, repeat |
 | `our copy of the service does not offer qti-hta` | `hal.log`, and `logcat -d` for SELinux denials. The root shell's domain is probably not permissive. |
 | `ran without LOAD_V2 and EXECUTE_V2` | **stop rule of docs/npu.md.** With `buffers were mapped`: the compute DSP drives the NPU. Keep `inventory.txt` and `meta*/`. |
@@ -64,9 +66,10 @@ Seccomp: a service started from a root shell has no filter from Android. Trap mo
 ## What is recorded, and what is not
 
 - Only ioctls on the device number of `/dev/msm_npu`, and only the dma-bufs that go to `MAP_BUF`. Mappings of a dma-buf are noted only for those.
+- The network addresses of all clients of the driver are one space, so buffers that the service mapped through another open of the node are recorded too.
 - Contents only while the file `arm` exists, only of buffers mapped and networks loaded while it existed. `capture.sh` creates it for stage 3 only. **Limit:** if another app ran a network on the NPU in these seconds, its data would be in the recording. That is why apps are closed and stage 2 listens first; `npucap-check` prints every load, and a run without our input in it is suspicious.
 - The output is in a directory that only root and the service's user can read.
-- The recorder never changes a result. It costs time, and three things are different for the service: NPU calls are serialised, buffers stay allocated until `UNMAP_BUF`, and before a run the CPU cache of all NPU buffers is written back (`DMA_BUF_IOCTL_SYNC`), so that the invalidate after the run loses nothing.
+- The recorder never changes a result. It costs time, and three things are different for the service: NPU calls are serialised, buffers stay allocated until `UNMAP_BUF`, and before a run the CPU cache of all NPU buffers is written back (`DMA_BUF_IOCTL_SYNC`, always in START/END pairs because ION may count them), so that the invalidate after the run loses nothing.
 
 Format: `trace-PID.txt` has one record per line, `kind key=value`, hex. `load`/`lpatch` and `exec`/`epatch` are the ioctl structures, `mapbuf` gives buffer number, size and NPU address, `snap` says which `blob-PID-N.bin` holds a buffer before (`post=0`) and after (`post=1`) a call. Unchanged contents are not written again. `trace.h` reads it.
 
@@ -91,4 +94,4 @@ Not needed: priority and perf mode (the stock driver keeps them for itself), the
 UAPI=.../npu ARM64_CC=aarch64-linux-gnu-gcc QEMU=qemu-aarch64-static test/run.sh
 test/vm.sh KERNEL_SOURCE KERNEL_BUILD WORKDIR
 ```
-A toy service, a mock `libneuralnetworks.so` and a toy NPU with an invented network format stand for the vendor's parts. `run.sh` (6 tests) plays the devices in user space. `vm.sh` (3 tests) boots an arm64 kernel with a module that provides `/dev/msm_npu`, real dma-bufs and seccomp. They show that our parts fit together. They say nothing about the vendor's service, bionic, SELinux or the NPU.
+A toy service, a mock `libneuralnetworks.so` and a toy NPU with an invented network format stand for the vendor's parts. `run.sh` (7 tests, 6 without an arm64 compiler; `TEST_SH=mksh` runs `capture.sh` in Android's kind of shell) plays the devices in user space. `vm.sh` (3 tests) boots an arm64 kernel with a module that provides `/dev/msm_npu`, real dma-bufs and seccomp. They show that our parts fit together. They say nothing about the vendor's service, bionic, SELinux or the NPU.
