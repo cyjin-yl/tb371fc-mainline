@@ -316,7 +316,7 @@ After a replay go back to normal: `modprobe -r qcom_npu; modprobe qcom_npu`.
 **Next**
 1. Test the power levels on the tablet and measure (`npu-replay -b`), see "Speed".
 2. Use the patch tables in the recording, so that the driver places the buffers itself.
-3. Run the same library on Linux, with bionic and a shim from the `msm_npu` ioctls to our driver. Then networks can be compiled without Android.
+3. Compiling without Android: **works since 2026-12-23**, see [`tools/hta`](../npu/tools/hta/README.md). The library runs on Fedora in a sandbox, and its output for the four recorded networks is equal to the recordings, byte for byte. It does not touch the NPU. Next: load such a network with our driver. The format of these networks is described in [npu-network-format.md](npu-network-format.md), as a base for a free compiler.
 
 **Second path: Qualcomm's current SDK (QAIRT).** It still lists SM8250 for AIP/HTA and has arm64 Android and arm64 glibc libraries, but no x86-64 HTA library, so networks are probably compiled on arm64. Its licence has to be accepted by the owner first. If its Linux libraries only need `/dev/msm_npu`, a user space shim to our driver could run them.
 
