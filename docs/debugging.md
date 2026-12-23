@@ -74,6 +74,20 @@ Mistakes and traps from December 2026, so they are not repeated:
 
 **Serial shell stuck in a command.** Ctrl-C does not reach it. Disconnecting the USB device from the computer's side starts a new shell, without restarting the tablet: write `0` and then `1` to `/sys/bus/usb/devices/BUS-PORT/authorized`. The first command after that may go unanswered. Avoid the cause: no `grep -r` over a mounted root, because it blocks on FIFOs; use `find -type f` and `timeout`.
 
+## Choosing Android comes back to the boot menu
+
+2026-12-23. Every start of Android from the menu ended in the menu again.
+
+**Cause.** The `misc` partition (`/dev/sda3`, 1 MiB) held `boot-recovery` in its first 32 bytes, the request that "restart to recovery" stores. The bootloader starts `recovery_a` until the recovery system clears it. Our menu took the place of the stock recovery and did not clear it. Who wrote it is not known: it was there after a restart to recovery from fastboot. Android's own `reboot recovery` may write it too, so check after each trip from Android to Fedora.
+
+**Not affected:** a restart from Linux with the reason `recovery`. It works without this request.
+
+**Look (read-only):** `sudo head -c 32 /dev/disk/by-partlabel/misc | tr -d '\0'`. Nothing is the normal state.
+
+**Repair.** `misc` is on the list of partitions that are never written. The owner allowed this one exception: 32 zero bytes at offset 0, and only if the command is exactly `boot-recovery` and the fields after it (status, and arguments up to byte 832) are empty. A request with arguments can be a data wipe or an update; do not touch it blindly. Make a copy of the whole partition first, and compare all other bytes afterwards. The vendor keeps its own data at 0x8000.
+
+The menu will do this by itself before it restarts into Android: `src/bcb.rs` in `tb-bootmenu`. It needs a new recovery image.
+
 ## Unattended hang runs
 
 A hang no longer needs anyone at the tablet:
