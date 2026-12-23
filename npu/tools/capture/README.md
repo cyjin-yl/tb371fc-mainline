@@ -22,7 +22,7 @@ Before: stock Android with root, battery above 50 %, 600 MiB free in `/data`, sc
 
 | Step | Command | Time |
 |---|---|---|
-| 1. Tools | copy this directory to the Termux home, then `make device CC=clang` | unknown, 4 small C files (a PC needs 1 s) |
+| 1. Tools | copy this directory to the Termux home, unpack `prebuilt-android.tar.xz` in it. No compiler is needed on the tablet. To build them again: `build-android.sh WORKDIR` on a PC, or `make device CC=clang` in Termux | seconds |
 | 2. Inventory | `su`, then `sh inventory.sh > inventory.txt`; read it | unknown, seconds expected |
 | 3. Decide | go on if: `/dev/msm_npu` exists, the service is a 64-bit program, one service (else give its name), `Seccomp: 0` | reading time |
 | 4. Session | `sh capture.sh session` or `sh capture.sh session SERVICE` | the script itself needs 20 s, or 34 s if it falls back to trap mode (measured on a PC with a toy service; most of it are deliberate waits); the vendor's compile and start times come on top and are unknown. Hard limit 15 minutes, then the original service comes back. |
