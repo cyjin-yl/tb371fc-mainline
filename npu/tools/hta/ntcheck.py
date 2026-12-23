@@ -51,7 +51,7 @@ def decisions(spec, net):
             kh = l.get('k', [3, 3])[0]; Dn = nf.up(depth(spec, i), 32) // g
             q = gr // g if S == 'B' else Dn
             ch.append(dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
-                           yt=(b[5][15] & 0xffff) + 1, ow=b[5][7], nin=inp[29] + 1, nw=w[29] + 1))
+                           yt=(b[5][15] & 0xffff) + 1, ow=b[5][7], nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
         else: ch.append(dict(ow=b[5][7], nout=b[5][19] + 1, yt=(b[5][15] & 0xffff) + 1))
         for c, o in at.items():
             where[o + 16] = 'in' if b[c] is inp and i == 0 else 'out' if c == 5 and i == len(layers) - 1 else 'inter' if b[c] is inp or c == 5 else 'const'
