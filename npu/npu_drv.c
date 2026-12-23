@@ -6,6 +6,8 @@
  *   boot            1: start the firmware and keep it on, 0: allow it to stop
  *                   and stop it now; reads 1 while it runs
  *   ping            write: send a loopback command and wait for the reply
+ *   hold            1: go to the level that a job would run at now and stay there
+ *                   when idle, 0: go to the lowest level when idle again
  *   props           ask the firmware for its version and capabilities
  *   state           driver state, registers and queue indices
  *   force_cold      Y: go through TrustZone at every start, not only the first
@@ -190,6 +192,33 @@ static int npu_ping_set(void *data, u64 val)
 }
 DEFINE_DEBUGFS_ATTRIBUTE(npu_ping_fops, NULL, npu_ping_set, "%llu\n");
 
+static int npu_hold_set(void *data, u64 val)
+{
+	struct qcom_npu *npu = data;
+	int ret;
+
+	if (!val) {
+		guard(mutex)(&npu->lock);
+		npu->hold = false;
+		npu_boost_end(npu);
+		return 0;
+	}
+	ret = npu_get(npu);
+	if (ret)
+		return ret;
+	npu->hold = true;
+	ret = npu_boost(npu);
+	npu_put(npu);
+	return ret;
+}
+
+static int npu_hold_get(void *data, u64 *val)
+{
+	*val = READ_ONCE(((struct qcom_npu *)data)->hold);
+	return 0;
+}
+DEFINE_DEBUGFS_ATTRIBUTE(npu_hold_fops, npu_hold_get, npu_hold_set, "%llu\n");
+
 static int npu_props_show(struct seq_file *s, void *unused)
 {
 	static const struct { u32 id; const char *name; } props[] = {
@@ -234,6 +263,7 @@ static void npu_debugfs_init(struct qcom_npu *npu)
 	npu->debugfs = dir;
 	debugfs_create_file_unsafe("boot", 0600, dir, npu, &npu_boot_fops);
 	debugfs_create_file_unsafe("ping", 0200, dir, npu, &npu_ping_fops);
+	debugfs_create_file_unsafe("hold", 0600, dir, npu, &npu_hold_fops);
 	debugfs_create_file("props", 0400, dir, npu, &npu_props_fops);
 	debugfs_create_file("state", 0400, dir, npu, &npu_state_fops);
 	debugfs_create_bool("force_cold", 0600, dir, &npu->force_cold);
@@ -382,6 +412,7 @@ static void npu_remove(struct platform_device *pdev)
 	npu_quiesce(npu, true);
 	flush_workqueue(npu->job_wq);
 	cancel_work_sync(&npu->recover_work);
+	cancel_delayed_work_sync(&npu->idle_work);
 	npu_gem_unmap_all(npu);
 	if (npu->boot_ref)
 		pm_runtime_put_noidle(npu->dev);

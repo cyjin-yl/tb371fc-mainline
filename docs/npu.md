@@ -142,7 +142,7 @@ subsystem accel
 /dev/accel/accel0    0660    system    system
 ```
 
-debugfs, `/sys/kernel/debug/npu/`: `boot`, `ping`, `props`, `state` as before, `force_cold` (every start goes through TrustZone) and `inject_timeout` (ignore the next reply).
+debugfs, `/sys/kernel/debug/npu/`: `boot`, `ping`, `props`, `state` as before, `hold` (stay at the level for jobs), `force_cold` (every start goes through TrustZone) and `inject_timeout` (ignore the next reply).
 
 Checked: `W=1`, sparse and checkpatch. The driver code also ran in a virtual machine with KASAN and lockdep, with the registers, clocks, TrustZone and firmware replaced by a simulation. That covers the locking, error paths, job order, suspend and unload. It says nothing about the hardware: the simulated firmware behaves as we think the real one does, and there was no SMMU. For "Buffers at chosen addresses" the simulation got an IOMMU: the kernel's own DMA API, address allocator and page table code, with a simulated TLB; only `arm-smmu` itself is missing.
 
@@ -182,6 +182,44 @@ Successful loads and runs were seen on 2026-12-23, see "Getting a compiled netwo
 
 The overlay can be removed with the accel node or an exported dma-buf still open: the driver unmaps all buffers first. This was only tried in the simulation, so close them first on the tablet.
 
+### Speed: power levels, memory bandwidth, system cache
+
+**Written and tested in the simulation only. Not yet run on the tablet.** Until then the measured facts are those of the lowest level.
+
+The table is the one for SM8250 v2 in the downstream device tree, with the rates that the clock driver really has. Rates in MHz.
+
+| Level (`max_level`) | CX | `cal_hm0/1` | `core` | `llm` | `dsp_core` | Memory, MB/s |
+|---|---|---|---|---|---|---|
+| 1 LOWSVS | LOW_SVS | 300 | 100 | 100 | 300 | 1804 |
+| 2 SVS | SVS | 406 | 200 | 200 | 400 | 3072 |
+| 3 SVS_L1 | SVS_L1 | 533 | 333 | 214 | 500 | 6220 |
+| **4 NOM, the default limit** | NOM | 730 | 429 | 300 | 660 | 7216 |
+| 6 TURBO | TURBO | 920 | 500 | 300 | 800 | 8368 |
+| 7 TURBO_L1 | TURBO_L1 | 1000 | 500 | 300 | 800 | 10944 |
+
+- **Limit.** A fuse tells the stock driver how fast a chip may run. We do not read it, so 6 and 7 may be too much for this one. Only root can allow them: `/sys/module/qcom_npu/parameters/max_level` (mode 0600). The clocks above 4 are not known to be safe here.
+- **Without levels.** `max_level` = 0, from the next firmware start on, is what the driver did before: rates of level 1, 100 MB/s, CX at TURBO all the time. `max_level` = 1 is not the same: CX goes down to LOW_SVS and jobs get 1804 MB/s. So if level 1 gives wrong results and 0 does not, look at the voltage first.
+- **When.** Before a load or a run the driver goes to the highest allowed level and votes for its memory bandwidth. 100 ms after the last job it goes back to level 1 and 100 MB/s. Autosuspend comes later (1 s).
+- **Order.** Up: CX, memory, tell the firmware what comes, clocks, check, tell the firmware that it is done. Down: tell, clocks, check, tell, then CX and memory. The clock framework does not vote for voltage, so the driver must.
+- **Checks.** After each change every rate is read back, and the lock bits of PLL0 and PLL1 are read too, because the clock framework does not report a PLL that failed to lock. The PLL of the DSP cannot be checked this way; if it fails, the firmware does not answer.
+- **Errors.** Firmware refuses a level: stay at the old one until the next start. Clock error: lowest level until the next start. If even that fails, or the firmware does not answer: stop it, networks are lost, as after a timeout. A job at a lower level than wanted is not an error.
+- **Temperature.** The driver reads the zone `npu-thermal` before each job: from 85 °C at most level 3, from 95 °C level 1, back 5 °C below. Without a reading, at most level 2. Nothing changes in the middle of a job. This is not a cooling device: that needs `cooling-maps` in the device tree and so a new image. The stock limits are 100 °C and more; the zone in our device tree has one trip at 90 °C, which does nothing by itself.
+- **The firmware asks for less** (notification 0x2000): a value of 1 to 6 lowers the level from the next job on. Other values mean no limit. It never raises the level. Not seen on the tablet yet.
+- **System cache:** `sys_cache` (root, default off, from the next firmware start on). Mainline has the NPU slice for SM8250 (`LLCC_NPU`, number 23, 3 MB). The driver writes the number into the 20 cache registers as the GPL downstream driver does and activates the slice. Off by default until a replay on the tablet has shown right results and a gain.
+
+debugfs: `state` shows level, limits, PLL registers and clock rates. `hold` = 1 goes to the level that a job would get and stays there when idle, `hold` = 0 ends that.
+
+**Clock driver.** Reading `npucc-sm8250` against the downstream driver: changing PLL0 and the Q6SS PLL while they run works the same way in both. One bug, in `patches/npu/0002`: preparing PLL1 after a firmware stop also wrote the CRC registers of the CAL_HM clocks, which can be running from PLL0 by then. Downstream does that for PLL0 only. The patch is fixed, but that **needs a new image**. The driver also avoids the case, so it can be used with the old image: when level 3 or above is allowed, it prepares PLL1 at power on, before the CAL_HM clocks run. So if `max_level` goes from 1 or 2 to a higher one, level 3 and above work only from the next firmware start on.
+
+Simulation (KASAN, lockdep): all levels up and down, the order of voltage, clocks and notifications, temperature, firmware limits, refused levels, failing clocks and PLLs, failing CX votes, crash at level 7, warm start, system cache. The voltage a rate needs is written in the simulation from the same downstream tables, so it cannot find an error in those.
+
+Test on the tablet, one level at a time. For each level first the clocks without a network, then one run, then many:
+1. `modprobe -r qcom_npu`, load the new module with `debug_map_at=31 max_level=0`. `npu-replay DIR`: 0 wrong bytes. This checks the module with the old power settings.
+2. `max_level` = 1. In debugfs `echo 1 > boot; echo 1 > hold; cat state`: level, rates and PLL lock (bit 31 set, bit 22 clear) as in the table. Read `temp` of the zone `npu-thermal`. `echo 0 > hold; echo 0 > boot`.
+3. `dmesg` now, and after each of the next commands: `npu-replay -r RUN DIR`, `npu-replay DIR` with 0 wrong bytes, `npu-replay -r RUN -b 200 DIR` for the time. No `arm-smmu` line, no "refuses", "not locked", "wanted ... got", timeout or watchdog.
+4. Steps 2 and 3 with 2, 3 and 4. With `boot` at 0 before each change of `max_level`. Stop at the first problem.
+5. Last, at level 4: `sys_cache` = 1.
+
 ### Buffers at chosen addresses
 
 Only for replaying a recorded network ([`tools/capture`](../npu/tools/capture/README.md)). Off by default. `modprobe qcom_npu debug_map_at=N` turns it on for root (`CAP_SYS_RAWIO`) and taints the kernel. Works on the tablet since 2026-12-23.
@@ -202,7 +240,7 @@ On the tablet, before a replay: `modprobe qcom_npu debug_map_at=31`, then `npu-t
 
 Then in this order, with a look at `dmesg` after each: `npu-replay -n DIR` (places the buffers, does not start the NPU), `npu-replay -r RUN DIR` for one run, `npu-replay DIR` for all. Stop at the first `arm-smmu` line, timeout, error interrupt or watchdog bite.
 
-Different from stock during a run: the lowest power level and 100 MB/s of memory bandwidth, whatever the recording asked for, and no system cache. The stock driver writes a cache slice number into 20 registers of the NPU and activates that slice at each power on. This driver does neither, and what the registers then contain is not known. It should cost speed only, but no network has shown it.
+The replays of 2026-12-23 ran at the lowest power level, with 100 MB/s of memory bandwidth and without system cache, whatever the recording asked for. Since then the driver has levels, see "Speed" above. It does not use the perf mode in the recording.
 
 Limit: chosen addresses must be at 16 MiB or above. If the stock system places buffers lower, this needs another way.
 
@@ -276,7 +314,7 @@ These are the reference for Linux. Equal inputs gave equal outputs. Correctness:
 After a replay go back to normal: `modprobe -r qcom_npu; modprobe qcom_npu`.
 
 **Next**
-1. Measure the speed on Linux and add power levels: the driver always uses the lowest one.
+1. Test the power levels on the tablet and measure (`npu-replay -b`), see "Speed".
 2. Use the patch tables in the recording, so that the driver places the buffers itself.
 3. Run the same library on Linux, with bionic and a shim from the `msm_npu` ioctls to our driver. Then networks can be compiled without Android.
 
