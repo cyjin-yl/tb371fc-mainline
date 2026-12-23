@@ -94,8 +94,12 @@ pub fn geometry(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
     if right > 63 || s.left > 63 || bottom > 255 || s.top > 255 {
         fail!("too much padding");
     }
-    if my > 1 && s.top >= if matches!(op, Op::Conv { .. }) { p.yt * s.sh } else { rows } {
-        fail!("the first part would be padding only");
+    // Rows from the first part to the second one, without the padding at the top.
+    if my > 1 {
+        let step = if matches!(op, Op::Conv { .. }) { p.yt * s.sh } else { rows };
+        if s.top > step || s.top >= rows {
+            fail!("too much padding at the top for parts of {} rows", p.yt);
+        }
     }
     Ok(Geometry { ow, ny, my, rows, window, bottom, right, e })
 }

@@ -129,9 +129,8 @@ impl Code {
             return Err(crate::Error(e));
         }
         self.op(0xd, 0, 0, 0x4000_0000);
-        if self.words.len() % 8 == 4 {
-            // 12 header words and an even number of instructions
-        } else {
+        // The code ends at a multiple of 32 bytes.
+        if self.words.len() % 8 != 0 {
             self.words.extend([u32::MAX; 4]);
         }
         self.words[0] = self.words.len() as u32 * 4;
@@ -486,8 +485,8 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
         ..Default::default()
     });
     c.op(0x7a1, 0xffff_ff80, 0x10_14ff, 0x2400_0000);
-    c.op(0x2_8021, 0xfffd_7f80, 0x14c_20ff, 0x2700_0008);
-    c.op(0x2_8061, 0xfffd_7f80, 0x144_20ff, 0x2704_0008);
+    c.op(0x2_8021, 0xfffd_7f80, 0x14c4_20ff, 0x2700_0008);
+    c.op(0x2_8061, 0xfffd_7f80, 0x1444_20ff, 0x2704_0008);
     c.op(0x5_0021, 0xfffa_ff80, 0xc0ff, 0x2800_0000);
     c.op(0x1100_0000, 0x7_0020, 0, 0x2820_0000);
     c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
