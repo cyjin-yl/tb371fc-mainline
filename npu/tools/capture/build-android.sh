@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Build the capture tools for Android on a PC, without the NDK and without a
 # compiler on the tablet: build-android.sh WORKDIR. The result is in WORKDIR/out.
-# Needs clang, lld, curl, dpkg-deb, python3. Headers, start files and the
+# Needs clang, lld, binutils, curl, python3. Headers, start files and the
 # compiler runtime come from the Termux packages (checked against its index).
 # The C library is only a list of names here; the tablet's own one is used.
 set -eu
@@ -18,7 +18,7 @@ while read -r f h; do
 	n=${f##*/}
 	echo "$h  $n" | sha256sum -c --status 2>/dev/null || curl -fsS "$URL/$f" -o "$n"
 	echo "$h  $n" | sha256sum -c
-	dpkg-deb -x "$n" root
+	mkdir -p root; ar p "$n" data.tar.xz | tar -xJ -C root
 done < list
 R=$PWD/root/data/data/com.termux/files/usr
 RT=$(find "$R" -name 'libclang_rt.builtins-aarch64-android.a')
