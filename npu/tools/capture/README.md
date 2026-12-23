@@ -85,8 +85,11 @@ rmmod qcom_npu; modprobe qcom_npu debug_map_at=N
 npu-replay -n DIR                      # as root: places the buffers, does not start the NPU
 npu-replay -r RUN DIR                  # one run
 npu-replay DIR                         # all runs
+npu-replay -r RUN -b 200 DIR           # speed: 200 timed runs of one
 rmmod qcom_npu; modprobe qcom_npu      # back to normal
 ```
+
+`-b N` loads the network once and runs it once with the full comparison, then N times with the clock running, then once more with the full comparison. It prints minimum, median, 95th percentile, maximum and mean of the time from the submit call to the return of the wait call. In the timed runs only up to 4096 of the changed bytes are inverted and compared, spread evenly, so that the NPU does not go idle between runs. The time has no format conversion in it; the times measured on Android with `execute_new` do.
 
 ### What the driver does for it
 

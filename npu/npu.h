@@ -51,6 +51,8 @@
 
 #define NPU_PROP_FW_CAPS		0x1005
 
+#define NPU_NOTIFY_DCVS_MODE		0x00002000
+
 /* Words of a message from the firmware. Note: trans_id is word 2 in commands */
 enum { MSG_SIZE, MSG_TYPE, MSG_STATUS, MSG_TRANS_ID, MSG_FLAGS, MSG_ARG };
 
@@ -84,6 +86,7 @@ struct qcom_npu {
 	struct reset_control_bulk_data resets[3];
 	struct dev_pm_domain_list *pds;
 	struct icc_path *mem_path, *cfg_path;
+	struct llcc_slice_desc *llcc;	/* system cache, while it is in use */
 	struct qmp *qmp;
 	struct qcom_pas_context *pas;
 	const char *fw_name;
@@ -96,6 +99,13 @@ struct qcom_npu {
 	bool powered;
 	bool suspended;		/* the firmware must stay off */
 	bool boot_ref;		/* debugfs keeps the firmware on */
+	unsigned int level;	/* index in npu_levels[], what the clocks run at */
+	unsigned int level_limit;	/* highest one until the next start */
+	unsigned int heat;	/* 0: cool, else index in npu_heat[] + 1 */
+	bool busy;		/* memory bandwidth for jobs is voted for */
+	bool hold;		/* debugfs: do not go to the lowest level when idle */
+	unsigned long idle_at;	/* jiffies, when to do that */
+	struct delayed_work idle_work;
 	bool caps_valid;
 	u32 caps[NPU_NUM_CAPS];
 	struct mutex net_lock;	/* see the top of this file */
@@ -106,6 +116,7 @@ struct qcom_npu {
 	/* set by interrupt handlers, cleared while the interrupts are off */
 	bool dead;		/* the firmware needs recovery */
 	bool bitten;		/* its watchdog fired, do not talk to it */
+	u32 dcvs;		/* highest level it asks for, 1 is the lowest, 0: any */
 	struct completion rsc_down, rsc_up;
 	struct work_struct recover_work;
 
@@ -138,6 +149,8 @@ static inline struct qcom_npu *to_npu(struct drm_device *drm)
 int npu_fw_init(struct qcom_npu *npu);
 int npu_get(struct qcom_npu *npu);
 void npu_put(struct qcom_npu *npu);
+int npu_boost(struct qcom_npu *npu);
+void npu_boost_end(struct qcom_npu *npu);
 void npu_fw_stop(struct qcom_npu *npu);
 void npu_fw_unload(struct qcom_npu *npu);
 void npu_recover(struct qcom_npu *npu);

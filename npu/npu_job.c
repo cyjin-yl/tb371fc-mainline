@@ -134,7 +134,11 @@ static int npu_network_load(struct qcom_npu *npu, struct drm_gem_object *bo,
 	cmd->arg[2] = npu_gem_iova(bo);
 	cmd->arg[3] = args->num_layers;
 	cmd->arg[4] = args->num_patches;
+	ret = npu_boost(npu);
+	if (ret)
+		return ret;
 	ret = npu_exec(npu, cmd, IPC_MSG_LOAD_DONE, MSG_ARG);
+	npu_boost_end(npu);
 	if (ret < 0)
 		return ret;
 	args->fw_status = npu->reply[MSG_STATUS];
@@ -300,7 +304,11 @@ static int npu_job_run(struct npu_job *job)
 	if (!net->alive)
 		return -EIO;
 	job->cmd->arg[0] = net->hdl;
+	ret = npu_boost(npu);
+	if (ret)
+		return ret;
 	ret = npu_exec(npu, job->cmd, IPC_MSG_EXECUTE_V2_DONE, MSG_ARG);
+	npu_boost_end(npu);
 	if (ret < 0)
 		return ret;
 	if (npu->reply[MSG_STATUS]) {
