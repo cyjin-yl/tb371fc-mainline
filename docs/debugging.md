@@ -78,7 +78,7 @@ Mistakes and traps from December 2026, so they are not repeated:
 
 2026-12-23. Every start of Android from the menu ended in the menu again.
 
-**Cause.** The `misc` partition (`/dev/sda3`, 1 MiB) held `boot-recovery` in its first 32 bytes, the request that "restart to recovery" stores. The bootloader starts `recovery_a` until the recovery system clears it. Our menu took the place of the stock recovery and did not clear it. Who wrote it is not known: it was there after a restart to recovery from fastboot. Android's own `reboot recovery` may write it too, so check after each trip from Android to Fedora.
+**Cause.** The `misc` partition (`/dev/sda3`, 1 MiB) held `boot-recovery` in its first 32 bytes, the request that "restart to recovery" stores. The bootloader starts `recovery_a` until the recovery system clears it. Our menu took the place of the stock recovery and did not clear it. **Android writes it at each `reboot recovery`** (checked 2026-12-23: empty before the start of Android, there again after `tb-boot-next.sh fedora`). So until the new menu is installed, clear it after each trip from Android to Fedora.
 
 **Not affected:** a restart from Linux with the reason `recovery`. It works without this request.
 

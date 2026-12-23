@@ -178,13 +178,13 @@ Test plan for the tablet, in this order; look at `dmesg` and `state` after each 
 6. System suspend and resume, idle and with `boot` at 1. Needs the SD card fix (patch 0026) when the root is on the card.
 7. Last, because it can crash the firmware: `npu-test -L` loads an invalid network.
 
-Not known: what a successful load, run or unload looks like, the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
+Successful loads and runs were seen on 2026-12-23, see "Getting a compiled network". Not known: the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
 
 The overlay can be removed with the accel node or an exported dma-buf still open: the driver unmaps all buffers first. This was only tried in the simulation, so close them first on the tablet.
 
 ### Buffers at chosen addresses
 
-Only for replaying a recorded network ([`tools/capture`](../npu/tools/capture/README.md)). Off by default. `modprobe qcom_npu debug_map_at=N` turns it on for root (`CAP_SYS_RAWIO`) and taints the kernel. Not yet tried on the tablet.
+Only for replaying a recorded network ([`tools/capture`](../npu/tools/capture/README.md)). Off by default. `modprobe qcom_npu debug_map_at=N` turns it on for root (`CAP_SYS_RAWIO`) and taints the kernel. Works on the tablet since 2026-12-23.
 
 | Question | Answer, from the sources of 7.3.10 |
 |---|---|
@@ -239,22 +239,50 @@ Option (a) needs a shim from the stock ioctls to the DRM ones. Quantisation is d
 
 ## Getting a compiled network
 
-Researched 2026-12-23 from public sources. Nothing in this section has been run on the tablet yet.
+**Works since 2026-12-23: the stock library compiles networks that we write, on the tablet, without NNAPI and without an SDK.** `/vendor/lib64/libhta_hexagon_runtime.so` is part of stock Android. It takes a graph node by node, compiles it, opens `/dev/msm_npu` itself and runs it. Its exported functions have the names and argument order of the public `hexagon_nn_controller.h` (AOSP, `hardware/qcom/neuralnetworks/hvxservice`) with the prefix `hexagon_hta_nn_`.
 
-**Main path: capture on the owner's own stock Android.** The vendor's NNAPI driver compiles networks for this NPU on the device. Let it compile one tiny network that we write (one uint8 `CONV_2D`, NHWC, batch 1, up to 16 channels, known weights), and record what it sends to `/dev/msm_npu`. No Qualcomm account or SDK is needed, nothing is flashed, a reboot restores the original state.
-1. Read-only inventory: the NPU libraries, the NNAPI device list (`qti-hta` expected), and that the stock firmware is the file that Linux loads.
-2. Ask `qti-hta` which operations it supports, then compile for that device only, so that the CPU cannot take over silently. Compare the result with a CPU reference.
-3. `strace` on the NN HAL service. Go on only if LOAD_V2 (`0xc0386e07`) and EXECUTE_V2 (`0xc0286e08`) appear.
-4. Record the ioctl structures and every mapped buffer from inside the process (`strace` does not see buffer contents). Record twice with different inputs and once with moved buffers; the differences show inputs, outputs and relocations. All dumps stay private.
-5. Replay on Linux at the recorded NPU addresses. Fill the output with a marker first, then compare byte for byte with the recording, for both inputs. For this the driver can put buffers at chosen addresses, see "Buffers at chosen addresses".
+| Function | Use |
+|---|---|
+| `init`, `teardown` | open and close a graph |
+| `append_const_node`, `append_node` | build it: `INPUT`, constants, operations, `OUTPUT` |
+| `prepare` | compile and load (LOAD_V2) |
+| `execute_new` | run (EXECUTE_V2), 8-bit NHWC in and out |
+| `set_debug_level` 9 | very detailed log, `logcat` tag `hta-runtime`. Use it for every error code. |
+| `serialize`, `prepare_from_offline_model` | not tried |
 
-Trap: SNPE's "AIP" runtime drives the NPU from the compute DSP and may never touch `/dev/msm_npu` from the CPU. Stock kernel limits: no debugfs, no kprobes, no function tracer, only signed modules.
+What cost time:
+- **The library keeps the pointers that `append_node` and `append_const_node` get, it does not copy.** Keep all arrays alive until `prepare` is done. Otherwise it crashes at changing places.
+- `data_valid_len` of the output tensor must be set to its full size, otherwise `execute_new` returns -12.
+- Operation numbers are the index into the exported table `hta_hexagon_nn_op_names` (418 names; `Supernode_8x8p32to8` = 180, `DepthwiseSupernode_8x8p32to8` = 181, `QuantizedMaxPool_8` = 25). Not every name is supported by the NPU.
+- NNAPI is no way to the NPU on this tablet. Its devices are `qti-default`, `qti-dsp`, `qti-gpu` and the CPU; there is no `qti-hta`, and no vendor library but this one and `libnpu.so` names `/dev/msm_npu`.
+- Termux: installing `clang` would have upgraded Mesa and LLVM; use the prebuilt tools.
 
-Tools and the runbook for these steps: [`npu/tools/capture/`](../npu/tools/capture/README.md). Tested off the device only. The recorder without buffer contents takes the place of `strace` in step 3.
+Results on stock Android (kernel 4.19, 3x3 convolutions, random weights, one input at a time, time of `execute_new` with format conversion):
+
+| Network | MAC | median | best |
+|---|---|---|---|
+| 16x16x32 to 32 | 2 M | 0.68 ms | 0.35 ms |
+| 56x56x64 to 64 | 116 M | 2.86 ms | 0.68 ms |
+| 64x64x128 to 128 | 604 M | 4.01 ms | 2.34 ms |
+| 64x64x256 to 256 | 2416 M | 6.53 ms | 4.70 ms |
+| 128x128x128 to 256 | 4832 M | 11.04 ms | 8.54 ms |
+
+These are the reference for Linux. Equal inputs gave equal outputs. Correctness: the first 16 output bytes of the smallest network were compared with a reference written in Python: 13 equal, 3 differ by 1 (rounding). The rest was not compared.
+
+**Recordings.** Four networks (three single convolutions and a chain of strided convolution, depthwise, 1x1 and max pool), three runs each, recorded with [`npucap`](../npu/tools/capture/README.md): all complete, results the same as without the recorder. The compiled network is small (1664 bytes for one layer, 4800 for four) and has 3 address patches at load and 2 at each run. All buffers are above 0xffd60000. Recordings and library copies are private and stay on the tablet's card.
+
+**Replay on Linux: works since 2026-12-23** (7.3.10, image `perf1`, `debug_map_at=31`, firmware started by our driver). In the order of "Buffers at chosen addresses": `npu-test` 0 failed, all buffers placed, then the runs. 43 runs of the four networks, each compared byte for byte with the recording, with the expected bytes inverted before the run: **0 wrong bytes**, no `arm-smmu` line, no timeout. Cold start of the firmware 99 ms, warm start 11 ms. So loading, address patches, running, the completion message and the memory path of the driver are right for convolution, depthwise convolution and max pool. The low power level and the missing system cache do not change results. Not measured yet: speed on Linux, power, long runs, several clients.
+
+After a replay go back to normal: `modprobe -r qcom_npu; modprobe qcom_npu`.
+
+**Next**
+1. Measure the speed on Linux and add power levels: the driver always uses the lowest one.
+2. Use the patch tables in the recording, so that the driver places the buffers itself.
+3. Run the same library on Linux, with bionic and a shim from the `msm_npu` ioctls to our driver. Then networks can be compiled without Android.
 
 **Second path: Qualcomm's current SDK (QAIRT).** It still lists SM8250 for AIP/HTA and has arm64 Android and arm64 glibc libraries, but no x86-64 HTA library, so networks are probably compiled on arm64. Its licence has to be accepted by the owner first. If its Linux libraries only need `/dev/msm_npu`, a user space shim to our driver could run them.
 
-Stop rule: if step 3 shows no ioctls and the SDK path fails, the NPU depends on Qualcomm material. Do not guess the format by sending random data to the firmware.
+Do not guess the format by sending random data to the firmware.
 
 **What to expect.** Qualcomm's published Inception v3 figures for the RB5 (same SoC family; AIP = NPU plus HVX): 193 to 260 inferences/s at 60 inferences/W, against 125/s at 35/W for three DSP threads. Its strength is quantized convolution networks, not language models.
 

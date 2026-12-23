@@ -2,7 +2,7 @@
 
 Tools for the plan in [docs/npu.md](../../../docs/npu.md), "Getting a compiled network": on the owner's own tablet, under stock Android with root, let the vendor's NNAPI service compile one tiny network that we wrote, and record what it passes to `/dev/msm_npu`. Then run the recording on Linux.
 
-Status: tested off the device only, against toy devices (see "Tests"). **Nothing here has run on the tablet.** What the vendor's service really does is not known.
+Status: the recorder ran on the tablet on 2026-12-23, four complete recordings. **The NNAPI way below (`capture.sh session`, `nnprobe`) does not lead to the NPU on this tablet: there is no `qti-hta`.** Use the vendor library directly, see [docs/npu.md](../../../docs/npu.md) and the scripts in [`hta/`](hta/). `hta/record.sh` makes the recordings.
 
 | File | What it does |
 |---|---|
