@@ -1,0 +1,8 @@
+# Lenovo TB371FC: sensors behind the sensor DSP (docs/sensors.md). After 80-iio-sensor-proxy.rules.
+#
+# The matrix turns the hub's axes (Android's: x right and y up in portrait) into those of the
+# landscape panel as iio-sensor-proxy wants them.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel", ENV{ACCEL_MOUNT_MATRIX}="0, 1, 0; -1, 0, 0; 0, 0, 1"
+
+# Messages from the sensor DSP, and only from it, wake the tablet: opening the cover (patch 0050).
+SUBSYSTEM=="rpmsg", KERNEL=="5c00000.remoteproc:glink-edge.IPCRTR.*", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"

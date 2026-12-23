@@ -1,0 +1,10 @@
+# Fedora builds iio-sensor-proxy without SSC support and has no libssc or hexagonrpc.
+# The Fedora Mobility group does. Limited to these three packages, and preferred for them,
+# so that a Fedora update does not bring back a build that cannot see the sensors.
+[tb371fc-mobility]
+name=Fedora Mobility: sensors behind Qualcomm DSPs
+baseurl=https://download.copr.fedorainfracloud.org/results/@mobility/common/fedora-$releasever-$basearch/
+gpgkey=https://download.copr.fedorainfracloud.org/results/@mobility/common/pubkey.gpg
+gpgcheck=1
+includepkgs=hexagonrpc,libssc,iio-sensor-proxy
+priority=90

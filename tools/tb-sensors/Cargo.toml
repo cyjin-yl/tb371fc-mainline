@@ -1,0 +1,15 @@
+[package]
+name = "tb-sensors"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Cover switch and sensor hub helpers for the Lenovo TB371FC"
+
+# No dependencies: a static binary of a few hundred kB that sleeps in poll() or read().
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
