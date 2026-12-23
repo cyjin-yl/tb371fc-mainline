@@ -37,6 +37,7 @@ On top of that:
 | [`patches/tb371fc/`](patches/tb371fc/) | The series: every TB371FC driver and change, then the board DT. Applies with `git am` to `KERNEL_BASE`. It needs nothing from the 6.12 repository. |
 | [`patches/mainline-7.3/`](patches/mainline-7.3/) | Two fixes for mainline code, applied after the series. |
 | [`patches/perf/`](patches/perf/), [`configs/perf/`](configs/perf/), [`settings/perf/`](settings/perf/) | Performance variants, off unless named in `PERF=`, and Fedora settings to try ([docs/performance.md](docs/performance.md)). |
+| [`settings/sensors/`](settings/sensors/), [`tools/tb-sensors/`](tools/tb-sensors/) | Motion, light and compass sensors and the cover switch on Fedora ([docs/sensors.md](docs/sensors.md)). |
 | [`patches/npu/`](patches/npu/) | NPU clock controller and device tree node. Both work on hardware. Applied only with `NPU=1`. |
 | [`npu/`](npu/) | The NPU driver, out of tree until it is complete. |
 | [`configs/tb371fc_defconfig`](configs/tb371fc_defconfig) | Kernel configuration (`savedefconfig` form). Only the Qualcomm platform is enabled. |
@@ -75,4 +76,5 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: a check of the camera colours by eye ([docs/debugging.md](docs/debugging.md)), the NPU ([docs/npu.md](docs/npu.md)).
 - **2026-12-22**: the series moved to 7.3.10. **The hangs under memory load are solved**: 7.3.4–7.3.9 gave the ADSP memory that Linux was still using, and 7.3.10 carries the upstream fix. It passed the reproducer 6 of 6 times ([the cause](docs/hang-testing.md#the-cause)).
 - **2026-12-23**: 3 A charging. **The NPU runs networks**: recordings from stock Android give the same bytes on Linux ([docs/npu.md](docs/npu.md)). Suspend works, with the root on the SD card too ([docs/debugging.md](docs/debugging.md)). Current state, next step and how to debug: the end of [docs/hang-handoff.md](docs/hang-handoff.md).
+- **2026-12-24**: sensors and the cover switch are written and built, but not yet tried on the tablet ([docs/sensors.md](docs/sensors.md)).
 - **Next**: the devices still switched off, then graphics performance, in the order of [docs/next-steps.md](docs/next-steps.md).

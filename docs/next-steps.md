@@ -13,7 +13,7 @@ Camera, sound, Wi-Fi, Bluetooth, touch, pen and the GPU are enabled in the norma
 | Order | Device | DT nodes | What is known |
 |---|---|---|---|
 | 1 | Compute DSP | `cdsp` | The firmware is already in our device-local set. The NPU is separate: [npu.md](npu.md). |
-| 2 | Sensor DSP | `slpi` | The firmware is in the set. Starting the DSP is not enough: the sensors behind it also need their registry files and a user-space client. |
+| 2 | Sensor DSP | `slpi` | The firmware is in the set. Starting the DSP is not enough: the sensors behind it also need their registry files and a user-space client. Both are prepared: [sensors.md](sensors.md). |
 | 3 | USB 3, device mode | `usb_1_qmpphy`, PS5169 redriver | 6.12 (R226) reached SuperSpeed, with one plug orientation only and 3–6 MB/s over the network gadget. The USB console and adb use this port, so keep a USB 2 image ready. |
 | 4 | USB host, PD, DP output | `pm8150b_typec`, `pm8150b_vbus`, `mdss_dp` | Unfinished on 6.12: PD attach timing was unsolved. Corrected 2026-12-23: the charger driver does not touch the Type-C (0x1500), PD (0x1700) or OTG registers, so both can run together. |
 
@@ -21,7 +21,8 @@ State on 2026-12-23 (image `all2`, patches 0018 to 0020):
 
 | Device | State |
 |---|---|
-| CDSP, SLPI | Running. No client software uses them yet, so the sensors do not work. |
+| CDSP | Running. |
+| SLPI | Running, and its sensor service is announced. The client software is ready but untested: [sensors.md](sensors.md). |
 | Type-C attach | Works at boot, with 0019. |
 | USB 3, device mode | Bound, but links at high speed. Try a known USB 3 cable, then the R226 PHY tables. |
 | USB host | Enabled, **not tested**: the user has no OTG adapter. |
