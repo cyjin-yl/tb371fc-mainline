@@ -56,10 +56,12 @@ grep -vE '^\s*(#|$)' "$R/boot/firmware.txt" | sed "s/{SPEAKER}/$SPEAKER/" | whil
 		python3 "$R/tools/pil-squash.py" "$t/$n.mdt" "$DEST/$path"
 		rm -r "$t" ;;
 	device-camx:*)
-		# a sensor's init table, cut from the CamX sensor module that carries it
+		# register tables, cut from the CamX sensor module that carries them; a
+		# tablet with other cameras can still boot, so this is not an error
 		t=$(mktemp)
 		pull "$from" "$t"
-		python3 "$R/tools/camx-init.py" "$t" "${src#device-camx:}" "$DEST/$path"
+		python3 "$R/tools/camx-init.py" "$t" "${src#device-camx:}" "$DEST/$path" ||
+			{ echo "warning: no $path, see boot/firmware.txt"; rm "$t"; continue; }
 		rm "$t" ;;
 	*) echo "unknown source $src for $path"; exit 1 ;;
 	esac

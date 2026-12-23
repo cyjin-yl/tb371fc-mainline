@@ -3,8 +3,8 @@
 # device: signed or panel-specific vendor files, read from your own tablet. Never commit them.
 # device-pil: a split PIL image (.mdt + .bNN) read from the tablet and joined into one
 #   .mbn by tools/pil-squash.py. Never commit them either.
-# device-camx:REG: a sensor init table cut by tools/camx-init.py from the CamX
-#   sensor module on the tablet (the register block that starts at REG). Device-local.
+# device-camx:WHAT: register tables cut by tools/camx-init.py from the CamX sensor
+#   module on the tablet (WHAT: see that tool). Never commit them either.
 #
 # The init lends this tree read-only to the system it boots
 # (/usr/lib/firmware/updates/<release>), so the distribution needs no device
@@ -43,6 +43,11 @@ ath11k/QCA6390/hw2.0/board-2.bin		linux-firmware
 qca/htbtfw20.tlv				linux-firmware
 qca/htnv20.bin					linux-firmware
 
-# Front camera (Hynix HI-1339): the driver loads the module's init table, as
-# the vendor's camera stack programs it; there is no public datasheet sequence.
+# Cameras: register tables cut from the tablet's own CamX modules, because the public
+# GPL drivers for these sensors have other values. The front camera (HI-1339) needs
+# both of its files. The back camera (S5K4H7) and its lens (GT9772) work without
+# theirs, with public tables and the chip's defaults.
 hi1339/tb371fc-init.bin		device-camx:0x0790	/vendor/lib64/camera/com.qti.sensormodule.AX6637_txd_hi1339_front.bin
+hi1339/tb371fc-modes.bin	device-camx:hi1339-modes	/vendor/lib64/camera/com.qti.sensormodule.AX6637_txd_hi1339_front.bin
+s5k4h7/tb371fc-regs.bin		device-camx:s5k4h7	/vendor/lib64/camera/com.qti.sensormodule.AX6637_ofilm_s5k4h7_main.bin
+gt9772/tb371fc-regs.bin		device-camx:gt9772	/vendor/lib64/camera/com.qti.sensormodule.AX6637_ofilm_s5k4h7_main.bin

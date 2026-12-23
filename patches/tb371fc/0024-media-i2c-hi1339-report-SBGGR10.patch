@@ -20,7 +20,7 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
 --- a/drivers/media/i2c/hi1339.c
 +++ b/drivers/media/i2c/hi1339.c
-@@ -258,7 +258,7 @@
+@@ -273,7 +273,7 @@
  static void hi1339_update_format(const struct hi1339_mode *mode,
  				 struct v4l2_mbus_framefmt *fmt)
  {
@@ -29,7 +29,7 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
  	fmt->width = mode->width;
  	fmt->height = mode->height;
  	fmt->field = V4L2_FIELD_NONE;
-@@ -303,7 +303,7 @@
+@@ -318,7 +318,7 @@
  {
  	if (code->index)
  		return -EINVAL;
@@ -38,7 +38,7 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
  	return 0;
  }
  
-@@ -312,7 +312,7 @@
+@@ -327,7 +327,7 @@
  				  struct v4l2_subdev_frame_size_enum *fse)
  {
  	if (fse->index >= ARRAY_SIZE(hi1339_modes) ||

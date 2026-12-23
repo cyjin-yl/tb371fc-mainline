@@ -7,6 +7,11 @@ New drivers copied as-is: NT36523 SPI touch/pen, TFA98xx codec,
 pm8150b charger, PS5169 redriver, CTN730 pen charger, S5K4H7/HI1339
 sensors, GT9772 VCM, dual KTZ8866 backlight.
 
+Their sources, with tree and commit, are in docs/import-log.md. The
+register tables of the cameras that only the stock files have are not
+here: tools/camx-init.py makes them on the tablet. The TB371FC start
+sequences of the panel are those of the stock device tree.
+
 Modified files patched over; conflicts resolved by hand:
 - dpu_hw_ctl.h intf_master and the DSC width rounding are upstream.
 - DSI DSC slice-per-packet is upstream (MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT),
@@ -55,10 +60,10 @@ clock patch (iris covers sm8250 on 7.3).
  .../touchscreen/nt36523/nt36xxx_mem_map.h     |  501 ++
  drivers/media/i2c/Kconfig                     |   26 +
  drivers/media/i2c/Makefile                    |    3 +
- drivers/media/i2c/gt9772.c                    |  272 ++
- drivers/media/i2c/hi1339.c                    |  631 +++
- drivers/media/i2c/hi1339_regs.h               |  107 +
- drivers/media/i2c/s5k4h7.c                    |  756 +++
+ drivers/media/i2c/gt9772.c                    |  326 ++
+ drivers/media/i2c/hi1339.c                    |  659 +++
+ drivers/media/i2c/s5k4h7.c                    |  788 +++
+ drivers/media/i2c/tb371fc-regfile.h           |  127 +
  drivers/misc/Kconfig                          |   12 +
  drivers/misc/Makefile                         |    1 +
  drivers/misc/ctn730-wlc.c                     |  406 ++
@@ -80,7 +85,7 @@ clock patch (iris covers sm8250 on 7.3).
  sound/soc/codecs/Makefile                     |    5 +
  sound/soc/codecs/tfa98xx-downstream/config.h  |   35 +
  .../soc/codecs/tfa98xx-downstream/dbgprint.h  |  160 +
- sound/soc/codecs/tfa98xx-downstream/tfa.h     |   31 +
+ sound/soc/codecs/tfa98xx-downstream/tfa.h     |   41 +
  .../tfa2_tfafieldnames_N1C.h                  | 1533 ++++++
  .../tfa9872_device_genregs_POR.h              |  131 +
  .../tfa9872_tfafieldnames.h                   | 1228 +++++
@@ -112,9 +117,9 @@ clock patch (iris covers sm8250 on 7.3).
  sound/soc/codecs/tfa98xx-downstream/tfa_ext.h |   45 +
  .../soc/codecs/tfa98xx-downstream/tfa_init.c  | 2205 +++++++++
  .../codecs/tfa98xx-downstream/tfa_internal.h  |   33 +
- .../codecs/tfa98xx-downstream/tfa_service.h   |  977 ++++
+ .../codecs/tfa98xx-downstream/tfa_service.h   |  987 ++++
  sound/soc/qcom/sm8250.c                       |  154 +-
- 95 files changed, 43529 insertions(+), 17 deletions(-)
+ 95 files changed, 43683 insertions(+), 17 deletions(-)
  create mode 100644 Documentation/devicetree/bindings/media/i2c/samsung,s5k4h7.yaml
  create mode 100644 Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
  create mode 100644 drivers/input/touchscreen/nt36523/Kconfig
@@ -125,8 +130,8 @@ clock patch (iris covers sm8250 on 7.3).
  create mode 100644 drivers/input/touchscreen/nt36523/nt36xxx_mem_map.h
  create mode 100644 drivers/media/i2c/gt9772.c
  create mode 100644 drivers/media/i2c/hi1339.c
- create mode 100644 drivers/media/i2c/hi1339_regs.h
  create mode 100644 drivers/media/i2c/s5k4h7.c
+ create mode 100644 drivers/media/i2c/tb371fc-regfile.h
  create mode 100644 drivers/misc/ctn730-wlc.c
  create mode 100644 drivers/misc/tb371fc-ctn730-proto.h
  create mode 100644 drivers/power/supply/qcom_pm8150b_charger.c
@@ -6213,17 +6218,27 @@ index d04bd5724..994e08e76 100644
  obj-$(CONFIG_VIDEO_OV9282) += ov9282.o
 diff --git a/drivers/media/i2c/gt9772.c b/drivers/media/i2c/gt9772.c
 new file mode 100644
-index 000000000..259a69227
+index 000000000..f8e781ce1
 --- /dev/null
 +++ b/drivers/media/i2c/gt9772.c
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,326 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Giantec GT9772 10-bit Voice Coil Motor (VCM) lens actuator driver.
 + *
-+ * Register sequencing grounded in read-only inspection of Lenovo TB371FC
-+ * CamX actuator module `gt9772_ofilm_s5k4h7` (7-bit I2C 0x0c, 400 kHz,
-+ * 10-bit DAC 0..1023, `vaf` supply L7C 2.8 V).
++ * 7-bit I2C address 0x0c, 10-bit DAC. The address, the write of 0xab to
++ * register 0xed and the DAC registers are those of MediaTek's GPL-2.0 driver:
++ *   Copyright (C) 2016 MediaTek Inc.
++ *   https://github.com/Hadenix/kernel_umidigi_f2_mt6771_4.14
++ *   commit e494bc66f92dfacf9494a7ac8a40c225cca87181
++ *   drivers/misc/mediatek/lens/main/common/gt9772af/GT9772AF.c
++ *
++ * The stock settings of the Lenovo TB371FC lens module (how it damps the
++ * ringing after a step, and its first position) have no free licence, so they
++ * are not here: they are read from gt9772/tb371fc-regs.bin if it exists.
++ * tools/camx-init.py of tb371fc-mainline cuts that file from the tablet's own
++ * stock camera module; tb371fc-regfile.h has the format. Without it the chip
++ * keeps its own defaults, as with MediaTek's driver.
 + */
 +
 +#include <linux/delay.h>
@@ -6237,8 +6252,11 @@ index 000000000..259a69227
 +#include <media/v4l2-device.h>
 +#include <media/v4l2-event.h>
 +
++#include "tb371fc-regfile.h"
++
 +#define GT9772_MAX_FOCUS_POS		1023
-+#define GT9772_DEFAULT_FOCUS_POS	350	/* 0x015e from gt9772_ofilm_s5k4h7 */
++/* our choice for the first position: a third of the range */
++#define GT9772_DEFAULT_FOCUS_POS	(GT9772_MAX_FOCUS_POS / 3)
 +#define GT9772_FOCUS_STEPS		1
 +#define GT9772_MOVE_STEPS		16
 +#define GT9772_MOVE_DELAY_US		1000
@@ -6249,15 +6267,10 @@ index 000000000..259a69227
 +#define GT9772_CONTROL_PD		0x01
 +
 +#define GT9772_REG_VCM_DAC		CCI_REG16(0x03)
-+#define GT9772_REG_AAC_MODE		CCI_REG8(0x06)
-+#define GT9772_REG_AAC_PRESC		CCI_REG8(0x07)
-+#define GT9772_REG_AAC_TIME		CCI_REG8(0x08)
 +#define GT9772_REG_ADV_UNLOCK		CCI_REG8(0xed)
-+
 +#define GT9772_ADV_UNLOCK_MAGIC		0xab
-+#define GT9772_AAC_MODE_DEFAULT		0x88
-+#define GT9772_AAC_PRESC_DEFAULT	0x01
-+#define GT9772_AAC_TIME_DEFAULT		0x28
++
++#define GT9772_REGS_FW			"gt9772/tb371fc-regs.bin"
 +
 +struct gt9772_device {
 +	struct regmap *regmap;
@@ -6265,6 +6278,8 @@ index 000000000..259a69227
 +	struct v4l2_ctrl_handler ctrls;
 +	struct v4l2_ctrl *focus;
 +	struct v4l2_subdev sd;
++	struct tb_regfile stock_regs;
++	u16 default_pos;
 +};
 +
 +static inline struct gt9772_device *ctrl_to_gt9772(struct v4l2_ctrl *ctrl)
@@ -6283,8 +6298,48 @@ index 000000000..259a69227
 +			 pos & GT9772_MAX_FOCUS_POS, NULL);
 +}
 +
++/* The DAC writes in the file are the first position, not settings. */
++static bool gt9772_is_dac(u32 reg)
++{
++	u16 addr = CCI_REG_ADDR(reg);
++
++	return addr == 0x03 || addr == 0x04;
++}
++
++static int gt9772_load_regs(struct device *dev, struct gt9772_device *gt)
++{
++	const struct tb_regtable *table;
++	unsigned int i;
++	int ret;
++
++	gt->default_pos = GT9772_DEFAULT_FOCUS_POS;
++	ret = tb_regfile_load(dev, GT9772_REGS_FW, 1, &gt->stock_regs);
++	if (ret == -ENOMEM)
++		return ret;
++	if (ret) {
++		dev_info(dev, "no %s (%d), using the chip's defaults\n",
++			 GT9772_REGS_FW, ret);
++		return 0;
++	}
++
++	table = &gt->stock_regs.tables[0];
++	for (i = 0; i < table->num_regs; i++) {
++		u16 addr = CCI_REG_ADDR(table->regs[i].reg);
++		u16 val = table->regs[i].val;
++
++		if (addr == 0x03)
++			gt->default_pos = (gt->default_pos & 0xff) |
++					  (val & 0x03) << 8;
++		else if (addr == 0x04)
++			gt->default_pos = (gt->default_pos & 0x300) | val;
++	}
++	return 0;
++}
++
 +static int gt9772_init_chip(struct gt9772_device *dev)
 +{
++	const struct tb_regtable *table = &dev->stock_regs.tables[0];
++	unsigned int i;
 +	int ret = 0;
 +
 +	cci_write(dev->regmap, GT9772_REG_ADV_UNLOCK,
@@ -6293,17 +6348,16 @@ index 000000000..259a69227
 +		return ret;
 +	usleep_range(1000, 1500);
 +
-+	cci_write(dev->regmap, GT9772_REG_AAC_MODE,
-+		  GT9772_AAC_MODE_DEFAULT, &ret);
-+	cci_write(dev->regmap, GT9772_REG_AAC_PRESC,
-+		  GT9772_AAC_PRESC_DEFAULT, &ret);
-+	cci_write(dev->regmap, GT9772_REG_AAC_TIME,
-+		  GT9772_AAC_TIME_DEFAULT, &ret);
++	for (i = 0; i < table->num_regs; i++)
++		if (!gt9772_is_dac(table->regs[i].reg) &&
++		    table->regs[i].reg != GT9772_REG_ADV_UNLOCK)
++			cci_write(dev->regmap, table->regs[i].reg,
++				  table->regs[i].val, &ret);
 +	if (ret)
 +		return ret;
 +	usleep_range(300, 500);
 +
-+	return gt9772_set_dac(dev, GT9772_DEFAULT_FOCUS_POS);
++	return gt9772_set_dac(dev, dev->default_pos);
 +}
 +
 +static int gt9772_power_up(struct gt9772_device *dev)
@@ -6413,6 +6467,10 @@ index 000000000..259a69227
 +		return dev_err_probe(&client->dev, PTR_ERR(gt->regmap),
 +				     "failed to init CCI regmap\n");
 +
++	ret = gt9772_load_regs(&client->dev, gt);
++	if (ret)
++		return ret;
++
 +	gt->vdd = devm_regulator_get(&client->dev, "vdd");
 +	if (IS_ERR(gt->vdd))
 +		return dev_err_probe(&client->dev, PTR_ERR(gt->vdd),
@@ -6427,7 +6485,7 @@ index 000000000..259a69227
 +				      V4L2_CID_FOCUS_ABSOLUTE,
 +				      0, GT9772_MAX_FOCUS_POS,
 +				      GT9772_FOCUS_STEPS,
-+				      GT9772_DEFAULT_FOCUS_POS);
++				      gt->default_pos);
 +	if (gt->ctrls.error) {
 +		ret = gt->ctrls.error;
 +		goto err_ctrl;
@@ -6487,14 +6545,15 @@ index 000000000..259a69227
 +};
 +module_i2c_driver(gt9772_i2c_driver);
 +
++MODULE_FIRMWARE(GT9772_REGS_FW);
 +MODULE_DESCRIPTION("Giantec GT9772 10-bit VCM lens actuator driver");
 +MODULE_LICENSE("GPL");
 diff --git a/drivers/media/i2c/hi1339.c b/drivers/media/i2c/hi1339.c
 new file mode 100644
-index 000000000..7a3cf70e0
+index 000000000..ea6d339b3
 --- /dev/null
 +++ b/drivers/media/i2c/hi1339.c
-@@ -0,0 +1,631 @@
+@@ -0,0 +1,659 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * SK Hynix HI-1339 13 MP MIPI CSI-2 image sensor
@@ -6502,14 +6561,20 @@ index 000000000..7a3cf70e0
 + * Written for the Lenovo TB371FC front camera (CCI1, 7-bit address 0x20,
 + * 16-bit registers and values, 24 MHz MCLK, four lanes).
 + *
-+ * The power-on initialisation of this module is about two thousand register
-+ * writes, most of them a program for the sensor's own controller. It is not
-+ * part of this driver: it is loaded with request_firmware() from
-+ * "hi1339/tb371fc-init.bin", a list of little-endian (u16 address, u16 value)
-+ * pairs that tools/tb371fc-camx-regs.py extracts on the device from the
-+ * stock camera module file. The per-mode settings below are the stock ones
-+ * for this module; timings come from the same file (line length 720,
-+ * frame length 3332, 499.2 MHz output pixel clock, 30.01 fps).
++ * The register tables of this module are not part of this driver. They come
++ * from the stock camera files, which have no free licence, and the published
++ * GPL drivers for this sensor (MediaTek, Samsung) use other values: at most
++ * 62 of the 90 registers of a mode are the same. They are loaded with
++ * request_firmware() from two files that tools/camx-init.py of
++ * tb371fc-mainline cuts from the tablet's own stock camera module:
++ *
++ *   hi1339/tb371fc-init.bin    about two thousand writes after power-on, most
++ *                              of them a program for the sensor's controller:
++ *                              little-endian (u16 address, u16 value) pairs
++ *   hi1339/tb371fc-modes.bin   one table per mode, see tb371fc-regfile.h
++ *
++ * Both modes: line length 720, frame length 3332, 499.2 MHz output pixel
++ * clock, 30.01 fps.
 + */
 +
 +#include <linux/clk.h>
@@ -6528,6 +6593,8 @@ index 000000000..7a3cf70e0
 +#include <media/v4l2-device.h>
 +#include <media/v4l2-fwnode.h>
 +#include <media/v4l2-subdev.h>
++
++#include "tb371fc-regfile.h"
 +
 +#define HI1339_XCLK_FREQ		(24 * HZ_PER_MHZ)
 +#define HI1339_LINK_FREQ		(624 * HZ_PER_MHZ)
@@ -6561,28 +6628,17 @@ index 000000000..7a3cf70e0
 +
 +#define HI1339_INIT_FW			"hi1339/tb371fc-init.bin"
 +#define HI1339_INIT_MAX			4096
-+
-+#include "hi1339_regs.h"
++#define HI1339_MODES_FW			"hi1339/tb371fc-modes.bin"
 +
 +struct hi1339_mode {
 +	u32 width;
 +	u32 height;
 +	u32 vts;
-+	const struct cci_reg_sequence *regs;
-+	unsigned int num_regs;
 +};
 +
 +static const struct hi1339_mode hi1339_modes[] = {
-+	{
-+		.width = 4208, .height = 3120, .vts = 3332,
-+		.regs = hi1339_4208x3120_regs,
-+		.num_regs = ARRAY_SIZE(hi1339_4208x3120_regs),
-+	},
-+	{
-+		.width = 4208, .height = 2368, .vts = 3332,
-+		.regs = hi1339_4208x2368_regs,
-+		.num_regs = ARRAY_SIZE(hi1339_4208x2368_regs),
-+	},
++	{ .width = 4208, .height = 3120, .vts = 3332 },
++	{ .width = 4208, .height = 2368, .vts = 3332 },
 +};
 +
 +static const s64 hi1339_link_freq_menu[] = { HI1339_LINK_FREQ };
@@ -6610,6 +6666,7 @@ index 000000000..7a3cf70e0
 +	const struct hi1339_mode *mode;
 +	struct cci_reg_sequence *init;
 +	unsigned int num_init;
++	struct tb_regfile mode_regs;
 +};
 +
 +#define to_hi1339(_sd) container_of(_sd, struct hi1339, sd)
@@ -6625,7 +6682,8 @@ index 000000000..7a3cf70e0
 +
 +	ret = request_firmware(&fw, HI1339_INIT_FW, sensor->dev);
 +	if (ret)
-+		return dev_err_probe(sensor->dev, ret, "missing %s\n",
++		return dev_err_probe(sensor->dev, ret,
++				     "cannot load %s, make it from the stock camera files with camx-init.py\n",
 +				     HI1339_INIT_FW);
 +
 +	n = fw->size / 4;
@@ -6650,6 +6708,22 @@ index 000000000..7a3cf70e0
 +out:
 +	release_firmware(fw);
 +	return ret;
++}
++
++static int hi1339_load_modes(struct hi1339 *sensor)
++{
++	int ret;
++
++	if (sensor->mode_regs.num_tables)
++		return 0;
++
++	ret = tb_regfile_load(sensor->dev, HI1339_MODES_FW, 2,
++			      &sensor->mode_regs);
++	if (ret)
++		return dev_err_probe(sensor->dev, ret,
++				     "cannot load %s, make it from the stock camera files with camx-init.py\n",
++				     HI1339_MODES_FW);
++	return 0;
 +}
 +
 +static int hi1339_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -6856,11 +6930,23 @@ index 000000000..7a3cf70e0
 +				 u32 pad, u64 streams_mask)
 +{
 +	struct hi1339 *sensor = to_hi1339(sd);
++	const struct tb_regtable *table;
 +	int ret;
 +
 +	ret = hi1339_load_init(sensor);
 +	if (ret)
 +		return ret;
++	ret = hi1339_load_modes(sensor);
++	if (ret)
++		return ret;
++	table = tb_regfile_find(&sensor->mode_regs, sensor->mode->width,
++				sensor->mode->height);
++	if (!table) {
++		dev_err(sensor->dev, "%s has no table for %ux%u\n",
++			HI1339_MODES_FW, sensor->mode->width,
++			sensor->mode->height);
++		return -EINVAL;
++	}
 +
 +	ret = pm_runtime_resume_and_get(sensor->dev);
 +	if (ret < 0)
@@ -6871,8 +6957,8 @@ index 000000000..7a3cf70e0
 +	/* the last init write starts the sensor's controller */
 +	fsleep(1000);
 +	if (!ret)
-+		ret = cci_multi_reg_write(sensor->regmap, sensor->mode->regs,
-+					  sensor->mode->num_regs, NULL);
++		ret = cci_multi_reg_write(sensor->regmap, table->regs,
++					  table->num_regs, NULL);
 +	fsleep(100);
 +	if (!ret)
 +		ret = __v4l2_ctrl_handler_setup(sensor->sd.ctrl_handler);
@@ -7124,134 +7210,31 @@ index 000000000..7a3cf70e0
 +module_i2c_driver(hi1339_i2c_driver);
 +
 +MODULE_FIRMWARE(HI1339_INIT_FW);
++MODULE_FIRMWARE(HI1339_MODES_FW);
 +MODULE_DESCRIPTION("SK Hynix HI-1339 image sensor driver");
 +MODULE_LICENSE("GPL");
-diff --git a/drivers/media/i2c/hi1339_regs.h b/drivers/media/i2c/hi1339_regs.h
-new file mode 100644
-index 000000000..d43846269
---- /dev/null
-+++ b/drivers/media/i2c/hi1339_regs.h
-@@ -0,0 +1,107 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+/*
-+ * HI-1339 mode settings of the Lenovo TB371FC front camera module
-+ * (AX6637_txd_hi1339_front), as the stock camera stack writes them.
-+ */
-+#ifndef HI1339_REGS_H
-+#define HI1339_REGS_H
-+
-+/* 4208x3120, 30.01 fps */
-+static const struct cci_reg_sequence hi1339_4208x3120_regs[] = {
-+	{ CCI_REG16(0x2e38), 0x0040 }, { CCI_REG16(0x2e3a), 0x003d },
-+	{ CCI_REG16(0x2e3c), 0x003c }, { CCI_REG16(0x2e3e), 0x003a },
-+	{ CCI_REG16(0x2e40), 0x0039 }, { CCI_REG16(0x2e42), 0x003c },
-+	{ CCI_REG16(0x2e44), 0x0044 }, { CCI_REG16(0x2e46), 0x0044 },
-+	{ CCI_REG16(0x2e48), 0x003a }, { CCI_REG16(0x2e4a), 0x003a },
-+	{ CCI_REG16(0x2e4c), 0x003d }, { CCI_REG16(0x2e4e), 0x003a },
-+	{ CCI_REG16(0x2e50), 0x0036 }, { CCI_REG16(0x2e52), 0x0038 },
-+	{ CCI_REG16(0x2e54), 0x003b }, { CCI_REG16(0x2e56), 0x0039 },
-+	{ CCI_REG16(0x2e58), 0x0037 }, { CCI_REG16(0x2e5a), 0x0034 },
-+	{ CCI_REG16(0x2e5c), 0x0034 }, { CCI_REG16(0x2e5e), 0x0030 },
-+	{ CCI_REG16(0x2e60), 0x0034 }, { CCI_REG16(0x2e62), 0x0031 },
-+	{ CCI_REG16(0x2e64), 0x002f }, { CCI_REG16(0x2e66), 0x002c },
-+	{ CCI_REG16(0x2e68), 0x0030 }, { CCI_REG16(0x2e6a), 0x002b },
-+	{ CCI_REG16(0x2e6c), 0x002d }, { CCI_REG16(0x2e6e), 0x0030 },
-+	{ CCI_REG16(0x2e70), 0x0032 }, { CCI_REG16(0x2e72), 0x002a },
-+	{ CCI_REG16(0x2e74), 0x002b }, { CCI_REG16(0x2e76), 0x002b },
-+	{ CCI_REG16(0x0204), 0x00c0 }, { CCI_REG16(0x0206), 0x02d0 },
-+	{ CCI_REG16(0x020a), 0x0d00 }, { CCI_REG16(0x020e), 0x0d04 },
-+	{ CCI_REG16(0x0224), 0x002e }, { CCI_REG16(0x022a), 0x0017 },
-+	{ CCI_REG16(0x022c), 0x0e1f }, { CCI_REG16(0x022e), 0x0c61 },
-+	{ CCI_REG16(0x0234), 0x1111 }, { CCI_REG16(0x0236), 0x1111 },
-+	{ CCI_REG16(0x0238), 0x1111 }, { CCI_REG16(0x023a), 0x1111 },
-+	{ CCI_REG16(0x0250), 0x0000 }, { CCI_REG16(0x0380), 0x00c2 },
-+	{ CCI_REG16(0x0662), 0x1010 }, { CCI_REG16(0x06bc), 0x85f0 },
-+	{ CCI_REG16(0x06c0), 0x8380 }, { CCI_REG16(0x06c2), 0x8380 },
-+	{ CCI_REG16(0x0f00), 0x0008 }, { CCI_REG16(0x0f04), 0x0008 },
-+	{ CCI_REG16(0x0b02), 0x0100 }, { CCI_REG16(0x0b04), 0x00dc },
-+	{ CCI_REG16(0x0b12), 0x1070 }, { CCI_REG16(0x0b14), 0x0c30 },
-+	{ CCI_REG16(0x0a10), 0x9c60 }, { CCI_REG16(0x0c1a), 0x0c30 },
-+	{ CCI_REG16(0x0730), 0x0101 }, { CCI_REG16(0x0732), 0x0300 },
-+	{ CCI_REG16(0x0734), 0x0300 }, { CCI_REG16(0x0736), 0x0048 },
-+	{ CCI_REG16(0x0738), 0x0002 }, { CCI_REG16(0x073c), 0x0301 },
-+	{ CCI_REG16(0x0740), 0x0100 }, { CCI_REG16(0x0742), 0x0300 },
-+	{ CCI_REG16(0x0744), 0x0300 }, { CCI_REG16(0x0746), 0x009c },
-+	{ CCI_REG16(0x0748), 0x0002 }, { CCI_REG16(0x074a), 0x0700 },
-+	{ CCI_REG16(0x074c), 0x8000 }, { CCI_REG16(0x074e), 0x0000 },
-+	{ CCI_REG16(0x0750), 0x0000 }, { CCI_REG16(0x1200), 0xf9fd },
-+	{ CCI_REG16(0x1000), 0x0300 }, { CCI_REG16(0x1002), 0xc311 },
-+	{ CCI_REG16(0x1004), 0x2bb0 }, { CCI_REG16(0x1010), 0x0b6c },
-+	{ CCI_REG16(0x1012), 0x0099 }, { CCI_REG16(0x1020), 0xc10b },
-+	{ CCI_REG16(0x1022), 0x0a2e }, { CCI_REG16(0x1024), 0x050c },
-+	{ CCI_REG16(0x1026), 0x1110 }, { CCI_REG16(0x1028), 0x190d },
-+	{ CCI_REG16(0x102a), 0x140a }, { CCI_REG16(0x102c), 0x2100 },
-+	{ CCI_REG16(0x103e), 0x0001 }, { CCI_REG16(0x1066), 0x0b9f },
-+	{ CCI_REG16(0x1600), 0x0000 }, { CCI_REG16(0x1a00), 0x0140 },
-+};
-+
-+/* 4208x2368, 30.01 fps */
-+static const struct cci_reg_sequence hi1339_4208x2368_regs[] = {
-+	{ CCI_REG16(0x2e38), 0x0040 }, { CCI_REG16(0x2e3a), 0x003d },
-+	{ CCI_REG16(0x2e3c), 0x003c }, { CCI_REG16(0x2e3e), 0x003a },
-+	{ CCI_REG16(0x2e40), 0x0039 }, { CCI_REG16(0x2e42), 0x003c },
-+	{ CCI_REG16(0x2e44), 0x0044 }, { CCI_REG16(0x2e46), 0x0044 },
-+	{ CCI_REG16(0x2e48), 0x003a }, { CCI_REG16(0x2e4a), 0x003a },
-+	{ CCI_REG16(0x2e4c), 0x003d }, { CCI_REG16(0x2e4e), 0x003a },
-+	{ CCI_REG16(0x2e50), 0x0036 }, { CCI_REG16(0x2e52), 0x0038 },
-+	{ CCI_REG16(0x2e54), 0x003b }, { CCI_REG16(0x2e56), 0x0039 },
-+	{ CCI_REG16(0x2e58), 0x0037 }, { CCI_REG16(0x2e5a), 0x0034 },
-+	{ CCI_REG16(0x2e5c), 0x0034 }, { CCI_REG16(0x2e5e), 0x0030 },
-+	{ CCI_REG16(0x2e60), 0x0034 }, { CCI_REG16(0x2e62), 0x0031 },
-+	{ CCI_REG16(0x2e64), 0x002f }, { CCI_REG16(0x2e66), 0x002c },
-+	{ CCI_REG16(0x2e68), 0x0030 }, { CCI_REG16(0x2e6a), 0x002b },
-+	{ CCI_REG16(0x2e6c), 0x002d }, { CCI_REG16(0x2e6e), 0x0030 },
-+	{ CCI_REG16(0x2e70), 0x0032 }, { CCI_REG16(0x2e72), 0x002a },
-+	{ CCI_REG16(0x2e74), 0x002b }, { CCI_REG16(0x2e76), 0x002b },
-+	{ CCI_REG16(0x0204), 0x00c0 }, { CCI_REG16(0x0206), 0x02d0 },
-+	{ CCI_REG16(0x020a), 0x0d00 }, { CCI_REG16(0x020e), 0x0d04 },
-+	{ CCI_REG16(0x0224), 0x01a6 }, { CCI_REG16(0x022a), 0x0017 },
-+	{ CCI_REG16(0x022c), 0x0e1f }, { CCI_REG16(0x022e), 0x0ae9 },
-+	{ CCI_REG16(0x0234), 0x1111 }, { CCI_REG16(0x0236), 0x1111 },
-+	{ CCI_REG16(0x0238), 0x1111 }, { CCI_REG16(0x023a), 0x1111 },
-+	{ CCI_REG16(0x0250), 0x0000 }, { CCI_REG16(0x0380), 0x00c2 },
-+	{ CCI_REG16(0x0662), 0x1010 }, { CCI_REG16(0x06bc), 0x85f0 },
-+	{ CCI_REG16(0x06c0), 0x8380 }, { CCI_REG16(0x06c2), 0x8380 },
-+	{ CCI_REG16(0x0f00), 0x0008 }, { CCI_REG16(0x0f04), 0x0008 },
-+	{ CCI_REG16(0x0b02), 0x0100 }, { CCI_REG16(0x0b04), 0x00dc },
-+	{ CCI_REG16(0x0b12), 0x1070 }, { CCI_REG16(0x0b14), 0x0940 },
-+	{ CCI_REG16(0x0a10), 0x9c60 }, { CCI_REG16(0x0c1a), 0x0940 },
-+	{ CCI_REG16(0x0730), 0x0101 }, { CCI_REG16(0x0732), 0x0300 },
-+	{ CCI_REG16(0x0734), 0x0300 }, { CCI_REG16(0x0736), 0x0048 },
-+	{ CCI_REG16(0x0738), 0x0002 }, { CCI_REG16(0x073c), 0x0301 },
-+	{ CCI_REG16(0x0740), 0x0100 }, { CCI_REG16(0x0742), 0x0300 },
-+	{ CCI_REG16(0x0744), 0x0300 }, { CCI_REG16(0x0746), 0x009c },
-+	{ CCI_REG16(0x0748), 0x0002 }, { CCI_REG16(0x074a), 0x0700 },
-+	{ CCI_REG16(0x074c), 0x8000 }, { CCI_REG16(0x074e), 0x0000 },
-+	{ CCI_REG16(0x0750), 0x0000 }, { CCI_REG16(0x1200), 0xf9fd },
-+	{ CCI_REG16(0x1000), 0x0300 }, { CCI_REG16(0x1002), 0xc311 },
-+	{ CCI_REG16(0x1004), 0x2bb0 }, { CCI_REG16(0x1010), 0x0b6c },
-+	{ CCI_REG16(0x1012), 0x0099 }, { CCI_REG16(0x1020), 0xc10b },
-+	{ CCI_REG16(0x1022), 0x0a2e }, { CCI_REG16(0x1024), 0x050c },
-+	{ CCI_REG16(0x1026), 0x1110 }, { CCI_REG16(0x1028), 0x190d },
-+	{ CCI_REG16(0x102a), 0x140a }, { CCI_REG16(0x102c), 0x2100 },
-+	{ CCI_REG16(0x103e), 0x0001 }, { CCI_REG16(0x1066), 0x0b9f },
-+	{ CCI_REG16(0x1600), 0x0000 }, { CCI_REG16(0x1a00), 0x0140 },
-+};
-+
-+#endif
 diff --git a/drivers/media/i2c/s5k4h7.c b/drivers/media/i2c/s5k4h7.c
 new file mode 100644
-index 000000000..fa7cec4e2
+index 000000000..e99f3319f
 --- /dev/null
 +++ b/drivers/media/i2c/s5k4h7.c
-@@ -0,0 +1,756 @@
+@@ -0,0 +1,788 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Samsung S5K4H7 image sensor driver
 + *
-+ * Register programming is based on the TB371FC ZUI 16.0.474 CamX module
-+ * (AX6637_ofilm_s5k4h7_main) and cross-checked against the published
-+ * MediaTek S5K4H7 driver from Hadenix kernel_umidigi_f2_mt6771_4.14.
++ * The register tables below are those of MediaTek's GPL-2.0 driver:
++ *   Copyright (C) 2019 MediaTek Inc.
++ *   https://github.com/Hadenix/kernel_umidigi_f2_mt6771_4.14
++ *   commit e494bc66f92dfacf9494a7ac8a40c225cca87181
++ *   drivers/misc/mediatek/imgsensor/src/common/v1_1/s5k4h7_mipi_raw/
++ *   s5k4h7mipiraw_Sensor.c
++ *
++ * The stock tables of the Lenovo TB371FC rear camera (AX6637_ofilm_s5k4h7_main)
++ * differ in eight registers. They have no free licence, so they are not here:
++ * if s5k4h7/tb371fc-regs.bin exists, its tables are used instead of the ones
++ * below. tools/camx-init.py of tb371fc-mainline cuts that file from the
++ * tablet's own stock camera module; tb371fc-regfile.h has the format.
 + */
 +
 +#include <linux/clk.h>
@@ -7267,6 +7250,8 @@ index 000000000..fa7cec4e2
 +#include <media/v4l2-ctrls.h>
 +#include <media/v4l2-device.h>
 +#include <media/v4l2-fwnode.h>
++
++#include "tb371fc-regfile.h"
 +
 +#define S5K4H7_XCLK_FREQ		(24 * HZ_PER_MHZ)
 +#define S5K4H7_LINK_FREQ		(366 * HZ_PER_MHZ)
@@ -7292,6 +7277,8 @@ index 000000000..fa7cec4e2
 +#define S5K4H7_ANALOG_GAIN_DEFAULT	0x20
 +#define S5K4H7_REG_FRAME_LENGTH		CCI_REG16(0x0340)
 +#define S5K4H7_FRAME_LENGTH_MAX		0xffff
++
++#define S5K4H7_REGS_FW			"s5k4h7/tb371fc-regs.bin"
 +
 +struct s5k4h7_reg_list {
 +	const struct cci_reg_sequence *regs;
@@ -7327,6 +7314,8 @@ index 000000000..fa7cec4e2
 +	struct v4l2_ctrl *vflip;
 +
 +	const struct s5k4h7_mode *mode;
++	struct tb_regfile stock_regs;
++	bool regs_logged;
 +};
 +
 +#define to_s5k4h7(_sd) container_of(_sd, struct s5k4h7, sd)
@@ -7342,72 +7331,40 @@ index 000000000..fa7cec4e2
 +	MEDIA_BUS_FMT_SGBRG10_1X10,
 +};
 +
-+/*
-+ * ZUI common initialization. Two writes to the read-only chip-ID register
-+ * found in the serialized CamX table are intentionally omitted. The rest
-+ * is byte-for-byte equivalent, including Lenovo's 0x0a02 = 0x15 setting.
-+ */
++/* s5k4h7_init_setting */
 +static const struct cci_reg_sequence s5k4h7_common_regs[] = {
 +	{ S5K4H7_REG_MODE_SELECT, 0x00 },
-+	{ CCI_REG8(0x0a02), 0x15 },
-+	{ S5K4H7_REG_MODE_SELECT, 0x00 },
-+	{ CCI_REG8(0x0b05), 0x01 },
-+	{ CCI_REG8(0x3074), 0x06 },
-+	{ CCI_REG8(0x3075), 0x2f },
-+	{ CCI_REG8(0x308a), 0x20 },
-+	{ CCI_REG8(0x308b), 0x08 },
-+	{ CCI_REG8(0x308c), 0x0b },
-+	{ CCI_REG8(0x3081), 0x07 },
-+	{ CCI_REG8(0x307b), 0x85 },
-+	{ CCI_REG8(0x307a), 0x0a },
-+	{ CCI_REG8(0x3079), 0x0a },
-+	{ CCI_REG8(0x306e), 0x71 },
-+	{ CCI_REG8(0x306f), 0x28 },
-+	{ CCI_REG8(0x301f), 0x20 },
-+	{ CCI_REG8(0x306b), 0x9a },
-+	{ CCI_REG8(0x3091), 0x1f },
-+	{ CCI_REG8(0x30c4), 0x06 },
-+	{ CCI_REG8(0x3200), 0x09 },
-+	{ CCI_REG8(0x306a), 0x79 },
-+	{ CCI_REG8(0x30b0), 0xff },
-+	{ CCI_REG8(0x306d), 0x08 },
-+	{ CCI_REG8(0x3080), 0x00 },
-+	{ CCI_REG8(0x3929), 0x3f },
-+	{ CCI_REG8(0x3084), 0x16 },
-+	{ CCI_REG8(0x3070), 0x0f },
-+	{ CCI_REG8(0x3b45), 0x01 },
-+	{ CCI_REG8(0x30c2), 0x05 },
-+	{ CCI_REG8(0x3069), 0x87 },
-+	{ CCI_REG8(0x3924), 0x7f },
-+	{ CCI_REG8(0x3925), 0xfd },
-+	{ CCI_REG8(0x3c08), 0xff },
-+	{ CCI_REG8(0x3c09), 0xff },
-+	{ CCI_REG8(0x3c31), 0xff },
-+	{ CCI_REG8(0x3c32), 0xff },
-+	{ CCI_REG8(0x300a), 0x52 },
-+	{ CCI_REG8(0x3012), 0x52 },
-+	{ CCI_REG8(0x3013), 0x36 },
-+	{ CCI_REG8(0x3019), 0x5f },
-+	{ CCI_REG8(0x301a), 0x57 },
-+	{ CCI_REG8(0x3024), 0x10 },
-+	{ CCI_REG8(0x3025), 0x4e },
-+	{ CCI_REG8(0x3026), 0x9a },
-+	{ CCI_REG8(0x302d), 0x0b },
-+	{ CCI_REG8(0x302e), 0x09 },
-+	{ CCI_REG8(0x3c0a), 0x05 },
-+	{ CCI_REG8(0x3930), 0x80 },
-+	{ CCI_REG8(0x3931), 0x02 },
-+	{ CCI_REG8(0x3932), 0x80 },
-+	{ CCI_REG8(0x3400), 0x00 },
-+	{ CCI_REG8(0x0b00), 0x01 },
++	{ CCI_REG8(0x0b05), 0x01 }, { CCI_REG8(0x3074), 0x06 },
++	{ CCI_REG8(0x3075), 0x2f }, { CCI_REG8(0x308a), 0x20 },
++	{ CCI_REG8(0x308b), 0x08 }, { CCI_REG8(0x308c), 0x0b },
++	{ CCI_REG8(0x3081), 0x07 }, { CCI_REG8(0x307b), 0x85 },
++	{ CCI_REG8(0x307a), 0x0a }, { CCI_REG8(0x3079), 0x0a },
++	{ CCI_REG8(0x306e), 0x71 }, { CCI_REG8(0x306f), 0x28 },
++	{ CCI_REG8(0x301f), 0x20 }, { CCI_REG8(0x306b), 0x9a },
++	{ CCI_REG8(0x3091), 0x1f }, { CCI_REG8(0x30c4), 0x06 },
++	{ CCI_REG8(0x3200), 0x09 }, { CCI_REG8(0x306a), 0x79 },
++	{ CCI_REG8(0x30b0), 0xff }, { CCI_REG8(0x306d), 0x08 },
++	{ CCI_REG8(0x3080), 0x00 }, { CCI_REG8(0x3929), 0x3f },
++	{ CCI_REG8(0x3084), 0x16 }, { CCI_REG8(0x3070), 0x0f },
++	{ CCI_REG8(0x3b45), 0x01 }, { CCI_REG8(0x30c2), 0x05 },
++	{ CCI_REG8(0x3069), 0x87 }, { CCI_REG8(0x3924), 0x7f },
++	{ CCI_REG8(0x3925), 0xfd }, { CCI_REG8(0x3c08), 0xff },
++	{ CCI_REG8(0x3c09), 0xff }, { CCI_REG8(0x3c31), 0xff },
++	{ CCI_REG8(0x3c32), 0xff }, { CCI_REG8(0x0a02), 0x14 },
++	{ CCI_REG8(0x300a), 0x52 }, { CCI_REG8(0x3012), 0x52 },
++	{ CCI_REG8(0x3013), 0x36 }, { CCI_REG8(0x3019), 0x5f },
++	{ CCI_REG8(0x301a), 0x57 }, { CCI_REG8(0x3024), 0x10 },
++	{ CCI_REG8(0x3025), 0x4e }, { CCI_REG8(0x3026), 0x9a },
++	{ CCI_REG8(0x302d), 0x0b }, { CCI_REG8(0x302e), 0x09 },
 +};
 +
++/* s5k4h7_cap_setting, except the first write */
 +static const struct cci_reg_sequence s5k4h7_3264x2448_regs[] = {
 +	{ S5K4H7_REG_MODE_SELECT, 0x00 },
 +	{ CCI_REG8(0x0136), 0x18 }, { CCI_REG8(0x0137), 0x00 },
 +	{ CCI_REG8(0x0305), 0x06 }, { CCI_REG8(0x0306), 0x00 },
 +	{ CCI_REG8(0x0307), 0x88 }, { CCI_REG8(0x030d), 0x06 },
-+	{ CCI_REG8(0x030e), 0x00 }, { CCI_REG8(0x030f), 0xab },
++	{ CCI_REG8(0x030e), 0x00 }, { CCI_REG8(0x030f), 0xb7 },
 +	{ CCI_REG8(0x3c1f), 0x00 }, { CCI_REG8(0x3c17), 0x00 },
 +	{ CCI_REG8(0x3c1c), 0x05 }, { CCI_REG8(0x3c1d), 0x15 },
 +	{ CCI_REG8(0x0301), 0x04 },
@@ -7432,6 +7389,7 @@ index 000000000..fa7cec4e2
 +	{ CCI_REG8(0x3400), 0x01 },
 +};
 +
++/* s5k4h7_normal_video_setting, except the first write */
 +static const struct cci_reg_sequence s5k4h7_3264x1836_regs[] = {
 +	{ S5K4H7_REG_MODE_SELECT, 0x00 },
 +	{ CCI_REG8(0x0136), 0x18 }, { CCI_REG8(0x0137), 0x00 },
@@ -7703,23 +7661,70 @@ index 000000000..fa7cec4e2
 +	return s5k4h7_set_format(sd, state, &fmt);
 +}
 +
++/* Choose the tables: the stock ones from the file, else the built-in ones. */
++static int s5k4h7_get_tables(struct s5k4h7 *sensor,
++			     struct s5k4h7_reg_list *common,
++			     struct s5k4h7_reg_list *mode)
++{
++	const struct tb_regtable *c, *m;
++	int ret;
++
++	common->regs = s5k4h7_common_regs;
++	common->num_regs = ARRAY_SIZE(s5k4h7_common_regs);
++	*mode = sensor->mode->reg_list;
++
++	if (!sensor->stock_regs.num_tables) {
++		ret = tb_regfile_load(sensor->dev, S5K4H7_REGS_FW, 1,
++				      &sensor->stock_regs);
++		if (ret == -ENOMEM)
++			return ret;
++		if (ret) {
++			if (!sensor->regs_logged)
++				dev_info(sensor->dev,
++					 "no %s (%d), using the built-in tables\n",
++					 S5K4H7_REGS_FW, ret);
++			sensor->regs_logged = true;
++			return 0;
++		}
++	}
++
++	c = tb_regfile_find(&sensor->stock_regs, 0, 0);
++	m = tb_regfile_find(&sensor->stock_regs, sensor->mode->width,
++			    sensor->mode->height);
++	if (!c || !m) {
++		dev_err(sensor->dev, "%s has no table for %ux%u\n",
++			S5K4H7_REGS_FW, sensor->mode->width,
++			sensor->mode->height);
++		return -EINVAL;
++	}
++	common->regs = c->regs;
++	common->num_regs = c->num_regs;
++	mode->regs = m->regs;
++	mode->num_regs = m->num_regs;
++	return 0;
++}
++
 +static int s5k4h7_enable_streams(struct v4l2_subdev *sd,
 +				 struct v4l2_subdev_state *state,
 +				  u32 pad, u64 streams_mask)
 +{
 +	struct s5k4h7 *sensor = to_s5k4h7(sd);
-+	const struct s5k4h7_reg_list *regs = &sensor->mode->reg_list;
++	struct s5k4h7_reg_list common, mode;
 +	int ret;
++
++	ret = s5k4h7_get_tables(sensor, &common, &mode);
++	if (ret)
++		return ret;
 +
 +	ret = pm_runtime_resume_and_get(sensor->dev);
 +	if (ret < 0)
 +		return ret;
 +
-+	ret = cci_multi_reg_write(sensor->regmap, s5k4h7_common_regs,
-+				  ARRAY_SIZE(s5k4h7_common_regs), NULL);
++	ret = cci_multi_reg_write(sensor->regmap, common.regs,
++				  common.num_regs, NULL);
 +	if (!ret)
-+		ret = cci_multi_reg_write(sensor->regmap, regs->regs,
-+					  regs->num_regs, NULL);
++		ret = cci_multi_reg_write(sensor->regmap, mode.regs,
++					  mode.num_regs, NULL);
 +	if (!ret)
 +		ret = __v4l2_ctrl_handler_setup(sensor->sd.ctrl_handler);
 +	if (!ret)
@@ -7999,8 +8004,142 @@ index 000000000..fa7cec4e2
 +};
 +module_i2c_driver(s5k4h7_i2c_driver);
 +
++MODULE_FIRMWARE(S5K4H7_REGS_FW);
 +MODULE_DESCRIPTION("Samsung S5K4H7 image sensor driver");
 +MODULE_LICENSE("GPL");
+diff --git a/drivers/media/i2c/tb371fc-regfile.h b/drivers/media/i2c/tb371fc-regfile.h
+new file mode 100644
+index 000000000..8a8c71be5
+--- /dev/null
++++ b/drivers/media/i2c/tb371fc-regfile.h
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Register tables for the TB371FC cameras, loaded from a file on the device
++ *
++ * Some settings of these camera modules are only known from the stock camera
++ * files, which have no free licence. The drivers therefore do not contain
++ * them. tools/camx-init.py (tb371fc-mainline) cuts them from the stock files
++ * of the same tablet into this format, all numbers little-endian:
++ *
++ *   u8  magic[4]     "TBRT"
++ *   u8  version      1
++ *   u8  value size   bytes per register value, 1 or 2
++ *   u16 tables       1 to TB_REGFILE_TABLES
++ *   then for each table:
++ *   u16 width, height   the sensor mode; 0, 0 for the common table
++ *   u16 count           number of registers, at least 1
++ *   u16 reserved        0
++ *   count * { u16 address, u16 value }
++ */
++#ifndef TB371FC_REGFILE_H
++#define TB371FC_REGFILE_H
++
++#include <linux/device.h>
++#include <linux/firmware.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include <media/v4l2-cci.h>
++
++#define TB_REGFILE_TABLES	8
++
++struct tb_regtable {
++	u32 width;
++	u32 height;
++	const struct cci_reg_sequence *regs;
++	unsigned int num_regs;
++};
++
++struct tb_regfile {
++	struct tb_regtable tables[TB_REGFILE_TABLES];
++	unsigned int num_tables;
++};
++
++static inline int tb_regfile_parse(struct device *dev, const u8 *data,
++				   size_t size, unsigned int val_bytes,
++				   struct tb_regfile *file)
++{
++	struct tb_regfile f = {};
++	struct cci_reg_sequence *regs;
++	unsigned int i, j, n, tables;
++	size_t pos = 8;
++
++	if (size < 8 || memcmp(data, "TBRT", 4) || data[4] != 1 ||
++	    data[5] != val_bytes)
++		return -EINVAL;
++	tables = get_unaligned_le16(data + 6);
++	if (!tables || tables > TB_REGFILE_TABLES)
++		return -EINVAL;
++
++	for (i = 0; i < tables; i++) {
++		if (size - pos < 8)
++			return -EINVAL;
++		f.tables[i].width = get_unaligned_le16(data + pos);
++		f.tables[i].height = get_unaligned_le16(data + pos + 2);
++		n = get_unaligned_le16(data + pos + 4);
++		if (!n || get_unaligned_le16(data + pos + 6))
++			return -EINVAL;
++		pos += 8;
++		if ((size - pos) / 4 < n)
++			return -EINVAL;
++
++		regs = devm_kcalloc(dev, n, sizeof(*regs), GFP_KERNEL);
++		if (!regs)
++			return -ENOMEM;
++		for (j = 0; j < n; j++, pos += 4) {
++			u16 addr = get_unaligned_le16(data + pos);
++			u16 val = get_unaligned_le16(data + pos + 2);
++
++			if (val_bytes == 1 && val > 0xff)
++				return -EINVAL;
++			regs[j].reg = val_bytes == 1 ? CCI_REG8(addr) :
++						       CCI_REG16(addr);
++			regs[j].val = val;
++		}
++		f.tables[i].regs = regs;
++		f.tables[i].num_regs = n;
++	}
++	if (pos != size)
++		return -EINVAL;
++
++	f.num_tables = tables;
++	*file = f;
++	return 0;
++}
++
++/* Returns -ENOENT without a message when the file does not exist. */
++static inline int tb_regfile_load(struct device *dev, const char *name,
++				  unsigned int val_bytes,
++				  struct tb_regfile *file)
++{
++	const struct firmware *fw;
++	int ret;
++
++	ret = firmware_request_nowarn(&fw, name, dev);
++	if (ret)
++		return ret;
++	ret = tb_regfile_parse(dev, fw->data, fw->size, val_bytes, file);
++	if (ret == -EINVAL)
++		dev_err(dev, "%s is damaged, make it again with camx-init.py\n",
++			name);
++	release_firmware(fw);
++	return ret;
++}
++
++static inline const struct tb_regtable *
++tb_regfile_find(const struct tb_regfile *file, u32 width, u32 height)
++{
++	unsigned int i;
++
++	for (i = 0; i < file->num_tables; i++)
++		if (file->tables[i].width == width &&
++		    file->tables[i].height == height)
++			return &file->tables[i];
++	return NULL;
++}
++
++#endif
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 index 7364931da..e96334d31 100644
 --- a/drivers/misc/Kconfig
@@ -8926,7 +9065,7 @@ index c38f48338..8a8afd69f 100644
  static const struct regmap_config mm8013_regmap_config = {
 diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
 new file mode 100644
-index 000000000..a8e255a3b
+index 000000000..c4fe08daf
 --- /dev/null
 +++ b/drivers/power/supply/qcom_pm8150b_charger.c
 @@ -0,0 +1,753 @@
@@ -8943,7 +9082,7 @@ index 000000000..a8e255a3b
 + *
 + * Register names, bit positions and parameter scaling follow the vendor
 + * driver (LineageOS android_kernel_xiaomi_sm8250, branch lineage-22.2,
-+ * drivers/power/supply/qcom/):
++ * drivers/power/supply/qcom/; Copyright (c) 2018-2021 The Linux Foundation):
 + *   smb5-reg.h   lines 31-63    CHGR status and CHARGING_ENABLE_CMD
 + *   smb5-reg.h   lines 130-141  AICL_ICL_STATUS and POWER_PATH_STATUS
 + *   qpnp-smb5.c  lines 111-146  smb5_pm8150b_params: fcc 0..8 A in 50 mA
@@ -10983,10 +11122,20 @@ index 000000000..483c7d338
 +#endif				/* _DBGPRINT_H --------------- */
 diff --git a/sound/soc/codecs/tfa98xx-downstream/tfa.h b/sound/soc/codecs/tfa98xx-downstream/tfa.h
 new file mode 100644
-index 000000000..e0991ea55
+index 000000000..3b68b9c59
 --- /dev/null
 +++ b/sound/soc/codecs/tfa98xx-downstream/tfa.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,41 @@
++/*
++ * Copyright (C) 2014-2020 NXP Semiconductors, All Rights Reserved.
++ * Copyright 2021 GOODIX
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ */
++
 +#ifndef TFA_H_
 +#define TFA_H_
 +
@@ -43758,10 +43907,20 @@ index 000000000..df77c3a3c
 +
 diff --git a/sound/soc/codecs/tfa98xx-downstream/tfa_service.h b/sound/soc/codecs/tfa98xx-downstream/tfa_service.h
 new file mode 100644
-index 000000000..dd60b8785
+index 000000000..37b25f18f
 --- /dev/null
 +++ b/sound/soc/codecs/tfa98xx-downstream/tfa_service.h
-@@ -0,0 +1,977 @@
+@@ -0,0 +1,987 @@
++/*
++ * Copyright (C) 2014-2020 NXP Semiconductors, All Rights Reserved.
++ * Copyright 2021 GOODIX
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ */
++
 +#ifndef TFA_SERVICE_H
 +#define TFA_SERVICE_H
 +

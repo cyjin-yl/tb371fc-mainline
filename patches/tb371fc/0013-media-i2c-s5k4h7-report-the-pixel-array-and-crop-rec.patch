@@ -17,7 +17,7 @@ diff --git a/drivers/media/i2c/s5k4h7.c b/drivers/media/i2c/s5k4h7.c
 index fa7cec4e2..96a9d3511 100644
 --- a/drivers/media/i2c/s5k4h7.c
 +++ b/drivers/media/i2c/s5k4h7.c
-@@ -51,9 +51,15 @@ struct s5k4h7_reg_list {
+@@ -64,9 +64,15 @@ struct s5k4h7_reg_list {
  	unsigned int num_regs;
  };
  
@@ -33,7 +33,7 @@ index fa7cec4e2..96a9d3511 100644
  	u32 hts;
  	u32 vts;
  	struct s5k4h7_reg_list reg_list;
-@@ -219,6 +225,7 @@ static const struct s5k4h7_mode s5k4h7_modes[] = {
+@@ -203,6 +209,7 @@ static const struct s5k4h7_mode s5k4h7_modes[] = {
  	{
  		.width = 3264,
  		.height = 2448,
@@ -41,7 +41,7 @@ index fa7cec4e2..96a9d3511 100644
  		.hts = 3580,
  		.vts = 2530,
  		.reg_list = {
-@@ -229,6 +236,7 @@ static const struct s5k4h7_mode s5k4h7_modes[] = {
+@@ -213,6 +220,7 @@ static const struct s5k4h7_mode s5k4h7_modes[] = {
  	{
  		.width = 3264,
  		.height = 1836,
@@ -49,7 +49,7 @@ index fa7cec4e2..96a9d3511 100644
  		.hts = 3580,
  		.vts = 2530,
  		.reg_list = {
-@@ -499,6 +507,36 @@ static int s5k4h7_disable_streams(struct v4l2_subdev *sd,
+@@ -530,6 +538,36 @@ static int s5k4h7_disable_streams(struct v4l2_subdev *sd,
  	return ret;
  }
  
@@ -86,7 +86,7 @@ index fa7cec4e2..96a9d3511 100644
  static const struct v4l2_subdev_video_ops s5k4h7_video_ops = {
  	.s_stream = v4l2_subdev_s_stream_helper,
  };
-@@ -508,6 +546,7 @@ static const struct v4l2_subdev_pad_ops s5k4h7_pad_ops = {
+@@ -539,6 +577,7 @@ static const struct v4l2_subdev_pad_ops s5k4h7_pad_ops = {
  	.get_fmt = v4l2_subdev_get_fmt,
  	.enum_mbus_code = s5k4h7_enum_mbus_code,
  	.enum_frame_size = s5k4h7_enum_frame_size,

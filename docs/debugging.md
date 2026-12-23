@@ -918,13 +918,13 @@ ml12e and ml12f both also reported `rcu_preempt kthread timer wakeup didn't happ
 
 ## Cameras in user space
 
-What the kernel side needed is in the [import log](import-log.md#parity-with-612). User space needed three more things, all in the TB371FC-6.12 overlay:
+What the kernel side needed is in the [import log](import-log.md#parity-with-612). User space needed three more things, all in the TB371FC-6.12 overlay. **After installing the overlay, run `sudo tb-camera-files` once**: it makes the colour matrices and the drivers' register tables from the tablet's own stock vendor partition. Those numbers are not in any repository.
 
 - **`/dev/dma_heap/*` for the seat user.** libcamera's soft ISP allocates its buffers from the dma-buf heap. The heap was mode 0660, group `video`, and the desktop user is not in that group, so GNOME Snapshot said no camera was found. The fix is `TAG+="uaccess"` for `SUBSYSTEM=="dma_heap"` (`70-tb371fc-dma-heap.rules`), which gives the heap to the active seat's user like every other camera node, not a group membership.
-- **The sensors' black level.** Both sensors output a pedestal of 64 (10-bit). libcamera's simple pipeline has no `CameraSensorHelper` for HI-1339 or S5K4H7, so it does not know it, and the picture came out grey and washed out. `/etc/libcamera/ipa/simple/<sensor>.yaml` sets `BlackLevel: blackLevel: 4096` (the 16-bit scale) and keeps the default `Awb`, `Adjust` and `Agc`. The back camera has looked right since then.
+- **The sensors' black level.** Both sensors output a pedestal of 64 (10-bit). libcamera's simple pipeline has no `CameraSensorHelper` for HI-1339 or S5K4H7, so it does not know it, and the picture came out grey and washed out. A yaml file per sensor sets `BlackLevel: blackLevel: 4096` (the 16-bit scale) and keeps the default `Awb`, `Adjust` and `Agc`. The back camera has looked right since then.
 - **Orientation.** The DT `rotation` is the angle by which the image must be turned counter-clockwise to be upright. The front sensor's `rotation = <270>` is correct (the image needs 90° clockwise); applications that honour the property, such as Snapshot, turn it.
 - **Bayer order of the front camera (2026-12-24, patch 0024).** It is `SBGGR10`. The driver first said `SGRBG10` (green cast), then `SRGGB10` (red and blue swapped, wrong faces while the back camera was right). Measured with the screen as a light: a red screen raises phase (1,1) against green (0.42 to 0.53) and lowers (0,0) (0.80 to 0.66), repeated twice. Stock and two public drivers name the pattern `GBRG`; ours starts one column later, the reason is not known.
-- **Colour matrices of both cameras (2026-12-23).** The software ISP had none, so colours were pale and off. The `Ccm` entries in both yaml files are the stock matrices (`cc13`, 7 colour temperatures). The yaml files were also missing on the tablet, so the black level was not removed either.
+- **Colour matrices of both cameras (2026-12-23).** The software ISP had none, so colours were pale and off. The `Ccm` entries that `tb-camera-files` writes to `/etc/libcamera/ipa/simple/<sensor>.yaml` are the stock matrices (`cc13`, 7 colour temperatures). Without it libcamera uses `/usr/share/libcamera/ipa/simple/<sensor>.yaml` from the overlay, which has only the black level: pale colours. The yaml files were also missing on the tablet, so the black level was not removed either.
 
 How to check a Bayer order, without looking at a picture:
 1. Capture a raw frame with `cam -c N -s role=raw --capture=25 --file=...` and average the four phases per tile, after removing the pedestal (64).
@@ -935,6 +935,16 @@ How to check a Bayer order, without looking at a picture:
 To replace a sensor driver without a reboot: stop `wireplumber` (it holds the camera nodes), `modprobe -r qcom_camss`, `rmmod` the sensor, `insmod` the signed new one, `modprobe qcom_camss`, start `wireplumber`. Capture a frame afterwards.
 
 To read stock tuning: the files are in `/vendor/lib64/camera` (mount `vendor_a` read-only). A symbol entry has a name and, at +48 and +56, the offset and size of its data. Offsets count from the start of the data section, which you find by matching one known block. Colour matrices are 72-byte records: start and end of the colour temperature range, then nine floats. The files stay on the device.
+
+Register tables, in `/usr/lib/firmware` or the boot ramdisk ([`boot/firmware.txt`](../boot/firmware.txt)):
+
+| File | Without it |
+|---|---|
+| `hi1339/tb371fc-init.bin`, `hi1339/tb371fc-modes.bin` | the front camera does not stream; the log says `cannot load hi1339/... make it from the stock camera files with camx-init.py` |
+| `s5k4h7/tb371fc-regs.bin` | the back camera uses the tables of MediaTek's GPL driver (log: `using the built-in tables`) |
+| `gt9772/tb371fc-regs.bin` | the lens driver uses the chip's defaults; the lens may ring longer after a step |
+
+The files are read when a camera first streams (the lens: at probe). Reload the sensor module after changing them.
 
 Open:
 - **Sensor helpers.** Without a `CameraSensorHelper`, libcamera's AGC does not know the gain model: S5K4H7 gain = code / 32 (0x20–0x400), HI-1339 gain = code / 16 (16–256). Helpers for both belong upstream in libcamera.

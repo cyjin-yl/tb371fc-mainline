@@ -14,6 +14,24 @@ The 6.12 kernel the device runs (r51) is built from a prepared tree: vanilla 6.1
   - an outdated copy of the board DT.
 - **61 modified files**.
 
+### Where the code comes from
+
+Checked on 2026-12-24 by comparing file contents, not names. All of it is GPL-2.0; the exact form is in each file.
+
+| Code in the series | Source, commit | How close |
+|---|---|---|
+| `sound/soc/codecs/tfa98xx-downstream/` | [sdm845-mainline](https://gitlab.com/sdm845-mainline/linux) `121d75c9b5d8` (David Heidelberg, Joel Selvaraj), which imported [j0sh1x/tfa98xx](https://github.com/j0sh1x/tfa98xx), NXP/Goodix driver v6.7.14 | the 6.12 import is the same patch, byte for byte. Only `tfa98xx.c` and `tfa_dsp.c` were changed since. `tfa.h` and `tfa_service.h` had lost their notice; it is back, copied from j0sh1x `e4f2622dc07f` |
+| `drivers/input/touchscreen/nt36523/` | [sm8150-mainline](https://gitlab.com/sm8150-mainline/linux) `5181e1358ddd` (branch `sm8150/6.14.11`): driver by Jianhua Lu (`79a31e1cc235`), pen by map220v (`b892ed042889`), Nicola Guerrera, tx0. Before that: Xiaomi's nabu kernel, [MiCode](https://github.com/MiCode/Xiaomi_Kernel_OpenSource) `71b6effd2dfa`, from Novatek | about 90 % of the lines. The NT36532 memory maps are from Novatek's GPL driver in [Lenovo's TB371FC kernel](https://github.com/tem423/android_kernel_lenovo_tb371fc) `786e75cf661a`, `drivers/input/touchscreen/nt36532/`: all values are the same (`FW_HISTORY_ADDR` is `MMAP_HISTORY_EVENT0` there, `CASCADE_ENABLE_*` is `ENB_CASC_REG`) |
+| `drivers/media/i2c/s5k4h7.c`, register tables | MediaTek, 2019, in [Hadenix' kernel](https://github.com/Hadenix/kernel_umidigi_f2_mt6771_4.14) `e494bc66f92d` | the same values. The stock tables differ in eight registers and are not in the source |
+| `drivers/media/i2c/gt9772.c`, address, unlock write, DAC registers | MediaTek, 2016, `GT9772AF.c` in the same tree | the rest is ours. The stock settings of the lens are not in the source |
+| `drivers/media/i2c/hi1339.c` | ours; no register table in it | compared with MediaTek ([OnePlus' kernel](https://github.com/OnePlusOSS/android_kernel_5.10_oneplus_mt6983) `ff51a39c66a8`: 47 of 90 mode registers the same) and Samsung ([A137f](https://github.com/physwizz/A137f) `2d8ab40ed57d`: 62 of 90) |
+| `drivers/usb/typec/mux/ps5169.c` | Esteban Urrutia, 2026 | changed for this board |
+| `drivers/power/supply/qcom_pm8150b_charger.c` | ours, written after The Linux Foundation's `smb5` driver in [LineageOS' sm8250 kernel](https://github.com/LineageOS/android_kernel_xiaomi_sm8250) `a04dba03999b` | register names, bits and scales |
+| `drivers/gpu/drm/panel/panel-novatek-nt36523.c`, TB371FC part; the values of the board DT | the stock device tree of the tablet | the start sequences as they are there. 62 of the 82 different panel writes are in no public driver we found (compared with [this tree](https://github.com/tb371fc-desktop/linux-android-msm-lenovo-p12) `6d53db15dd8c`) |
+| `drivers/video/backlight/tb371fc-ktz8866.c` | ours | - |
+
+**Why the camera tables are loaded from files.** Register numbers that only the closed camera files have come without a licence. For the front camera no public table is equal to the stock one, and ten registers are in none of them, so a mix would be a table that nobody has tested. Its modes therefore come from the tablet itself, like its start table before. For the back camera the public table is complete, so it is the default, and the stock one replaces it as a whole when the file is there. `tools/camx-init.py` has the SHA-256 of every table that was tested, and says if the one it cut is the same.
+
 ## Result on 7.3.9
 
 The series is two patches on top of v7.3.9, in [`patches/tb371fc/`](../patches/tb371fc/). (Since 2026-12-22 the base is v7.3.10: every patch applied unchanged. Patches 0003 onwards came after this import.) The fixups found by the static checks are folded in.
