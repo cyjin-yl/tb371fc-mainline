@@ -1,0 +1,16 @@
+[package]
+name = "npuc"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "Open network compiler and runner for the Qualcomm NPU230 (SM8250)"
+
+[dependencies]
+
+[profile.release]
+strip = true
+panic = "abort"
+# A wrong number must not end up in a network.
+overflow-checks = true
+
+[workspace]
