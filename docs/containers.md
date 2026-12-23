@@ -26,3 +26,7 @@ Flathub works. `org.freedesktop.Platform` failed to appear on 2026-12-23 because
 
 - `tools/flash-from-fedora.sh` now stops when a Flatpak installation runs, as it already did for package transactions.
 - To see what is really wrong with an installation: `sudo flatpak -v install --system flathub org.freedesktop.Platform//26.08`.
+
+## CPU limits (image `perf1`, 2026-12-23)
+
+`CONFIG_CFS_BANDWIDTH` is on: a systemd unit with `CPUQuota=50%` gets `cpu.max` = `50000 100000`, and `docker info` prints no warnings. `docker run --cpus` uses the same file; it was not run, because no image was on the tablet.
