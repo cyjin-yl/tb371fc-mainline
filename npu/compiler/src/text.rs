@@ -92,19 +92,15 @@ pub fn plan_text(p: &LayerPlan) -> String {
 fn weights(f: &mut Fields, dir: &Path) -> Result<Weights> {
     let data = read(dir, f.take("weights")?)?;
     let raw = read(dir, f.take("bias")?)?;
+    let (words, rest) = raw.as_chunks::<4>();
+    if !rest.is_empty() {
+        fail!("the bias file is not a list of 32 bit numbers");
+    }
     let bias = if f.0.contains_key("bias_range") {
-        let (chunks, rest) = raw.as_chunks::<4>();
-        if !rest.is_empty() {
-            fail!("the bias file is not a list of int32");
-        }
-        let values = chunks.iter().map(|b| i32::from_le_bytes(*b)).collect();
+        let values = words.iter().map(|b| i32::from_le_bytes(*b)).collect();
         Bias::Scaled { values, range: f.range("bias_range")? }
     } else {
-        let (chunks, rest) = raw.as_chunks::<4>();
-        if !rest.is_empty() {
-            fail!("the bias file is not a list of float32");
-        }
-        Bias::Real(chunks.iter().map(|b| f32::from_le_bytes(*b).into()).collect())
+        Bias::Real(words.iter().map(|b| f32::from_le_bytes(*b).into()).collect())
     };
     Ok(Weights { data, range: f.range("weight_range")?, bias })
 }

@@ -4,7 +4,8 @@
 //! usage: compare DIR...   (made by prepare.py)
 //!
 //! The clean side may only learn whether files are equal, or where the first
-//! difference is, so this program prints nothing else about a sample. The stock
+//! difference is, so this program prints nothing else about a sample, only which
+//! of our own choices gave the equal file. The stock
 //! compiler picks one of many allowed plans; all of them are tried here. For an
 //! equal network, the plans are written to DIR/checked.txt with the hash.
 
@@ -54,6 +55,20 @@ fn word(b: &[u8], at: usize) -> u32 {
     b.get(at..at + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
+/// Places that the sample uses for the tensors between layers.
+fn places(c: &Compiled, s: &Sample) -> Option<Vec<u32>> {
+    let words: Vec<u32> = c
+        .relocations
+        .iter()
+        .filter(|r| r.buffer == Buffer::Intermediate)
+        .map(|r| word(&s.network, (0x40 + r.place) as usize))
+        .collect();
+    let low = *words.iter().min()?;
+    let base = s.buffers.iter().find(|b| b.0 <= low && low - b.0 < b.1.len() as u32)?.0;
+    // Each tensor has two words, of the layer that writes and of the one that reads.
+    words.chunks(2).map(|w| (w[0] == *w.last()?).then(|| w[0] - base)).collect()
+}
+
 /// None if equal, or what differs first. The bigger the number, the later.
 fn differs(c: &Compiled, s: &Sample) -> Option<(usize, String)> {
     let base = |b: Buffer| {
@@ -82,15 +97,21 @@ fn differs(c: &Compiled, s: &Sample) -> Option<(usize, String)> {
         return Some((usize::MAX, "load arguments".into()));
     }
     let size = npuc::network::network_buffer_size(c) as u32 / 2;
+    // The number of the output tensor is free, see `numbers_differ`.
+    let number = s.patches.get(1).map_or(0, |p| p[0]);
     let want = [
         [c.input_patch.tensor, 1, 4, 32, 0, c.input_patch.place],
-        [c.output_patch.tensor, 1, 4, 32, 0, c.output_patch.place],
+        [number, 1, 4, 32, 0, c.output_patch.place],
         [s.load[0] + size, size, 0, 0, 0, 0],
     ];
     if s.load[1] != size || s.patches[..] != want {
         return Some((usize::MAX, "load patches".into()));
     }
     None
+}
+
+fn numbers_differ(c: &Compiled, s: &Sample) -> bool {
+    s.patches[1][0] != c.output_patch.tensor
 }
 
 const ORDERS: [[Buffer; 4]; 6] = {
@@ -104,17 +125,21 @@ fn search(g: &Graph, s: &Sample, plans: &mut Vec<LayerPlan>, at: usize, best: &m
     if i == g.layers.len() {
         for order in &ORDERS {
             *left = left.saturating_sub(1);
-            let c = match compile_order(g, plans, order) {
+            let c = match compile_order(g, plans, order, None) {
                 Ok(c) => c,
                 Err(e) => {
                     *best = (best.0.max(1), format!("refused: {e}"));
                     return None;
                 }
             };
-            match differs(&c, s) {
-                None => return Some(c),
-                Some(d) if d.0 > best.0 => *best = d,
-                _ => {}
+            // First with our own places, then with those of the sample.
+            let other = places(&c, s).and_then(|p| compile_order(g, plans, order, Some(&p)).ok());
+            for c in [Some(c), other].into_iter().flatten() {
+                match differs(&c, s) {
+                    None => return Some(c),
+                    Some(d) if d.0 > best.0 => *best = d,
+                    _ => {}
+                }
             }
         }
         return None;
@@ -143,6 +168,7 @@ fn search(g: &Graph, s: &Sample, plans: &mut Vec<LayerPlan>, at: usize, best: &m
 
 fn main() {
     let (mut equal, mut own, mut different, mut refused) = (0, 0, 0, 0);
+    let (mut strict, mut moved, mut reordered, mut numbered) = (0, 0, 0, 0);
     for dir in std::env::args().skip(1) {
         let dir = Path::new(&dir);
         let name = dir.file_name().unwrap().to_string_lossy();
@@ -171,13 +197,32 @@ fn main() {
                 equal += 1;
                 own += u32::from(same);
                 let plans: Vec<String> = c.plans.iter().map(plan_text).collect();
-                println!("{name}: equal, own choice {}", if same { "too" } else { "differs" });
-                // The hash is of our usual order of records; the order has no effect.
-                let hash = npuc::compile_with(&g, &c.plans).unwrap().hash();
-                let exact = c.hash() == hash;
+                // What our compiler makes of the same plans must be the equal
+                // file too, not one with other places, numbers or order.
+                let normal = npuc::compile_with(&g, &c.plans).unwrap();
+                let mut note = String::new();
+                if c.relocations != normal.relocations {
+                    note += ", other places between layers";
+                    moved += 1;
+                } else if c.file != normal.file {
+                    let same = |o: &&[Buffer; 4]| {
+                        compile_order(&g, &c.plans, *o, None).is_ok_and(|x| x.file == c.file)
+                    };
+                    let order = ORDERS.iter().find(same);
+                    note += &format!(", other order of records {order:?}");
+                    reordered += 1;
+                }
+                if numbers_differ(&c, &s) {
+                    note += ", other number of the output";
+                    numbered += 1;
+                }
+                let choice = if same { "too" } else { "differs" };
+                println!("{name}: equal, own choice {choice}{note}");
+                let exact = note.is_empty();
+                strict += u32::from(exact);
                 std::fs::write(
                     dir.join("checked.txt"),
-                    format!("hash {hash:016x}\nexact {exact}\nplans {}\n", plans.join(" ")),
+                    format!("exact {exact}\nhash {:016x}\nplans {}\n", normal.hash(), plans.join(" ")),
                 )
                 .unwrap();
             }
@@ -187,5 +232,8 @@ fn main() {
             }
         }
     }
+    println!(
+        "of the equal ones: strictly {strict}, other places {moved}, order {reordered}, number {numbered}"
+    );
     println!("equal {equal} (own choice {own}), different {different}, refused {refused}");
 }

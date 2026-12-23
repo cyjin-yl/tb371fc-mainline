@@ -229,6 +229,20 @@ fn intermediate(sizes: &[usize]) -> (Vec<u32>, usize) {
     (places, total.next_multiple_of(4096))
 }
 
+fn given_places(places: &[u32], sizes: &[usize]) -> Result<(Vec<u32>, usize)> {
+    let end = |i: usize| places[i] as usize + sizes[i];
+    if places.len() != sizes.len() || sizes.iter().enumerate().any(|(i, _)| end(i) > 1 << 31) {
+        fail!("bad places for the tensors between layers");
+    }
+    for i in 1..sizes.len() {
+        if (places[i] as usize) < end(i - 1) && (places[i - 1] as usize) < end(i) {
+            fail!("the output of layer {i} would overwrite its input");
+        }
+    }
+    let total = (0..sizes.len()).map(end).max().unwrap_or(0);
+    Ok((places.to_vec(), total.next_multiple_of(4096)))
+}
+
 /// Compile with the choices of [`plan::choose`].
 pub fn compile(graph: &Graph) -> Result<Compiled> {
     let shapes = graph.shapes()?;
@@ -242,11 +256,22 @@ pub fn compile(graph: &Graph) -> Result<Compiled> {
 /// Compile with given choices.
 pub fn compile_with(graph: &Graph, plans: &[LayerPlan]) -> Result<Compiled> {
     use Buffer::{Constants, Input, Intermediate};
-    compile_order(graph, plans, &[Input, Buffer::Output, Intermediate, Constants])
+    // The order has no known meaning; this is the one of the stock compiler.
+    let order = match plans.len() {
+        1 => [Input, Buffer::Output, Constants, Intermediate],
+        _ => [Input, Intermediate, Constants, Buffer::Output],
+    };
+    compile_order(graph, plans, &order, None)
 }
 
-/// The same with another order of the relocation records.
-pub fn compile_order(graph: &Graph, plans: &[LayerPlan], order: &[Buffer]) -> Result<Compiled> {
+/// The same with another order of the relocation records, and with given places
+/// for the tensors between layers.
+pub fn compile_order(
+    graph: &Graph,
+    plans: &[LayerPlan],
+    order: &[Buffer],
+    places: Option<&[u32]>,
+) -> Result<Compiled> {
     let shapes = graph.shapes()?;
     let jobs = jobs(graph, &shapes, plans)?;
     let count = jobs.len();
@@ -256,7 +281,10 @@ pub fn compile_order(graph: &Graph, plans: &[LayerPlan], order: &[Buffer]) -> Re
         crate::tensor::size(j.geo.written(&j.plan), ow, j.shape.o)
     };
     let between: Vec<usize> = jobs[..count - 1].iter().map(written).collect();
-    let (places, intermediate_size) = intermediate(&between);
+    let (places, intermediate_size) = match places {
+        None => intermediate(&between),
+        Some(p) => given_places(p, &between)?,
+    };
 
     let mut code = Vec::new();
     let mut code_at = Vec::new();
@@ -393,7 +421,9 @@ pub fn compile_order(graph: &Graph, plans: &[LayerPlan], order: &[Buffer]) -> Re
     })
 }
 
-/// Bytes the network buffer needs: twice the first block, in whole pages.
+/// Bytes the network buffer needs: twice the load size, which is the size in
+/// word 3 of the header (the file and 130 bytes for each record) in whole pages.
 pub fn network_buffer_size(c: &Compiled) -> usize {
-    (up(c.file.len() as u32, 4096) * 2 * 4096) as usize
+    let size = u32::from_le_bytes([c.file[12], c.file[13], c.file[14], c.file[15]]);
+    up(size, 4096) as usize * 2 * 4096
 }

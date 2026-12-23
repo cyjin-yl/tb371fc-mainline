@@ -67,15 +67,16 @@ fn check(graph: &Graph, c: &Compiled, hash: &str) -> Result<()> {
     let n = (h * w * d) as usize;
     let smooth = (0..n).map(|i| (i / d as usize + i % d as usize * 7) as u8).collect();
     let inputs = [noise(n, 1), noise(n, 2), noise(n, 3), smooth, vec![128; n]];
-    for r in [(true, true), (true, false), (false, true), (false, false)] {
-        let rounding = Rounding { first: r.0, second: r.1 };
+    let mut results = Vec::new();
+    for input in &inputs {
+        // Filled with other bytes, to notice places that are not written.
+        npu.fill_output(!run(graph, input, Rounding::default())?[0]);
+        results.push(npu.run(input)?);
+    }
+    for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
         let (mut equal, mut one, mut worst, mut all) = (0, 0, 0, 0);
-        for input in &inputs {
-            let want = run(graph, input, rounding)?;
-            // The inverted result would show bytes that are not written.
-            npu.fill_output(!want[0]);
-            let got = npu.run(input)?;
-            for (a, b) in want.iter().zip(&got) {
+        for (input, got) in inputs.iter().zip(&results) {
+            for (a, b) in run(graph, input, Rounding { first, second })?.iter().zip(got) {
                 let diff = a.abs_diff(*b);
                 equal += u32::from(diff == 0);
                 one += u32::from(diff == 1);
@@ -83,11 +84,10 @@ fn check(graph: &Graph, c: &Compiled, hash: &str) -> Result<()> {
                 all += 1;
             }
         }
-        println!(
-            "round first={} second={}: {equal} of {all} equal, {one} differ by 1, worst {worst}",
-            r.0, r.1
-        );
+        println!("first={first} second={second}: {equal} of {all} equal, {one} by 1, worst {worst}");
     }
+    let clipped = results.iter().flatten().filter(|&&b| b == 0 || b == 255).count();
+    println!("{clipped} bytes are 0 or 255");
     let start = Instant::now();
     for _ in 0..20 {
         npu.start()?;
