@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: AGPL-3.0-only
 """Compile networks with the stock library in the sandbox of run.sh and save the result.
 
 One sample, from a JSON description:

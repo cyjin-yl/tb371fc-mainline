@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: AGPL-3.0-only
 """Reference encoder for networks of the NPU230 (SM8250). It follows docs/npu-network-format.md.
 
 network(spec, choices) returns (network file, constants, info) for one operation or a chain of

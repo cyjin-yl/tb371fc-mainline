@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: AGPL-3.0-only
 """Compare networks made by ntformat.py with samples of htasample.py, byte for byte.
 
 ntcheck.py CORPUS [-v]    CORPUS is a directory with index.jsonl, made by "htasample.py -c"

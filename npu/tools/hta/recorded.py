@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: AGPL-3.0-only
 # The four networks that ../capture/hta/record.sh recorded on stock Android, as htagen input:
 #   recorded.py RECORDINGS WORKDIR
 # generates them again on this system and compares every byte that goes to the NPU.

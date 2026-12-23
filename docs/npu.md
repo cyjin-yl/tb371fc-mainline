@@ -184,7 +184,21 @@ The overlay can be removed with the accel node or an exported dma-buf still open
 
 ### Speed: power levels, memory bandwidth, system cache
 
-**Written and tested in the simulation only. Not yet run on the tablet.** Until then the measured facts are those of the lowest level.
+**Works on the tablet since 2026-12-24 local time (image `pen1`), levels 1 to 4.** In the order of the test at the end of this section: rates and PLL lock as in the table, every replay 0 wrong bytes, no error line in `dmesg`, 40 to 43 °C. Level 4 ran 10,000 times in a row. Levels 6 and 7 were not tried.
+
+Median (minimum) of one run, in ms, from `npu-replay -r 20 -b 200`:
+
+| `max_level` | network `mid` | network `big` |
+|---|---|---|
+| 0, as before | 0.525 (0.464) | 1.414 (1.262) |
+| 1 | 0.541 (0.460) | 1.406 (1.293) |
+| 2 | 0.391 (0.344) | 1.097 (0.972) |
+| 3 | 0.314 (0.275) | 0.870 (0.754) |
+| **4** | **0.266 (0.235)** | **0.650 (0.569)** |
+
+So level 4 takes about half the time of before. The time includes the driver and the wake-up of the program, and it varies: later series at level 4 with 1,000 and 10,000 runs had medians of 0.41 for `mid` and 0.70 to 0.83 for `big`. These are not the networks of the Android table below, so they do not say how we compare with stock.
+
+`sys_cache` = 1 gives right results (12 replays, 2,000 timed runs). Medians 0.378 against 0.413 and 0.725 against 0.829 in one pair of series, with nearly the same minimum. That is within the spread between series, so no gain is shown and it stays off.
 
 The table is the one for SM8250 v2 in the downstream device tree, with the rates that the clock driver really has. Rates in MHz.
 
@@ -255,6 +269,14 @@ Limit: chosen addresses must be at 16 MiB or above. If the stock system places b
 | Did it run on the NPU? | **Not yet.** The tablet was offline. The runner was only tried with a stand-in for the driver. |
 
 Run only networks that are equal to a sample. `npu/compiler/examples/on-device.sh` does this with ten networks, compares with software and stops at the first error; the steps are in the README of the compiler. The driver chooses all addresses. The runner writes those of the constants and of the tensors between layers into the network, and gives input and output as load patches.
+
+## The open compiler on the tablet: does not run yet
+
+2026-12-24, image `pen1`. `on-device.sh dry` passes: all 10 networks compile to the checked bytes. On the NPU the firmware **loads** `maxpool-012` but **refuses to execute** it (`EREMOTEIO`: it answered with a status other than 0). `outrange-003`, a 3x3 convolution, fails the same way, so it is not one operation. No timeout, SMMU error or crash; recorded networks still ran right before it.
+
+- Not caused by `debug_map_at`: the same with the module loaded normally.
+- The bytes equal the stock compiler's, so look first at what is outside of them: buffer addresses, patches, and the parameters of load and execute. Compare with the trace of a recording.
+- The status value is lost: it is printed with `dev_dbg`, and this kernel has no dynamic debug. Return or print it first.
 
 ## One interface for Linux and Android
 

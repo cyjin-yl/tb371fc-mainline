@@ -264,3 +264,10 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - The old copy `~/tb-update/flash.sh` on the tablet needs the new check too.
 - **07:25-08:10 (12-23)** NPU driver: the debug option `debug_map_at` for replaying a recorded network is merged (off by default; simulator with KASAN: 434 checks, 0 failed; not run on the tablet). Next: put the new module in the next image, record one network on stock Android with `npu/tools/capture/`, replay it step by step (`npu-replay -n`, then `-r 0`).
   - Performance: the boot log shows `failed to update OPP for freq=3187200`, so the prime core's top level is missing in the DT. The desktop stutter is placement and clock of the shell's main thread, see [frame-pacing.md](frame-pacing.md). Both fixes and the container options go into one image. Baseline and result must both be measured on battery.
+- **07:53 (12-24)** `pen1` (0034-0045, front camera SBGGR10, NPU clock fix and levels, GPU bandwidth, boot menu that clears a bare `boot-recovery`; sha256 `6bd45da8…324ea5bb`) flashed from Fedora and booted, no failed unit.
+  - Audio: none of the earlier codec errors in the kernel log, headphone and microphone jacks report off. Playback and recording were not tested.
+  - Pen: `ctn730-stylus` says present, charging, good, 100 %. A rise of the level was not seen, because the pen was full. The driver restarted the charger once at 9.8 s ("stuck while detecting the stylus"), then it worked. UPower does not list the pen, so GNOME does not show it.
+  - NPU: levels 1 to 4 pass, see [npu.md](npu.md).
+  - Front camera colours: waiting for somebody to look.
+  - Still there: 12 clock warnings while the display driver takes over from simplefb (`dsi0_phy_pll_out_* already disabled`) and 2 of `spmi-pmic-arb`.
+  - Rollback: `recovery_a-before-tb371fc-pen1.img` in `~/tb-update` (that is `perf1`).

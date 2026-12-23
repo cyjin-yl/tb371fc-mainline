@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: AGPL-3.0-only
 # Prints the descriptions of the corpus, one JSON object per line: specs.py > SPECS.jsonl
 # Each group changes one key ("vary") of a base network. Base: 8x8x32, 3x3 convolution to 32,
 # stride 1, padding "same", random weights and bias, input 0..1, weights -1..1, output -4..4.
