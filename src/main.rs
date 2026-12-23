@@ -31,6 +31,7 @@
 //! to eval: `TB_ACTION` (root android fastboot shell poweroff) and for root
 //! `TB_ROOT` (a device, PARTLABEL=…, or image:PATH), `TB_ROOTFS`, `TB_ROOTFLAGS`.
 
+mod bcb;
 mod bootimg;
 mod drm;
 mod entries;
@@ -635,6 +636,9 @@ fn render_file(args: &[String]) -> io::Result<()> {
 }
 
 fn reboot(reason: Option<&str>) -> io::Result<()> {
+    if reason.is_none() {
+        bcb::clear(); // or the bootloader brings us back here
+    }
     // SAFETY: plain syscalls; reboot() does not return on success.
     unsafe {
         libc::sync();
