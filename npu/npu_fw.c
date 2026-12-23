@@ -259,6 +259,8 @@ static int npu_set_clocks(struct qcom_npu *npu, unsigned int level)
 	const struct npu_level *l = &npu_levels[level];
 	int i, ret;
 
+	/* after an error some clocks can have the new rate: npu_power_on() needs to know */
+	npu->level = max(npu->level, level);
 	for (i = 0; i < ARRAY_SIZE(npu_clks); i++) {
 		if (!npu_clks[i].rate)
 			continue;
