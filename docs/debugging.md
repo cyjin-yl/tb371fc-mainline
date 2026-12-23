@@ -952,3 +952,51 @@ On 2026-12-23 at about 07:28 the tablet (image `sd1`) stopped answering during a
 
 - Read a single fuse through the driver that owns the cell. For the GPU speed bin, `available_frequencies` of the GPU already gives the answer: all levels up to 670 MHz are offered.
 - The same goes for `/dev/mem` and for debugfs register maps of blocks that may be off or protected.
+
+## Audio errors at boot
+
+Image of 2026-12-23, kernel 7.3.10. Every boot logged the lines below, although the speakers and the microphone worked. Patches 0034 to 0041 fix the causes. They are compiled and checked, but **not yet run on the tablet**.
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Impedance detect ramp error, c1=3, x1=0x0` (4 times on most boots), and `Headphone Jack` and `Mic Jack` always on | see below | 0036 to 0039 |
+| `missing qcom,mbhc-buttons-vthreshold-microvolt entry` | no button levels in the DT, so all headset buttons would count as the first one | 0039: the values of the SM8250 MTP |
+| `qcom,dmic-sample-rate dt entry missing` | no DMIC rate for the VA macro | 0041: 600 kHz, as in the stock DT. The tablet uses no DMIC there |
+| `din-ports (5) mismatch with controller (6)` and three more | the SoundWire controllers report one port more per direction than the stock and the upstream DT use. The driver already worked with the smaller number | 0034: complain only if the DT has more ports than the controller |
+| `SWR read enable valid mismatch` (once) | a status interrupt when the microphone stream starts. The driver enabled every interrupt; the GPL vendor driver leaves this one off (mask `0x1FDFD`) | 0035: leave it off, too. All error interrupts stay on |
+| `MultiMedia1: ASoC: no backend DAIs enabled` (once) | WirePlumber opens each PCM in both directions when it looks at the card. MultiMedia1 offered a capture side, but nothing can feed it | 0041: MultiMedia1 is playback only |
+| control names `truncated to 'Primary Left TFA ...'` | ALSA keeps 43 characters. The profile names in the amplifier's container are long | 0041: prefixes `Pri L`, `Sec R`, `Sec L`, `Pri R` |
+
+Do not "fix" the port counts by raising them in `sm8250.dtsi`, as upstream did for SM8650. The output ports come first in the DAI numbers, so `<&swr2 0>`, the microphone, would become a playback DAI.
+
+0035 stops a status report at its source; it does not change the stream. Whether samples are lost at that moment was not measured; the driver never did anything about it but print the line.
+
+**The headset that is not there.** The tablet has no 3.5 mm jack. The stock DT says that a headset goes through USB-C (`qcom,msm-mbhc-usbc-audio-supported = 1`) and an FSA4480 analog switch. Upstream's `wcd938x` knows only the 3.5 mm jack: it looks for a plug as soon as the sound card exists. With nothing connected to the pins, and the wrong switch type in the DT, it found one, and then measured the impedance of nothing.
+
+How it works now:
+
+1. The Type-C driver sees an analog headset (Audio Accessory Mode) and tells the FSA4480, as before.
+2. The FSA4480 connects the lines and tells the codec, through `port@1` in the DT.
+3. Only then does the codec look at the plug: headphones or headset, impedance, buttons.
+
+The codec is on purpose not linked to the connector itself. The Type-C port waits for every switch in its graph, so charging and the USB rescue shell would wait for the sound modules.
+
+The headset also had no path for sound. 0040 adds the headphone output and the headset microphone, and [`settings/audio`](../settings/audio/) has the profile that uses them. A digital USB-C headset is a normal USB sound card and needs none of this.
+
+How to test (new image; no recording needed):
+
+```sh
+# 1. None of the messages. Expect no output.
+journalctl -k -b | grep -E 'ramp error|vthreshold|dmic-sample-rate|din-ports|dout-ports|valid mismatch|no backend|truncated'
+# 2. With only the charger, or nothing, in the USB-C port: both "values=off".
+for c in 'Headphone Jack' 'Mic Jack'; do amixer -c0 cget iface=CARD,name="$c" | tail -1; done
+# 3. MultiMedia1 is playback only, MultiMedia2 is capture.
+cat /proc/asound/pcm
+# 4. Speakers and microphone are still there.
+wpctl status
+```
+
+5. Unplug and plug the charger, and use USB with a computer. Both must work as before; look for `fsa4480` and `typec` in the log.
+6. With an analog USB-C headset, or a USB-C to 3.5 mm adapter without its own chip: both jack controls go on when it is plugged in and off when it is taken out. Then install the profile from `settings/audio`, start at a low volume, and play something. Without such a headset, step 6 stays open.
+
+`alsactl` keeps the old amplifier control names in `/var/lib/alsa/asound.state`. It may say once that it cannot restore them.
