@@ -43,7 +43,7 @@ def decisions(spec, net):
     for i, (l, (n, b, at)) in enumerate(zip(spec['layers'], layers)):
         inp = b[1 if l['op'] in ('dwconv', 'maxpool') else 2]
         if len(inp) < 35: raise nf.Unsupported('other input block')
-        if inp[20] or b[5][14]: raise nf.Unsupported('several input windows')
+        if inp[20] or b[5][14]: raise nf.Unsupported('parts in x')
         if l['op'] == 'conv':
             S = {39: 'C', 54: 'A', 57: 'B'}.get(n)
             if not S: raise nf.Unsupported('unknown schedule %d' % n)

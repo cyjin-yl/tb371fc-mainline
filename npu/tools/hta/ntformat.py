@@ -6,7 +6,7 @@ network(spec, choices) returns (network file, constants, info) for one operation
 operations: conv, dwconv and maxpool. A spec looks like the ones of htasample.py. choices holds
 one dictionary per layer and overrides the free decisions of a compiler (see choose_conv).
 This file was derived only by comparing inputs and outputs of the stock compiler. It has never
-been run on the NPU. Only the forms with one input window per layer are covered."""
+been run on the NPU. Splitting an image into parts next to each other (in x) is not covered."""
 import math, struct
 
 class Unsupported(Exception): pass
@@ -103,18 +103,19 @@ def again(I, count):
     I[3] = I[3][:3] + (I[3][3] | (count & 0x3fff) << 4,)
     I[4] = (I[4][0] | count >> 14,) + I[4][1:]
 
-def rows(ch, h, H, W, kh, sh, oh, pads, e, D):
+def rows(ch, h, H, W, kh, sh, oh, ow, pads, e):
     """Split the work into output parts of yt rows and input parts of Y rows (depthwise and pooling)"""
     yt = ch.get('yt') or oh
-    if not ch.get('yt') and H * W * e > 1024:
-        while yt > 1 and up((yt - 1) * sh + kh, sh) * sh * W * e > 1024: yt -= 1
+    if not ch.get('yt'):            # one part when it fits, else at least two window buffers
+        if yt * ow > 504 or H * W * e > 1024:
+            while yt > 1 and (yt * ow > 504 or up((yt - 1) * sh + kh, sh) * sh * W * e > 1024): yt -= 1
     ny = up(oh, yt); Y = (yt - 1) * sh + kh
     # several parts: whole steps
     if ny > 1 or kh < sh and up(Y, sh) * sh < h: Y = up(Y, sh) * sh
     my = up(H, Y)
     # all output parts that fit in the rounded input are computed, also when they are not needed
     ny = max(ny, ((my * Y - kh) // sh + 1) // yt)
-    if Y * W * e > 1024: raise Unsupported('window too wide')
+    if Y * W * e > 1024: raise Unsupported('needs parts in x')
     return yt, ny, Y, my, (pads[0], max(my * Y - pads[0] - h, 0)) + tuple(pads[2:])
 
 def split(bi, bo, w, D, Y, my, ny, top):
@@ -131,19 +132,20 @@ def bias_ints(l, si, sw, values, n, O):
     return struct.pack('<%di' % (up(O * 128, 256) * 64), *v + [0] * (up(O * 128, 256) * 64 - n))
 
 def choose_conv(K, D, O, oh, ow, H, W, kh, sh):
-    """A choice that keeps inside the limits seen in samples. It is not always the one of the stock compiler."""
-    g = 2 if D == 2 else 1; Dn = D // g; n = oh * ow
-    if H * W * D <= 512:
+    """A choice that keeps inside the limits seen in samples. It is often not the one of the stock
+    compiler. Largest window first, fewest output parts first."""
+    g = 2 if D == 2 else 1; Dn = D // g
+    for yt in range(oh, 0, -1):
+        if yt < oh and up(oh, yt) == up(oh, yt + 1): continue
+        P = ((yt - 1) * sh + kh) * W; n = yt * ow
         for nt in range(1, O + 1):
             if O % nt: continue
-            T = O // nt
-            if K * Dn == 1 and n * T + O <= 1024: return dict(schedule='C', g=g, nt=nt, q=1, r=1)
-            if K * Dn > 1 and K * D * T * 32 <= 1024 and n * T + O <= 512: return dict(schedule='A', g=g, nt=nt, q=Dn, r=kh)
-    if H * W <= 512 and K * D > 1:
-        for nt in range(1, O + 1):
-            if O % nt == 0 and 32 * K // kh * (O // nt) <= 512 and n * O // nt + O <= 512:
-                return dict(schedule='B', g=1, nt=nt, q=1, r=1)
-    raise Unsupported('needs several input windows')
+            T = O // nt; w = 32 * K * D * T
+            if K * Dn == 1 and P * D <= 512 and n * T + O <= 982: return dict(schedule='C', g=g, nt=nt, q=1, r=1, yt=yt)
+            if n * T + O > 400: continue
+            if K * Dn > 1 and P * D <= 512 and w <= 1024: return dict(schedule='A', g=g, nt=nt, q=Dn, r=kh, yt=yt)
+            if K * D > 1 and P <= 512 and 32 * T * K // kh <= 512: return dict(schedule='B', g=1, nt=nt, q=1, r=1, yt=yt)
+    raise Unsupported('needs parts in x')
 
 def conv(l, shape, rng, ch, values):
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads = head(l, shape, ch)
@@ -247,7 +249,7 @@ def dwconv(l, shape, rng, ch, values):
     D = up(d, 32); K, n = kh * kw, oh * ow
     e = 2 if ow % 2 == 0 and sw == 1 else 1     # output columns made together
     X = ow // e; 
-    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, pads, e, D)
+    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, e)
     P, oh2, part = my * Y * W * e, ny * yt, ow * yt
     nin = min(16, 2048 // (Y * W * e)); nw = min(8, 2048 // (K * e)); first = yt <= kh if ny == 1 else sh < kh
     late = kh if ny == 1 else (kh - 1) // sh
@@ -283,7 +285,7 @@ def dwconv(l, shape, rng, ch, values):
 def maxpool(l, shape, rng, ch, values):
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads = head(l, shape, ch)
     D = up(d, 32); K, n = kh * kw, oh * ow
-    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, pads, 1, D)
+    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1)
     P, oh2, part = my * Y * W, ny * yt, ow * yt
     nin, nout = min(16, 2048 // (Y * W)), min(16, 1024 // part)
     first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); z = zero(rng)
