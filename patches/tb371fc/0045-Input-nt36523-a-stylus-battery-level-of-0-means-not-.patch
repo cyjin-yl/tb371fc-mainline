@@ -1,0 +1,35 @@
+From fe7ec5e738c7347b31bef25a56289b214801e1fd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:41:56 +0800
+Subject: [PATCH] Input: nt36523: a stylus battery level of 0 means not known
+
+The pen packet has a battery byte. On the TB371FC it is 0 while the stylus
+is writing, and the stylus charger reported 85 % a few hours later. A flat
+stylus could not write. Lenovo's driver reads the byte but does not use it,
+and hid-input ignores 0 from digitizers for the same reason.
+
+Do not report it as an empty battery.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index bb8da728f..7d7681a53 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -107,7 +107,8 @@ static void nvt_pen_update_battery(struct nvt_ts_data *data, uint8_t raw_bat)
+ {
+ 	int pct;
+ 
+-	if (raw_bat == 0xff || raw_bat > 100)
++	/* As in hid-input: a digitizer that sends 0 does not know the level */
++	if (!raw_bat || raw_bat > 100)
+ 		return;
+ 	pct = (int)raw_bat;
+ 	if (!data->pen_battery_valid || data->pen_battery_pct != pct) {
+-- 
+2.56.1
+
