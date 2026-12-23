@@ -1,0 +1,64 @@
+From 3d904e0ecbacf67255e805a1513cc521de676c1c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 23:53:22 +0000
+Subject: [PATCH] net: qrtr: smd: let messages wake the system from
+ suspend-to-idle
+
+Sensors behind a sensor DSP can only wake the system with a QRTR message:
+the pins belong to the DSP and may have no wakeup route of their own. The
+hall sensor under the cover of the Lenovo TB371FC is one of them.
+
+The GLINK interrupt is requested with IRQF_NO_SUSPEND, so during
+suspend-to-idle the message is received and queued, but nobody reports a
+wakeup event, and the system goes back to idle with the message unread.
+
+Make the channel device wakeup capable and report a wakeup event for each
+message. It stays off by default, because other remote processors send
+messages that should not wake the system. User space enables it for one
+processor through power/wakeup of the IPCRTR channel.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ net/qrtr/smd.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/net/qrtr/smd.c b/net/qrtr/smd.c
+index c91bf03..2413326 100644
+--- a/net/qrtr/smd.c
++++ b/net/qrtr/smd.c
+@@ -4,6 +4,7 @@
+  * Copyright (c) 2013, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/device.h>
+ #include <linux/module.h>
+ #include <linux/skbuff.h>
+ #include <linux/rpmsg.h>
+@@ -26,6 +27,9 @@ static int qcom_smd_qrtr_callback(struct rpmsg_device *rpdev,
+ 	if (!qdev)
+ 		return -EAGAIN;
+ 
++	/* Does nothing unless user space enabled wakeup for this processor */
++	pm_wakeup_hard_event(&rpdev->dev);
++
+ 	rc = qrtr_endpoint_post(&qdev->ep, data, len);
+ 	if (rc == -EINVAL) {
+ 		dev_err(qdev->dev, "invalid ipcrouter packet\n");
+@@ -75,6 +79,8 @@ static int qcom_smd_qrtr_probe(struct rpmsg_device *rpdev)
+ 
+ 	dev_set_drvdata(&rpdev->dev, qdev);
+ 
++	device_set_wakeup_capable(&rpdev->dev, true);
++
+ 	dev_dbg(&rpdev->dev, "Qualcomm SMD QRTR driver probed\n");
+ 
+ 	return 0;
+@@ -84,6 +90,7 @@ static void qcom_smd_qrtr_remove(struct rpmsg_device *rpdev)
+ {
+ 	struct qrtr_smd_dev *qdev = dev_get_drvdata(&rpdev->dev);
+ 
++	device_init_wakeup(&rpdev->dev, false);
+ 	qrtr_endpoint_unregister(&qdev->ep);
+ 
+ 	dev_set_drvdata(&rpdev->dev, NULL);
