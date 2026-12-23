@@ -45,7 +45,7 @@ From the prepared 6.12.114 tree: 42 patches, 9 copied files and 21 locally modif
 | Audio | TFA98xx downstream codec plus 6.12 compatibility, sm8250 primary TDM RX, diagnostic gates | Rebase the codec and TDM. Drop the diagnostic gates. |
 | Power | pm8150b charger, mm8013 plug IRQ and steady status | Rebase. |
 | USB-C | PS5169 plus LFPS and soft-reset tuning | Rebase. |
-| Wireless pen charger | CTN730 WLC state machine | Rebase. |
+| Wireless pen charger | CTN730 WLC state machine | Replaced by a new driver (patches 0042 to 0044): the 6.12 one never enabled charging. See [debugging.md](debugging.md#the-pen-does-not-charge). |
 | Cameras | S5K4H7, HI1339 streaming, GT9772 VCM | Rebase against 7.3's V4L2 subdev and CCI helpers. |
 | Video | venus clock patch | Drop for iris. Keep it only if iris is worse. |
 | Interconnect | bcm init atomic, propagate RPMh commit error | Check whether 7.3 already has them, then rebase or drop. |

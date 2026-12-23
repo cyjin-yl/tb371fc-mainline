@@ -1000,3 +1000,25 @@ wpctl status
 6. With an analog USB-C headset, or a USB-C to 3.5 mm adapter without its own chip: both jack controls go on when it is plugged in and off when it is taken out. Then install the profile from `settings/audio`, start at a low volume, and play something. Without such a headset, step 6 stays open.
 
 `alsactl` keeps the old amplifier control names in `/var/lib/alsa/asound.state`. It may say once that it cannot restore them.
+
+## The pen does not charge
+
+Cause, up to 2026-12-23: the NXP CTN730 charger behind the magnetic dock had no devicetree node and its bus (`i2c1`) was disabled, so no driver was bound. The imported driver would not have charged either. It only read messages, and the chip starts with charging disabled.
+
+Patches 0042 to 0044 add the binding, a new driver (`ctn730_charger`, `CONFIG_CHARGER_CTN730`) and the node. The driver enables charging after every start of the chip. The chip stops by itself when the pen is full or the chip is too hot; after a hot stop the driver enables it again after 60 s. A chip that does not answer is power-cycled three times, then left off until the next resume.
+
+The touch controller also reports a pen battery level (`nt36523-stylus-battery`). It sends 0 on this tablet while the pen writes, so 0 means "not known", not empty. Patch 0045 ignores it. The real level comes from the charger, only while the pen is docked.
+
+Not tested on the tablet yet. To test:
+
+```sh
+# 1. The driver is bound. Expect the "driver" link.
+ls -l /sys/bus/i2c/devices/*-0028/
+# 2. With the pen on the dock for 5 s: PRESENT=1, STATUS=Charging or Full, CAPACITY.
+cat /sys/class/power_supply/ctn730-stylus/uevent
+# 3. Take the pen off: after a few seconds PRESENT=0 and no CAPACITY.
+# 4. No "restarting the charger", no "giving up". The interrupt count stops growing without a pen.
+journalctl -k -b | grep -i ctn730; grep ctn730 /proc/interrupts
+```
+
+If the chip gives no sign of life, look at the reset line (GPIO 84) first. Its polarity comes from Lenovo's source and was not measured.

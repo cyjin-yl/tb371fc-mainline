@@ -1,0 +1,67 @@
+From ed8addf9dbeb07b75bc26065b85f8963a5244637 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:41:55 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: add the stylus
+ charger
+
+The NXP CTN730 behind the magnetic stylus dock is on i2c1, which was
+disabled, so no driver could bind.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 30 +++++++++++++++++--
+ 1 file changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index daec795df..6529b6828 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -599,10 +599,19 @@ &gpu_zap_shader {
+ };
+ 
+ &i2c1 {
+-	status = "disabled";
+-	clock-frequency = <1000000>;
++	clock-frequency = <400000>;
++	status = "okay";
+ 
+-	/* hid-over-i2c ptp @ 60 */
++	/* Magnetic stylus dock */
++	charger@28 {
++		compatible = "nxp,ctn730";
++		reg = <0x28>;
++		interrupts-extended = <&tlmm 111 IRQ_TYPE_LEVEL_HIGH>;
++		enable-gpios = <&tlmm 160 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&tlmm 84 GPIO_ACTIVE_LOW>;
++		pinctrl-0 = <&pen_charger_default>;
++		pinctrl-names = "default";
++	};
+ };
+ 
+ &i2c3 {
+@@ -1033,6 +1042,21 @@ display_active: display-active-state {
+ 		bias-pull-down;
+ 	};
+ 
++	pen_charger_default: pen-charger-default-state {
++		irq-pins {
++			pins = "gpio111";
++			function = "gpio";
++			bias-pull-down;
++		};
++
++		ctrl-pins {
++			pins = "gpio84", "gpio160";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
+ 	pri_tdm_active: pri-tdm-active-state {
+ 		sck-pins {
+ 			pins = "gpio138";
+-- 
+2.56.1
+
