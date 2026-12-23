@@ -185,7 +185,7 @@ static int npu_max_level_set(const char *val, const struct kernel_param *kp)
 
 	if (ret)
 		return ret;
-	if (npu_levels[npu_level_index(fw)].fw != fw)
+	if (fw && npu_levels[npu_level_index(fw)].fw != fw)
 		return -EINVAL;
 	WRITE_ONCE(max_level, fw);
 	return 0;
@@ -197,7 +197,7 @@ static const struct kernel_param_ops npu_max_level_ops = {
 };
 module_param_cb(max_level, &npu_max_level_ops, &max_level, 0600);
 MODULE_PARM_DESC(max_level,
-		 "Highest power level: 1, 2, 3, 4, 6 or 7 (default 4). 6 and 7 can be more than this chip is made for");
+		 "Highest power level: 1, 2, 3, 4, 6 or 7 (default 4). 6 and 7 can be more than this chip is made for. 0: no levels, lowest rates, but high voltage, from the next start of the firmware on");
 
 static bool sys_cache;
 module_param(sys_cache, bool, 0600);
@@ -377,6 +377,7 @@ static int npu_power_on(struct qcom_npu *npu)
 	ret = clk_bulk_prepare(ARRAY_SIZE(npu->clks), npu->clks);
 	if (ret)
 		goto err_resets;
+	npu->fixed = !READ_ONCE(max_level);
 	npu->level_limit = ARRAY_SIZE(npu_levels) - 1;
 	if (npu_level_index(READ_ONCE(max_level)) < NPU_LEVEL_PLL1 || npu_prepare_pll1(npu))
 		npu->level_limit = NPU_LEVEL_PLL1 - 1;
@@ -950,7 +951,7 @@ int npu_boost(struct qcom_npu *npu)
 
 	lockdep_assert_held(&npu->lock);
 	/* npu_exec() deals with a firmware that is broken or off */
-	if (npu->state != NPU_ENABLED || READ_ONCE(npu->dead))
+	if (npu->state != NPU_ENABLED || READ_ONCE(npu->dead) || npu->fixed)
 		return 0;
 
 	level = min3(level, npu->level_limit, npu_heat_limit(npu));
@@ -1125,7 +1126,8 @@ static int npu_fw_start(struct qcom_npu *npu)
 			return ret;
 	}
 	/* the start was done with more */
-	npu_set_cx(npu, npu_levels[0].cx);
+	if (!npu->fixed)
+		npu_set_cx(npu, npu_levels[0].cx);
 	dev_info(npu->dev, "firmware ready after %lld ms, %s start\n",
 		 ktime_ms_delta(ktime_get(), start), warm ? "warm" : "cold");
 	return 0;
@@ -1259,8 +1261,8 @@ void npu_state_print(struct qcom_npu *npu, struct seq_file *s)
 				   npu->networks[i].alive ? "loaded" : "lost");
 	if (!npu->powered)
 		return;
-	seq_printf(s, "level %s (%u) busy %d limit %s heat %u dcvs %#x system cache %d\n",
-		   npu_levels[npu->level].name, npu_levels[npu->level].fw, npu->busy,
+	seq_printf(s, "level %s (%u) fixed %d busy %d limit %s heat %u dcvs %#x system cache %d\n",
+		   npu_levels[npu->level].name, npu_levels[npu->level].fw, npu->fixed, npu->busy,
 		   npu_levels[npu->level_limit].name, npu->heat, READ_ONCE(npu->dcvs),
 		   !!npu->llcc);
 	for (i = 0; i < 16; i++)

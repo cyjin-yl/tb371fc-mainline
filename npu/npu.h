@@ -102,6 +102,7 @@ struct qcom_npu {
 	unsigned int level;	/* index in npu_levels[], what the clocks run at */
 	unsigned int level_limit;	/* highest one until the next start */
 	unsigned int heat;	/* 0: cool, else index in npu_heat[] + 1 */
+	bool fixed;		/* max_level was 0 at the start: no levels */
 	bool busy;		/* memory bandwidth for jobs is voted for */
 	bool hold;		/* debugfs: do not go to the lowest level when idle */
 	unsigned long idle_at;	/* jiffies, when to do that */

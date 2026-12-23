@@ -198,6 +198,7 @@ The table is the one for SM8250 v2 in the downstream device tree, with the rates
 | 7 TURBO_L1 | TURBO_L1 | 1000 | 500 | 300 | 800 | 10944 |
 
 - **Limit.** A fuse tells the stock driver how fast a chip may run. We do not read it, so 6 and 7 may be too much for this one. Only root can allow them: `/sys/module/qcom_npu/parameters/max_level` (mode 0600). The clocks above 4 are not known to be safe here.
+- **Without levels.** `max_level` = 0, from the next firmware start on, is what the driver did before: rates of level 1, 100 MB/s, CX at TURBO all the time. `max_level` = 1 is not the same: CX goes down to LOW_SVS and jobs get 1804 MB/s. So if level 1 gives wrong results and 0 does not, look at the voltage first.
 - **When.** Before a load or a run the driver goes to the highest allowed level and votes for its memory bandwidth. 100 ms after the last job it goes back to level 1 and 100 MB/s. Autosuspend comes later (1 s).
 - **Order.** Up: CX, memory, tell the firmware what comes, clocks, check, tell the firmware that it is done. Down: tell, clocks, check, tell, then CX and memory. The clock framework does not vote for voltage, so the driver must.
 - **Checks.** After each change every rate is read back, and the lock bits of PLL0 and PLL1 are read too, because the clock framework does not report a PLL that failed to lock. The PLL of the DSP cannot be checked this way; if it fails, the firmware does not answer.
@@ -212,11 +213,11 @@ debugfs: `state` shows level, limits, PLL registers and clock rates. `hold` = 1 
 
 Simulation (KASAN, lockdep): all levels up and down, the order of voltage, clocks and notifications, temperature, firmware limits, refused levels, failing clocks and PLLs, failing CX votes, crash at level 7, warm start, system cache. The voltage a rate needs is written in the simulation from the same downstream tables, so it cannot find an error in those.
 
-Test on the tablet, one level at a time, starting at 1:
-1. `modprobe -r qcom_npu`, load the new module with `debug_map_at=31 max_level=1`. `npu-replay DIR`: 0 wrong bytes. `npu-replay -r RUN -b 200 DIR` for the time.
-2. `echo 1 > boot; echo 1 > hold; cat state`: level, rates and PLL lock (bit 31 set, bit 22 clear) as in the table. Read `temp` of the zone `npu-thermal`. `echo 0 > hold; echo 0 > boot`.
-3. `dmesg`: no `arm-smmu` line, no "refuses", "not locked", "wanted ... got", timeout or watchdog.
-4. The same with 2, 3 and 4. With `boot` at 0 before each change of `max_level`. Stop at the first problem.
+Test on the tablet, one level at a time. For each level first the clocks without a network, then one run, then many:
+1. `modprobe -r qcom_npu`, load the new module with `debug_map_at=31 max_level=0`. `npu-replay DIR`: 0 wrong bytes. This checks the module with the old power settings.
+2. `max_level` = 1. In debugfs `echo 1 > boot; echo 1 > hold; cat state`: level, rates and PLL lock (bit 31 set, bit 22 clear) as in the table. Read `temp` of the zone `npu-thermal`. `echo 0 > hold; echo 0 > boot`.
+3. `dmesg` now, and after each of the next commands: `npu-replay -r RUN DIR`, `npu-replay DIR` with 0 wrong bytes, `npu-replay -r RUN -b 200 DIR` for the time. No `arm-smmu` line, no "refuses", "not locked", "wanted ... got", timeout or watchdog.
+4. Steps 2 and 3 with 2, 3 and 4. With `boot` at 0 before each change of `max_level`. Stop at the first problem.
 5. Last, at level 4: `sys_cache` = 1.
 
 ### Buffers at chosen addresses
