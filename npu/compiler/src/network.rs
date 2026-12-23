@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Puts the layers together: network file, constants, patch list.
 
 use crate::emit::{self, ADDRESS_WORD, Block, Job, Role};

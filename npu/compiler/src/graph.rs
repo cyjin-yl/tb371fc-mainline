@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The input of the compiler: a chain of layers on 8 bit NHWC data.
 
 use crate::{Result, fail, up};

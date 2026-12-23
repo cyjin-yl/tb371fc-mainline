@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The free decisions of the compiler, their limits and a simple choice.
 //!
 //! The limits are the largest values in the table "Limits seen in samples" of the
@@ -86,7 +86,7 @@ pub fn geometry(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
         my = up(full, rows);
         ny = ny.max(((my * rows - s.kh) / s.sh + 1) / p.yt);
         read = my * rows;
-        if matches!(op, Op::Depthwise { .. }) && ow % 2 == 0 && s.sw == 1 {
+        if matches!(op, Op::Depthwise { .. }) && ow.is_multiple_of(2) && s.sw == 1 {
             e = 2;
         }
     }
@@ -148,7 +148,7 @@ pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
                     if k * dn == 1 {
                         fail!("schedule B needs at least two steps");
                     }
-                    if p.q == 0 || p.r == 0 || dn % p.q != 0 || s.kh % p.r != 0 {
+                    if p.q == 0 || p.r == 0 || !dn.is_multiple_of(p.q) || !s.kh.is_multiple_of(p.r) {
                         fail!("q = {} and r = {} do not divide {dn} and {}", p.q, p.r, s.kh);
                     }
                     let chunk = 32 * p.g * t * s.kw * p.r * p.q;
@@ -201,7 +201,7 @@ pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
 }
 
 fn divisors(n: u32) -> impl Iterator<Item = u32> {
-    (1..=n).filter(move |x| n % x == 0)
+    (1..=n).filter(move |x| n.is_multiple_of(*x))
 }
 
 /// Call `f` for every allowed plan of a layer with the given buffer numbers;

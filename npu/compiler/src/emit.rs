@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Code, transfer blocks and commands of one layer.
 
 use crate::graph::{Op, Shape};
@@ -103,7 +103,7 @@ impl Code {
         );
         self.op(
             x.tot << 18 | x.again >> 14,
-            x.tot << 18 | x.tot >> 14,
+            x.tot.rotate_right(14),
             x.ctl | x.tot >> 14,
             0x2020_0000 + place + (x.s0 << 6) + x.s1,
         );
@@ -130,7 +130,7 @@ impl Code {
         }
         self.op(0xd, 0, 0, 0x4000_0000);
         // The code ends at a multiple of 32 bytes.
-        if self.words.len() % 8 != 0 {
+        if !self.words.len().is_multiple_of(8) {
             self.words.extend([u32::MAX; 4]);
         }
         self.words[0] = self.words.len() as u32 * 4;

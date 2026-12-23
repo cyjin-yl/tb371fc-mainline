@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Open network compiler for the Qualcomm NPU230 (SM8250).
 //!
 //! Written only from `docs/npu-network-format.md`, see README.md. Give a
@@ -15,6 +15,7 @@ pub mod quant;
 pub mod reference;
 pub mod tensor;
 pub mod text;
+mod uapi;
 
 pub use graph::{Bias, Graph, Layer, Op, Padding, Range};
 pub use network::{Compiled, compile, compile_with};

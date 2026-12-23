@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Command line of the compiler and runner. See README.md.
 
 use std::path::Path;
@@ -14,7 +14,8 @@ const USAGE: &str = "\
 npuc compile GRAPH OUT-DIR          write network, constants and patch list
 npuc reference GRAPH INPUT OUTPUT   run in software
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash
-npuc check GRAPH HASH               run on the NPU with test inputs and compare";
+npuc check GRAPH HASH               run on the NPU with test inputs, compare with software;
+                                    fails if a byte differs by more than 1";
 
 fn load(path: &str) -> Result<(Graph, Compiled)> {
     let path = Path::new(path);
@@ -73,21 +74,29 @@ fn check(graph: &Graph, c: &Compiled, hash: &str) -> Result<()> {
         npu.fill_output(!run(graph, input, Rounding::default())?[0]);
         results.push(npu.run(input)?);
     }
+    // Largest difference and number of unequal bytes with the rounding that fits best.
+    let mut best = (u8::MAX, usize::MAX);
     for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
-        let (mut equal, mut one, mut worst, mut all) = (0, 0, 0, 0);
+        let (mut equal, mut one, mut worst, mut all) = (0, 0, 0u8, 0);
         for (input, got) in inputs.iter().zip(&results) {
             for (a, b) in run(graph, input, Rounding { first, second })?.iter().zip(got) {
                 let diff = a.abs_diff(*b);
-                equal += u32::from(diff == 0);
-                one += u32::from(diff == 1);
+                equal += usize::from(diff == 0);
+                one += usize::from(diff == 1);
                 worst = worst.max(diff);
                 all += 1;
             }
         }
         println!("first={first} second={second}: {equal} of {all} equal, {one} by 1, worst {worst}");
+        best = best.min((worst, all - equal));
     }
     let clipped = results.iter().flatten().filter(|&&b| b == 0 || b == 255).count();
     println!("{clipped} bytes are 0 or 255");
+    match best {
+        (0, _) => println!("result: equal"),
+        (1, n) => println!("result: {n} bytes differ by 1"),
+        (worst, n) => fail!("result: {n} bytes differ, by up to {worst}"),
+    }
     let start = Instant::now();
     for _ in 0..20 {
         npu.start()?;

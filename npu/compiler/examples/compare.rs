@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Compares our networks with samples of the stock compiler.
 //!
 //! usage: compare DIR...   (made by prepare.py)
@@ -15,7 +15,7 @@ use std::path::Path;
 use npuc::network::{Buffer, Compiled, compile_order, layer_code};
 use npuc::plan::{all, check};
 use npuc::text::{parse, plan_text};
-use npuc::{Graph, LayerPlan, compile};
+use npuc::{Graph, LayerPlan, Op, compile};
 
 struct Sample {
     network: Vec<u8>,
@@ -166,11 +166,30 @@ fn search(g: &Graph, s: &Sample, plans: &mut Vec<LayerPlan>, at: usize, best: &m
     None
 }
 
+const KINDS: [&str; 5] = ["conv", "conv 1x1", "depthwise", "max pool", "chains"];
+
+fn kind(g: &Graph) -> usize {
+    match &g.layers[..] {
+        [l] => match l.op {
+            Op::Conv { .. } => usize::from(l.kernel == (1, 1)),
+            Op::Depthwise { .. } => 2,
+            Op::MaxPool => 3,
+        },
+        _ => 4,
+    }
+}
+
 fn main() {
+    // For each kind: equal, own choice equal, different, refused.
+    let mut table = [[0; 4]; KINDS.len()];
     let (mut equal, mut own, mut different, mut refused) = (0, 0, 0, 0);
     let (mut strict, mut moved, mut reordered, mut numbered) = (0, 0, 0, 0);
     for dir in std::env::args().skip(1) {
         let dir = Path::new(&dir);
+        if !dir.join("graph.txt").exists() {
+            println!("{}: no graph.txt, skipped", dir.display());
+            continue;
+        }
         let name = dir.file_name().unwrap().to_string_lossy();
         let text = std::fs::read_to_string(dir.join("graph.txt")).unwrap();
         let g = match parse(&text, dir) {
@@ -186,6 +205,7 @@ fn main() {
             Err(e) => {
                 println!("{name}: refused: {e}");
                 refused += 1;
+                table[kind(&g)][3] += 1;
                 continue;
             }
         };
@@ -196,6 +216,8 @@ fn main() {
                 let same = ours.plans == c.plans;
                 equal += 1;
                 own += u32::from(same);
+                table[kind(&g)][0] += 1;
+                table[kind(&g)][1] += u32::from(same);
                 let plans: Vec<String> = c.plans.iter().map(plan_text).collect();
                 // What our compiler makes of the same plans must be the equal
                 // file too, not one with other places, numbers or order.
@@ -228,9 +250,13 @@ fn main() {
             }
             None => {
                 different += 1;
+                table[kind(&g)][2] += 1;
                 println!("{name}: different, {}", best.1);
             }
         }
+    }
+    for (name, [equal, own, different, refused]) in KINDS.iter().zip(table) {
+        println!("{name}: equal {equal} (own choice {own}), different {different}, refused {refused}");
     }
     println!(
         "of the equal ones: strictly {strict}, other places {moved}, order {reordered}, number {numbered}"

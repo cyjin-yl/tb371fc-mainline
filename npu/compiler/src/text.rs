@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A small text format for graphs. See README.md.
 
 use std::collections::HashMap;

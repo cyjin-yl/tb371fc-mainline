@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Conversion between NHWC bytes and the order the NPU uses:
 //! `[y][group of 32 channels][x][32 channels]`.
 

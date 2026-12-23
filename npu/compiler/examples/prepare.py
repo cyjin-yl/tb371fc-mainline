@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-only
 """Turn samples of ../tools/hta/htasample.py into graphs for the compiler.
 
 usage: prepare.py CORPUSDIR OUTDIR

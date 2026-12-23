@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Files that are equal to the stock compiler's are tested by examples/compare.rs.
+//! Here: the parts that need no samples.
+
+use npuc::graph::Weights;
+use npuc::reference::{Rounding, run};
+use npuc::{Bias, Graph, Layer, Op, Padding, Range, compile, tensor};
+
+const UNIT: Range = Range { min: 0.0, max: 255.0 };
+
+fn weights(n: u32, o: u32, value: u8) -> Weights {
+    Weights { data: vec![value; n as usize], range: UNIT, bias: Bias::Real(vec![0.0; o as usize]) }
+}
+
+fn layer(op: Op, kernel: (u32, u32), stride: (u32, u32), padding: Padding) -> Layer {
+    Layer { op, kernel, stride, padding }
+}
+
+#[test]
+fn layout() {
+    let (h, w, d) = (2, 3, 40);
+    let nhwc: Vec<u8> = (0..h * w * d).map(|i| i as u8).collect();
+    let npu = tensor::from_nhwc(&nhwc, h, w, d);
+    assert_eq!(npu.len(), 2 * 2 * 3 * 32);
+    // y = 1, x = 2, channel 33: second group, value 1 * 120 + 2 * 40 + 33
+    assert_eq!(npu[((2 + 1) * 3 + 2) * 32 + 1], 233);
+    // A missing channel.
+    assert_eq!(npu[(3 + 2) * 32 + 8], 0);
+    assert_eq!(tensor::to_nhwc(&npu, h, w, d), nhwc);
+}
+
+#[test]
+fn reference_by_hand() {
+    // Sum of a 2x2 window, 3x3 input, padding only at the bottom and right.
+    let sum = Op::Depthwise { weights: weights(4, 1, 1), out: UNIT };
+    let mut g = Graph {
+        input: (3, 3, 1),
+        range: UNIT,
+        layers: vec![layer(sum, (2, 2), (1, 1), Padding::Same)],
+    };
+    let input = [1, 2, 3, 4, 5, 6, 7, 8, 200];
+    let sums = [12, 16, 9, 24, 219, 206, 15, 208, 200];
+    assert_eq!(run(&g, &input, Rounding::default()).unwrap(), sums);
+    g.layers.push(layer(Op::MaxPool, (2, 2), (2, 2), Padding::Valid));
+    assert_eq!(run(&g, &input, Rounding::default()).unwrap(), [219]);
+}
+
+#[test]
+fn refuses_what_is_not_covered() {
+    let conv = |d: u32, o: u32, k: u32| Op::Conv {
+        channels: o,
+        weights: weights(k * d * o, o, 1),
+        out: UNIT,
+    };
+    let refused = |input: (u32, u32, u32), l: Vec<Layer>, why: &str| {
+        let e = compile(&Graph { input, range: UNIT, layers: l }).unwrap_err().0;
+        assert!(e.contains(why), "{e}");
+    };
+    let same = Padding::Same;
+    refused((8, 8, 32), vec![], "1 to 5 are supported");
+    refused((8, 8, 32), vec![layer(conv(32, 32, 64), (8, 8), (1, 1), same)], "more than 49");
+    refused((8, 200, 32), vec![layer(conv(32, 32, 9), (3, 3), (1, 1), same)], "window width");
+    refused((8, 8, 32), vec![layer(conv(16, 32, 9), (3, 3), (1, 1), same)], "weights, expected");
+    refused((8, 8, 32), vec![layer(Op::MaxPool, (2, 2), (0, 1), same)], "is not in 1 to");
+    refused((8, 8, 288), vec![layer(Op::MaxPool, (2, 2), (2, 2), same)], "depth groups");
+    refused((1, 1, 32), vec![layer(Op::MaxPool, (2, 2), (1, 1), Padding::Valid)], "larger than the");
+}
+
+/// Any shape gives a file or an error, never an overflow, and the addresses
+/// stay inside the file and the constants.
+#[test]
+fn any_shape() {
+    let mut seed = 1u32;
+    let mut pick = |list: &[u32]| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        list[(seed >> 16) as usize % list.len()]
+    };
+    let (sides, depths) = ([1, 2, 7, 8, 40, 129, 4096], [1, 8, 32, 33, 64, 200]);
+    let mut good = 0;
+    for _ in 0..400 {
+        let (d, k) = (pick(&depths), (pick(&[1, 2, 3, 5, 7, 49]), pick(&[1, 2, 3, 7])));
+        let (n, o) = (k.0 * k.1, pick(&depths));
+        let op = match pick(&[0, 1, 2]) {
+            0 => Op::Conv { channels: o, weights: weights(n * d * o, o, 1), out: UNIT },
+            1 => Op::Depthwise { weights: weights(n * d, d, 1), out: UNIT },
+            _ => Op::MaxPool,
+        };
+        let stride = (pick(&[1, 2, 5, 4096]), pick(&[1, 2, 5, 4096]));
+        let padding = if pick(&[0, 1]) == 0 { Padding::Same } else { Padding::Valid };
+        let input = (pick(&sides), pick(&sides), d);
+        let g = Graph { input, range: UNIT, layers: vec![layer(op, k, stride, padding)] };
+        let Ok(c) = compile(&g) else { continue };
+        good += 1;
+        assert_eq!(c.first_block_size() % 32, 0);
+        for r in &c.relocations {
+            assert!(r.place + 4 <= c.chunk_size);
+            assert!(r.value == 0 || (r.value as usize) < c.constants.len());
+        }
+        let (oh, ow, o) = c.output;
+        assert!(c.output_size >= tensor::size(oh, ow, o));
+    }
+    assert!(good > 50, "only {good} shapes compiled");
+}

@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Runs a compiled network through the DRM accel driver (`npu/qcom_npu_accel.h`).
 //!
-//! The only unsafe code of the crate is in the small module `sys`.
+//! The only unsafe code of the crate is in the small module `sys` and in `uapi.rs`.
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -12,6 +12,7 @@ use crate::{Error, Result, fail, tensor};
 
 mod sys {
     //! ioctl and mmap, with safe wrappers.
+    pub use crate::uapi::*;
     use std::ffi::{c_int, c_long, c_ulong, c_void};
     use std::fs::File;
     use std::io::{Error, Result};
@@ -23,18 +24,6 @@ mod sys {
         fn mmap(p: *mut c_void, n: usize, prot: c_int, flags: c_int, fd: c_int, off: c_long)
         -> *mut c_void;
         fn munmap(p: *mut c_void, n: usize) -> c_int;
-    }
-
-    /// An argument of an ioctl: a struct of integers without gaps.
-    ///
-    /// # Safety
-    /// `NUMBER` must belong to exactly this struct, and every pointer that the
-    /// kernel follows must be valid; this is checked at the places that build them.
-    pub unsafe trait Call: Sized {
-        const TYPE: u8;
-        const NR: u8;
-        /// _IOC_WRITE = 1, _IOC_READ = 2
-        const DIR: u32;
     }
 
     pub fn call<T: Call>(fd: &impl AsRawFd, arg: &mut T) -> Result<()> {
@@ -52,61 +41,6 @@ mod sys {
                 return Err(e);
             }
         }
-    }
-
-    macro_rules! calls {
-        ($($(#[$m:meta])* $name:ident($ty:expr, $nr:expr, $dir:expr) { $($f:ident: $t:ty),* })*) => {
-            $($(#[$m])* #[repr(C)] #[derive(Debug, Default, Clone, Copy)]
-            pub struct $name { $(pub $f: $t),* }
-            // SAFETY: number and layout are copied from the kernel headers.
-            unsafe impl Call for $name {
-                const TYPE: u8 = $ty; const NR: u8 = $nr; const DIR: u32 = $dir;
-            })*
-        };
-    }
-
-    calls! {
-        BoCreate(b'd', 0x41, 3) { size: u64, flags: u32, handle: u32 }
-        BoInfo(b'd', 0x42, 3) { handle: u32, pad: u32, size: u64, mmap_offset: u64, iova: u64 }
-        Load(b'd', 0x43, 3) {
-            handle: u32, flags: u32, offset: u64, first_block_size: u32, num_layers: u32,
-            patches: u64, num_patches: u32, pad: u32, network: u32, fw_status: u32
-        }
-        Unload(b'd', 0x44, 1) { network: u32, pad: u32 }
-        Submit(b'd', 0x45, 1) {
-            network: u32, flags: u32, patches: u64, num_patches: u32, in_syncobj: u32,
-            out_syncobj: u32, pad: u32
-        }
-        GemClose(b'd', 0x09, 1) { handle: u32, pad: u32 }
-        SyncobjCreate(b'd', 0xbf, 3) { handle: u32, flags: u32 }
-        SyncobjDestroy(b'd', 0xc0, 3) { handle: u32, pad: u32 }
-        SyncobjToFd(b'd', 0xc1, 3) { handle: u32, flags: u32, fd: i32, pad: u32 }
-        SyncobjWait(b'd', 0xc3, 3) {
-            handles: u64, timeout_nsec: i64, count_handles: u32, flags: u32,
-            first_signaled: u32, pad: u32
-        }
-        SyncFileInfo(b'>', 4, 3) {
-            name: [u8; 32], status: i32, flags: u32, num_fences: u32, pad: u32, info: u64
-        }
-    }
-
-    #[repr(C)]
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct LoadPatch {
-        pub value: u32,
-        pub chunk_id: u32,
-        pub instruction_size_in_bytes: u32,
-        pub variable_size_in_bits: u32,
-        pub shift_value_in_bits: u32,
-        pub loc_offset: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Debug, Default, Clone, Copy)]
-    pub struct SubmitPatch {
-        pub handle: u32,
-        pub id: u32,
-        pub offset: u64,
     }
 
     /// The sync_file of a syncobj. The caller becomes its only owner.

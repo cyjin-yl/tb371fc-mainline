@@ -83,7 +83,7 @@ Tried with the single-file bring-up driver that `npu/npu_fw.c` comes from, and a
 The sequence now also waits for the DSP core's power controller to go off (TCSR `0x01f7700c` bit 0) before the clocks stop, and reports power level 1, the lowest one in the downstream DT.
 
 Open before networks can run:
-1. **A compiled network.** The firmware takes only networks compiled for it (ACO). The format is not public and there is no open compiler. See "Getting a compiled network" below.
+1. **A compiled network.** The firmware takes only networks compiled for it (ACO). The format is not public. An open compiler for a few operations now exists, see "The open compiler". See "Getting a compiled network" below.
 2. **Upstream rule:** DRM drivers need a real open user space before they can be merged. Until there is one, the driver stays out of tree and its ioctls are unstable.
 3. The new driver on the tablet: see "The driver".
 
@@ -205,6 +205,18 @@ Then in this order, with a look at `dmesg` after each: `npu-replay -n DIR` (plac
 Different from stock during a run: the lowest power level and 100 MB/s of memory bandwidth, whatever the recording asked for, and no system cache. The stock driver writes a cache slice number into 20 registers of the NPU and activates that slice at each power on. This driver does neither, and what the registers then contain is not known. It should cost speed only, but no network has shown it.
 
 Limit: chosen addresses must be at 16 MiB or above. If the stock system places buffers lower, this needs another way.
+
+## The open compiler
+
+[`npu/compiler`](../npu/compiler/README.md) (`npuc`, Rust, AGPL-3.0-only) compiles convolution, 1x1 convolution, depthwise convolution, max pooling and chains of up to 5 of these. It was written only from [npu-network-format.md](npu-network-format.md), by a side that did not look at vendor files or samples. It also has a runner for this driver and a software reference.
+
+| Question | Answer (2026-12-23) |
+|---|---|
+| Same file as the stock compiler? | 233 of 263 samples, byte for byte: conv 163, 1x1 3, depthwise 32, max pool 23, chains 12. In 45 of them only with a plan that is not our first choice. 22 are different and 8 are refused; most of these are forms that the format page does not cover. |
+| Shapes that are not covered? | refused with the reason |
+| Did it run on the NPU? | **Not yet.** The tablet was offline. The runner was only tried with a stand-in for the driver. |
+
+Run only networks that are equal to a sample. `npu/compiler/examples/on-device.sh` does this with ten networks, compares with software and stops at the first error; the steps are in the README of the compiler. The driver chooses all addresses. The runner writes those of the constants and of the tensors between layers into the network, and gives input and output as load patches.
 
 ## One interface for Linux and Android
 

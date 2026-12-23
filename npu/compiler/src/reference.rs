@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The same graph in software, with integers.
 
 use crate::graph::{Graph, Op, Shape};
