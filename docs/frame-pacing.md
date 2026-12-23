@@ -34,6 +34,15 @@ Limits: 260 to 510 frames per setting, so the 1 % low rests on 3 to 5 frames; re
 - The time is spread over the JavaScript engine, GObject, Clutter and the Mesa driver. No single function stands out (the largest is below 2 %).
 - Even at maximum clocks the 1 % low is 33. The rest is long frames in the shell itself.
 
-## Plan
+## Fix
 
-`CONFIG_UCLAMP_TASK` and `CONFIG_UCLAMP_TASK_GROUP` are not set. With a minimum utilisation clamp on the shell's control group, the scheduler gives its threads a big core and a high clock while they run, and nothing while they sleep. The policy then stays in the kernel; user space only names the group once.
+`CONFIG_UCLAMP_TASK` and `CONFIG_UCLAMP_TASK_GROUP` are on since image `perf1`. `settings/pacing/install.sh` gives the control group of gnome-shell a minimum clamp of 75 %. The scheduler then puts its threads on CPUs 4 to 7 and asks for a high clock while they run. When they sleep, the clamp is gone. The policy runs in the kernel; user space only names the group at login, because systemd has no setting for it.
+
+- **Why 75 %.** Above 28 % the little cores no longer fit. With the 3187 MHz level, the mid cores have a capacity of 777 of 1024, so more than 75.8 % would leave only CPU 7. Fall back to 60 % if heat or battery suffers.
+- **Why the parents too.** A group cannot have a higher effective minimum than its parents, and the default is 0.
+- **Why the real-time default clamp.** The first clamp turns the mechanism on for all tasks. Real-time tasks, threaded interrupts among them, would then all prefer CPU 7. `kernel.sched_util_clamp_min_rt_default = 128` prevents that.
+- **The KMS thread** runs as SCHED_OTHER by design: mutter defaults to a high priority instead of real-time since version 48.
+
+## Better measurement
+
+`tools/framepace.py` uses the presentation times of mutter's own profiler, without the modeset locks. Baseline on image `sd1`, on the charger, with the user's normal applications open (so the machine was busy): 1082 frames, average 45, 5 % low 15, **1 % low 11.6** (90 % range 9.7 to 13.7), worst 167 ms. A shorter run just before gave a 1 % low of 5.7 with 311 frames.
