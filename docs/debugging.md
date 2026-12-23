@@ -53,6 +53,27 @@ Mistakes and traps from December 2026, so they are not repeated:
 - **Reboot from Fedora with sysrq** (`sync; echo b > /proc/sysrq-trigger`), not `systemctl reboot`: shutdown can hang. It also works from the ramdisk shell when the root never mounted.
 - **adb and serial output carry device identifiers.** Mask them (`sed -E 's/[A-Z0-9]{8,}/<serial>/g'`) before they reach a log or a document.
 
+## Boot menu shows only Android: the card's boot partition is damaged
+
+2026-12-23. After a restart the menu offered no Fedora. Fedora itself was intact.
+
+**Cause.** Another program on the tablet (a coding agent) had benchmarked random writes on the whole disk, `/dev/mmcblk0`, not on a file. Its two rounds wrote 14000 blocks of 4 KiB in the first 256 MiB, while p1 was mounted. Nothing showed until the next boot. The proof: its script used fixed random seeds, and the 12615 distinct blocks computed from them are exactly the 12615 damaged blocks. The first 256 MiB hold the start of p1 (exFAT, menu entries); p2 (btrfs) starts at 8 GiB and was not touched.
+
+**Rule. Benchmark writes on a file, never on `/dev/mmcblk0` or a partition.** Tell other agents on the device too.
+
+**Recognise it.** In the diagnostic shell (menu entry 诊断终端): `dmesg | grep -i exfat` shows `invalid boot record signature`, while `/proc/partitions` still lists p1 and p2.
+
+**Repair.** Write nothing before step 3 is done.
+
+1. Look at p2 read-only: `mount -t btrfs -o ro,rescue=nologreplay /dev/mmcblk0p2 DIR`, then, on the unmounted partition or with `--force`, `btrfs check --readonly --check-data-csum`. Run it in the background with a log in `/run`.
+2. The backup boot region of exFAT is at sectors 12 to 23 of p1. If it is intact, it gives the layout, and the files can be found by walking the directories from an image. The `entries/*.conf` files are small and can be searched for as text.
+3. Copy the damaged area to the computer and compare the sha256 on both sides. In 512 KiB pieces, compressed, as base64 through the serial shell, 256 MiB took under a minute. The raw second port (`ttyGS1`) lost bytes.
+4. Make a new exFAT of the same size on the computer: `truncate -s 8G n.img; mkfs.exfat -L TB371FC -c 32K n.img` (with `-b 1M` exfatprogs 1.4.5 failed). Only its first 4 MiB are not zero.
+5. Check that p1 starts at sector 2048, has 16777216 sectors and is not mounted. Write the 4 MiB to **p1**, drop the caches, read back and compare.
+6. Mount p1, create `tb371fc-linux/{entries,images,logs}`, put back `entries/fedora.conf`, unmount, and mount again read-only to compare the files.
+
+**Serial shell stuck in a command.** Ctrl-C does not reach it. Disconnecting the USB device from the computer's side starts a new shell, without restarting the tablet: write `0` and then `1` to `/sys/bus/usb/devices/BUS-PORT/authorized`. The first command after that may go unanswered. Avoid the cause: no `grep -r` over a mounted root, because it blocks on FIFOs; use `find -type f` and `timeout`.
+
 ## Unattended hang runs
 
 A hang no longer needs anyone at the tablet:

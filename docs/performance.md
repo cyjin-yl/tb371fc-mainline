@@ -120,10 +120,11 @@ In `settings/perf/`, none installed by the build. Try them one at a time, by han
 |---|---|---|
 | `sysctl.d/60-tb371fc-writeback.conf` | `/etc/sysctl.d/` | `sysctl -p FILE` |
 | `udev/60-tb371fc-dma-fq.rules` | `/etc/udev/rules.d/` | `echo DMA-FQ > /sys/bus/platform/devices/8804000.mmc/iommu_group/type` (back only by reboot) |
-| `sysctl.d/61-tb371fc-rt-clamp.conf` | `/etc/sysctl.d/` | `sysctl -p FILE`; listen for audio dropouts |
 | `tmpfiles.d/60-tb371fc-thp64k.conf` | `/etc/tmpfiles.d/` | `echo always > /sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled` |
 
 The udev rule has not been tried. After a boot with it, `cat` the `type` file: it must say `DMA-FQ`.
+
+The real-time clamp moved to `settings/pacing/`, which belongs with the shell clamp: [frame-pacing.md](frame-pacing.md).
 
 GPU polling can be tried after `gpu-bw`: `echo 20 > /sys/class/devfreq/3d00000.gpu/polling_interval` (default 50 ms, 6 frames at 120 Hz).
 
