@@ -1,0 +1,104 @@
+From fa08afc3e533222e665a4d9977bec4eda811999b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 10:51:14 +0000
+Subject: [PATCH 39/41] arm64: dts: qcom: sm8250-lenovo-tb371fc: describe the
+ USB-C headset path
+
+The tablet has no 3.5 mm jack. The stock devicetree says that the headset
+goes through USB-C (qcom,msm-mbhc-usbc-audio-supported = 1, with a phandle
+to the FSA4480) and that both switch types are "normally closed"
+(qcom,msm-mbhc-hphl-swh and -gnd-swh = 0). Without these facts the codec
+driver reports a headphone and a mic that are not there.
+
+Link the codec to the FSA4480, add the switch types, and announce Audio
+Accessory Mode on the connector. The button and plug thresholds are those
+of the SM8250 MTP; without them all headset buttons count as button 0.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 42 +++++++++++++++++--
+ 1 file changed, 38 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 0fc2381..647d443 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -86,7 +86,11 @@
+ 		constant-charge-voltage-max-microvolt = <4400000>;
+ 	};
+ 
+-	/* WCD9380 headset/mic codec on SoundWire; only the internal mic is used. */
++	/*
++	 * WCD9380 on SoundWire: the internal mic, and headsets on the USB-C
++	 * connector. There is no 3.5 mm jack. The switch types are those of
++	 * the stock devicetree.
++	 */
+ 	wcd938x: audio-codec {
+ 		compatible = "qcom,wcd9380-codec";
+ 		pinctrl-0 = <&wcd938x_reset_state>;
+@@ -100,11 +104,25 @@
+ 		qcom,micbias2-microvolt = <1800000>;
+ 		qcom,micbias3-microvolt = <1800000>;
+ 		qcom,micbias4-microvolt = <1800000>;
++		qcom,hphl-jack-type-normally-closed;
++		qcom,ground-jack-type-normally-closed;
++		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000
++							  500000 500000 500000
++							  500000 500000>;
++		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
++		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
++		mode-switch;
+ 
+ 		vdd-buck-supply = <&vreg_s4a_1p8>;
+ 		vdd-io-supply = <&vreg_s4a_1p8>;
+ 		vdd-mic-bias-supply = <&vreg_bob>;
+ 		vdd-rxtx-supply = <&vreg_s4a_1p8>;
++
++		port {
++			wcd938x_headset: endpoint {
++				remote-endpoint = <&fsa4480_headset>;
++			};
++		};
+ 	};
+ 
+ 	/* Shared HWEN of the two KTZ8866 backlight drivers (one per panel half). */
+@@ -733,9 +751,24 @@
+ 		mode-switch;
+ 		orientation-switch;
+ 
+-		port {
+-			fsa4480_sbu_mux: endpoint {
+-				remote-endpoint = <&pm8150b_typec_sbu_out>;
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			port@0 {
++				reg = <0>;
++
++				fsa4480_sbu_mux: endpoint {
++					remote-endpoint = <&pm8150b_typec_sbu_out>;
++				};
++			};
++
++			port@1 {
++				reg = <1>;
++
++				fsa4480_headset: endpoint {
++					remote-endpoint = <&wcd938x_headset>;
++				};
+ 			};
+ 		};
+ 	};
+@@ -861,6 +894,7 @@
+ 		power-role = "dual";
+ 		data-role = "dual";
+ 		self-powered;
++		accessory-mode-audio;
+ 		vbus-supply = <&pm8150b_vbus>;
+ 
+ 		source-pdos = <PDO_FIXED(5000, 3000,
+-- 
+2.43.0
+

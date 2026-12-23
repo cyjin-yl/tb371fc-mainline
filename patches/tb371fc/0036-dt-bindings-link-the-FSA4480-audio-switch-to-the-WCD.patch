@@ -1,0 +1,76 @@
+From 063d05d50ef6c6cc6b8f066eefc4dd1480162d15 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 11:02:08 +0000
+Subject: [PATCH 36/41] dt-bindings: link the FSA4480 audio switch to the
+ WCD938x codec
+
+An analog USB Type-C headset is connected to the audio codec through an
+analog switch. The codec has to know when that happens. Describe the link:
+port@1 of the FSA4480, and port plus mode-switch of the codec, as for the
+WCD939x. A single port stays valid for the FSA4480.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../devicetree/bindings/sound/qcom,wcd938x.yaml  | 14 ++++++++++++++
+ .../devicetree/bindings/usb/fcs,fsa4480.yaml     | 16 +++++++++++++++-
+ 2 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,wcd938x.yaml b/Documentation/devicetree/bindings/sound/qcom,wcd938x.yaml
+index ab1c628..8783387 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,wcd938x.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,wcd938x.yaml
+@@ -33,6 +33,20 @@ properties:
+     maxItems: 1
+     deprecated: true
+ 
++  mode-switch:
++    description: The codec wants to know about Audio Accessory Mode
++    type: boolean
++
++  port:
++    $ref: /schemas/graph.yaml#/properties/port
++    description:
++      Headset lines, linked to an analog audio switch on a USB Type-C
++      connector. Leave it out for a 3.5 mm jack.
++
++dependencies:
++  port: [ mode-switch ]
++  mode-switch: [ port ]
++
+ required:
+   - compatible
+ 
+diff --git a/Documentation/devicetree/bindings/usb/fcs,fsa4480.yaml b/Documentation/devicetree/bindings/usb/fcs,fsa4480.yaml
+index 89b1fb9..c04fe49 100644
+--- a/Documentation/devicetree/bindings/usb/fcs,fsa4480.yaml
++++ b/Documentation/devicetree/bindings/usb/fcs,fsa4480.yaml
+@@ -69,10 +69,24 @@ properties:
+                   - AUX+ connected to SBU2
+                   - AUX- connected to SBU1
+ 
++  ports:
++    $ref: /schemas/graph.yaml#/properties/ports
++    properties:
++      port@0:
++        $ref: '#/properties/port'
++
++      port@1:
++        $ref: /schemas/graph.yaml#/properties/port
++        description:
++          Headphone, microphone and ground lines, linked to the audio codec
++          that has to know about Audio Accessory Mode.
++
++    required:
++      - port@0
++
+ required:
+   - compatible
+   - reg
+-  - port
+ 
+ allOf:
+   - $ref: usb-switch.yaml#
+-- 
+2.43.0
+

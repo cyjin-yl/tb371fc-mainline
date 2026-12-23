@@ -1,0 +1,227 @@
+From 8732f7d887ab700316c0e260b06ed10c7fa626fd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 10:51:13 +0000
+Subject: [PATCH 38/41] ASoC: codecs: wcd938x: support headsets on a USB Type-C
+ analog switch
+
+The driver always looks for a 3.5 mm jack: it switches the mechanical
+detection on. On a board whose headset lines go to a USB Type-C analog
+switch nothing is connected there, and the result is a headset that is
+always present:
+
+  wcd938x_codec audio-codec: Impedance detect ramp error, c1=3, x1=0x0
+
+The common MBHC code can already handle this case for wcd939x. Use it when
+the graph links the codec to a switch: mechanical detection stays off, and
+the plug and unplug events come from the switch. A headset that is plugged
+in before the sound card exists is reported when the jack is set.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ sound/soc/codecs/Kconfig   |   2 +
+ sound/soc/codecs/wcd938x.c | 108 +++++++++++++++++++++++++++++++++++--
+ 2 files changed, 107 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index b45958d..b2dead1 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -2498,12 +2498,14 @@ config SND_SOC_WCD938X
+ 	depends on SND_SOC_WCD938X_SDW
+ 	tristate
+ 	depends on SOUNDWIRE || !SOUNDWIRE
++	depends on TYPEC || !TYPEC
+ 	select SND_SOC_WCD_CLASSH
+ 	select SND_SOC_WCD_COMMON
+ 	select MULTIPLEXER
+ 
+ config SND_SOC_WCD938X_SDW
+ 	tristate "WCD9380/WCD9385 Codec - SDW"
++	depends on TYPEC || !TYPEC
+ 	select SND_SOC_WCD938X
+ 	select SND_SOC_WCD_MBHC
+ 	select REGMAP_IRQ
+diff --git a/sound/soc/codecs/wcd938x.c b/sound/soc/codecs/wcd938x.c
+index 9a9ea37..cb6d866 100644
+--- a/sound/soc/codecs/wcd938x.c
++++ b/sound/soc/codecs/wcd938x.c
+@@ -13,6 +13,7 @@
+ #include <linux/component.h>
+ #include <sound/tlv.h>
+ #include <linux/of.h>
++#include <linux/of_graph.h>
+ #include <sound/jack.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -21,6 +22,8 @@
+ #include <sound/soc-dapm.h>
+ #include <linux/mux/consumer.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/usb/typec_altmode.h>
++#include <linux/usb/typec_mux.h>
+ 
+ #include "wcd-clsh-v2.h"
+ #include "wcd-common.h"
+@@ -179,6 +182,11 @@ struct wcd938x_priv {
+ 	bool comp2_enable;
+ 	bool ldoh;
+ 	bool mux_setup_done;
++	/* headset lines go through a USB Type-C analog audio switch */
++	bool typec_analog_mux;
++	struct mutex typec_lock;	/* protects the two flags below */
++	bool typec_audio;
++	bool mbhc_started;
+ };
+ 
+ static const char * const wcd938x_supplies[] = {
+@@ -3131,6 +3139,9 @@ static void wcd938x_soc_codec_remove(struct snd_soc_component *component)
+ {
+ 	struct wcd938x_priv *wcd938x = snd_soc_component_get_drvdata(component);
+ 
++	scoped_guard(mutex, &wcd938x->typec_lock)
++		wcd938x->mbhc_started = false;
++
+ 	wcd938x_mbhc_deinit(component);
+ 
+ 	free_irq(wcd938x->aux_pdm_wd_int, wcd938x);
+@@ -3144,11 +3155,34 @@ static int wcd938x_codec_set_jack(struct snd_soc_component *comp,
+ 				  struct snd_soc_jack *jack, void *data)
+ {
+ 	struct wcd938x_priv *wcd = dev_get_drvdata(comp->dev);
++	int ret;
+ 
+-	if (jack)
+-		return wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
+-	else
++	guard(mutex)(&wcd->typec_lock);
++
++	if (!jack) {
++		wcd->mbhc_started = false;
+ 		wcd_mbhc_stop(wcd->wcd_mbhc);
++		return 0;
++	}
++
++	/* Another DAI link may call again; do not undo a plug report */
++	if (wcd->mbhc_started)
++		return 0;
++
++	ret = wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
++	if (ret || !wcd->typec_analog_mux)
++		return ret;
++
++	wcd->mbhc_started = true;
++
++	/* Nothing is reported yet: the next event is an insertion */
++	snd_soc_component_write_field(comp, WCD938X_ANA_MBHC_MECH,
++				      WCD938X_MBHC_MECH_DETECT_TYPE_MASK,
++				      WCD938X_MBHC_MECH_DETECT_TYPE_INS);
++
++	/* The headset may have been there before the sound card */
++	if (wcd->typec_audio)
++		return wcd_mbhc_typec_report_plug(wcd->wcd_mbhc);
+ 
+ 	return 0;
+ }
+@@ -3194,9 +3228,59 @@ static bool wcd938x_swap_gnd_mic(struct snd_soc_component *component)
+ }
+ 
+ 
++/* Called by the analog audio switch, see fsa4480 */
++static int wcd938x_typec_mux_set(struct typec_mux_dev *mux,
++				 struct typec_mux_state *state)
++{
++	struct wcd938x_priv *wcd938x = typec_mux_get_drvdata(mux);
++	bool audio = !state->alt && state->mode == TYPEC_MODE_AUDIO;
++
++	guard(mutex)(&wcd938x->typec_lock);
++
++	if (wcd938x->typec_audio == audio)
++		return 0;
++
++	wcd938x->typec_audio = audio;
++
++	/* wcd938x_codec_set_jack() catches up */
++	if (!wcd938x->mbhc_started)
++		return 0;
++
++	if (audio)
++		return wcd_mbhc_typec_report_plug(wcd938x->wcd_mbhc);
++
++	return wcd_mbhc_typec_report_unplug(wcd938x->wcd_mbhc);
++}
++
++static void wcd938x_typec_mux_unregister(void *data)
++{
++	typec_mux_unregister(data);
++}
++
++static int wcd938x_add_typec(struct wcd938x_priv *wcd938x, struct device *dev)
++{
++	struct typec_mux_desc mux_desc = {
++		.drvdata = wcd938x,
++		.fwnode = dev_fwnode(dev),
++		.set = wcd938x_typec_mux_set,
++	};
++	struct typec_mux_dev *mux;
++
++	if (!wcd938x->typec_analog_mux)
++		return 0;
++
++	mux = typec_mux_register(dev, &mux_desc);
++	if (IS_ERR(mux))
++		return dev_err_probe(dev, PTR_ERR(mux),
++				     "failed to register typec mux\n");
++
++	return devm_add_action_or_reset(dev, wcd938x_typec_mux_unregister, mux);
++}
++
+ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device *dev)
+ {
+ 	struct wcd_mbhc_config *cfg = &wcd938x->mbhc_cfg;
++	struct device_node *np;
+ 	int ret;
+ 
+ 	wcd938x->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+@@ -3246,6 +3330,19 @@ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device
+ 
+ 	wcd_dt_parse_mbhc_data(dev, cfg);
+ 
++	/*
++	 * A graph link means that the headset lines go to an analog audio
++	 * switch on the Type-C connector. It reports the plug, and it also
++	 * finds out which of the two contacts is ground and which is the mic.
++	 */
++	np = of_graph_get_remote_node(dev->of_node, 0, 0);
++	if (np) {
++		of_node_put(np);
++		wcd938x->typec_analog_mux = true;
++		cfg->typec_analog_mux = true;
++		cfg->swap_gnd_mic = NULL;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -3483,6 +3580,7 @@ static int wcd938x_probe(struct platform_device *pdev)
+ 
+ 	dev_set_drvdata(dev, wcd938x);
+ 	mutex_init(&wcd938x->micb_lock);
++	mutex_init(&wcd938x->typec_lock);
+ 	wcd938x->common.dev = dev;
+ 	wcd938x->common.max_bias = 4;
+ 
+@@ -3490,6 +3588,10 @@ static int wcd938x_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = wcd938x_add_typec(wcd938x, dev);
++	if (ret)
++		return ret;
++
+ 	ret = wcd938x_add_slave_components(wcd938x, dev, &match);
+ 	if (ret)
+ 		return ret;
+-- 
+2.43.0
+

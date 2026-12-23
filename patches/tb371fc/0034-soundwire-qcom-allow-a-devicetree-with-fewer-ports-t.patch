@@ -1,0 +1,66 @@
+From 4f8872d844eac4874cf2c5d8f2a742f7163f6477 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 10:51:12 +0000
+Subject: [PATCH 34/41] soundwire: qcom: allow a devicetree with fewer ports
+ than the controller
+
+SM8250 logs at every boot
+
+  qcom-soundwire 3230000.soundwire: din-ports (5) mismatch with controller (6)
+  qcom-soundwire 3230000.soundwire: dout-ports (0) mismatch with controller (1)
+
+and the same with the directions swapped for 3210000. The controller
+reports the ports it was built with. The devicetree has settings for the
+five ports that are used, as the vendor devicetree has
+(qcom,swr-num-ports = 5).
+
+Raising the counts in sm8250.dtsi, as was done for SM8650, does not work
+here: the DAIs are numbered with the output ports first, so <&swr2 0>, the
+capture DAI of all SM8250 boards, would become a playback DAI.
+
+The driver already works with the smaller number. Complain only if the
+devicetree has more ports than the controller.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/soundwire/qcom.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index c5e48e8..593df57 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1441,10 +1441,16 @@ static int qcom_swrm_get_port_config(struct qcom_swrm_ctrl *ctrl)
+ 	ctrl->num_dout_ports = FIELD_GET(SWRM_COMP_PARAMS_DOUT_PORTS_MASK, val);
+ 	ctrl->num_din_ports = FIELD_GET(SWRM_COMP_PARAMS_DIN_PORTS_MASK, val);
+ 
++	/*
++	 * The controller reports the ports it was built with. Not all of them
++	 * have to be wired to the codec macros: on SM8250 it reports one port
++	 * more per direction than there are port settings for. A devicetree
++	 * that describes fewer ports is fine, one that describes more is not.
++	 */
+ 	ret = of_property_read_u32(np, "qcom,din-ports", &val);
+ 	if (!ret) { /* only if present */
+-		if (val != ctrl->num_din_ports) {
+-			dev_err(ctrl->dev, "din-ports (%d) mismatch with controller (%d)",
++		if (val > ctrl->num_din_ports) {
++			dev_err(ctrl->dev, "din-ports (%d) exceeds controller (%d)\n",
+ 				val, ctrl->num_din_ports);
+ 		}
+ 
+@@ -1453,8 +1459,8 @@ static int qcom_swrm_get_port_config(struct qcom_swrm_ctrl *ctrl)
+ 
+ 	ret = of_property_read_u32(np, "qcom,dout-ports", &val);
+ 	if (!ret) { /* only if present */
+-		if (val != ctrl->num_dout_ports) {
+-			dev_err(ctrl->dev, "dout-ports (%d) mismatch with controller (%d)",
++		if (val > ctrl->num_dout_ports) {
++			dev_err(ctrl->dev, "dout-ports (%d) exceeds controller (%d)\n",
+ 				val, ctrl->num_dout_ports);
+ 		}
+ 
+-- 
+2.43.0
+

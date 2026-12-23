@@ -1,0 +1,90 @@
+From 94fa1befb7e8af8965efde468cc9a452329a8e3f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 10:51:15 +0000
+Subject: [PATCH 41/41] arm64: dts: qcom: sm8250-lenovo-tb371fc: clean up sound
+ properties
+
+- The first front end had a capture side that no back end can feed. Sound
+  servers open every PCM they find, which gives "no backend DAIs enabled
+  for MultiMedia1". Make it playback only; capture is MultiMedia2.
+- Set the VA macro DMIC rate, 600 kHz as in the stock devicetree
+  ("qcom,dmic-sample-rate dt entry missing").
+- Shorten the amplifier prefixes. The control names come from the profile
+  names in the tuning container, and "Primary Left TFA voice_nonRotation
+  Playback Volume" was cut to "... Playback", so that sound tools no longer
+  see a playback volume.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 5279891..daec795 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -691,6 +691,8 @@
+ 	/*
+ 	 * Four TFA9894 N1A1 smart amplifiers share primary TDM. The tuning
+ 	 * container is the device's own, loaded from its firmware partition.
++	 * The names are short because ALSA cuts control names at 43 characters:
++	 * "Pri L TFA voice_nonRotation Playback Volume".
+ 	 */
+ 	tfa9894_pri_l: amplifier@34 {
+ 		compatible = "nxp,tfa9894";
+@@ -700,7 +702,7 @@
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 115 GPIO_ACTIVE_HIGH>;
+ 		reset-polarity = <1>;
+-		sound-name-prefix = "Primary Left";
++		sound-name-prefix = "Pri L";
+ 		status = "okay";
+ 	};
+ 
+@@ -712,7 +714,7 @@
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 117 GPIO_ACTIVE_HIGH>;
+ 		reset-polarity = <1>;
+-		sound-name-prefix = "Secondary Right";
++		sound-name-prefix = "Sec R";
+ 		status = "okay";
+ 	};
+ 
+@@ -724,7 +726,7 @@
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 118 GPIO_ACTIVE_HIGH>;
+ 		reset-polarity = <1>;
+-		sound-name-prefix = "Secondary Left";
++		sound-name-prefix = "Sec L";
+ 		status = "okay";
+ 	};
+ 
+@@ -736,7 +738,7 @@
+ 		#sound-dai-cells = <1>;
+ 		reset-gpios = <&tlmm 116 GPIO_ACTIVE_HIGH>;
+ 		reset-polarity = <1>;
+-		sound-name-prefix = "Primary Right";
++		sound-name-prefix = "Pri R";
+ 		status = "okay";
+ 	};
+ };
+@@ -1294,6 +1296,7 @@
+ &q6asmdai {
+ 	dai@0 {
+ 		reg = <0>;
++		direction = <Q6ASM_DAI_RX>;
+ 	};
+ 
+ 	dai@1 {
+@@ -1311,6 +1314,7 @@
+ };
+ 
+ &vamacro {
++	qcom,dmic-sample-rate = <600000>;
+ 	status = "okay";
+ };
+ 
+-- 
+2.43.0
+

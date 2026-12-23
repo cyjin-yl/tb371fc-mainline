@@ -1,0 +1,129 @@
+From edab72bbb37479411308e8b974510bcd7fbddde9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 10:51:13 +0000
+Subject: [PATCH 37/41] usb: typec: fsa4480: tell the audio codec about Audio
+ Accessory Mode
+
+The switch connects the headset lines to the audio codec in Audio Accessory
+Mode, but nothing tells the codec, which has to detect the kind of headset.
+
+Let the graph link the switch to the codec (port@1). The codec registers a
+typec mux, as wcd939x does. It is not linked to the connector itself: the
+Type-C port waits for every mux in its graph, and charging and USB must not
+wait for the sound card. The switch looks the codec up when the mode
+changes, and tries again while the codec driver is not there yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/usb/typec/mux/fsa4480.c | 52 +++++++++++++++++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+
+diff --git a/drivers/usb/typec/mux/fsa4480.c b/drivers/usb/typec/mux/fsa4480.c
+index e05ab3c..ae29dfc 100644
+--- a/drivers/usb/typec/mux/fsa4480.c
++++ b/drivers/usb/typec/mux/fsa4480.c
+@@ -13,6 +13,7 @@
+ #include <linux/usb/typec_dp.h>
+ #include <linux/usb/typec_mux.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
+ 
+ #define FSA4480_DEVICE_ID	0x00
+  #define FSA4480_DEVICE_ID_VENDOR_ID	GENMASK(7, 6)
+@@ -49,6 +50,8 @@
+ 
+ #define FSA4480_ENABLE_AUTO_JACK_DETECT	BIT(0)
+ 
++#define FSA4480_CODEC_RETRY_MS	1000
++
+ struct fsa4480 {
+ 	struct i2c_client *client;
+ 
+@@ -66,6 +69,10 @@ struct fsa4480 {
+ 
+ 	u8 cur_enable;
+ 	bool swap_sbu_lanes;
++
++	/* tells the audio codec about Audio Accessory Mode */
++	struct delayed_work codec_work;
++	bool codec_audio;	/* only used by codec_work */
+ };
+ 
+ static const struct regmap_config fsa4480_regmap_config = {
+@@ -139,6 +146,47 @@ static int fsa4480_set(struct fsa4480 *fsa)
+ 	return 0;
+ }
+ 
++/*
++ * Pass Audio Accessory Mode on to the audio codec behind the switch, if one is
++ * linked in the graph. The codec registers a typec mux, but it is looked up
++ * only when a headset is there: the Type-C port, and with it charging and USB,
++ * must not wait for the sound card.
++ */
++static void fsa4480_codec_work(struct work_struct *work)
++{
++	struct fsa4480 *fsa = container_of(to_delayed_work(work),
++					   struct fsa4480, codec_work);
++	struct typec_mux_state state = { };
++	struct typec_mux *codec;
++	bool audio;
++	int ret;
++
++	mutex_lock(&fsa->lock);
++	audio = !fsa->svid && fsa->mode == TYPEC_MODE_AUDIO;
++	mutex_unlock(&fsa->lock);
++
++	if (audio == fsa->codec_audio)
++		return;
++
++	codec = typec_mux_get(&fsa->client->dev);
++	if (!codec)
++		return;
++
++	if (IS_ERR(codec)) {
++		ret = PTR_ERR(codec);
++	} else {
++		state.mode = audio ? TYPEC_MODE_AUDIO : TYPEC_STATE_USB;
++		ret = typec_mux_set(codec, &state);
++		typec_mux_put(codec);
++	}
++
++	if (!ret)
++		fsa->codec_audio = audio;
++	else	/* the codec driver may still be loading */
++		schedule_delayed_work(&fsa->codec_work,
++				      msecs_to_jiffies(FSA4480_CODEC_RETRY_MS));
++}
++
+ static int fsa4480_switch_set(struct typec_switch_dev *sw,
+ 			      enum typec_orientation orientation)
+ {
+@@ -174,6 +222,8 @@ static int fsa4480_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *st
+ 			fsa->svid = 0; // No SVID
+ 
+ 		ret = fsa4480_set(fsa);
++
++		mod_delayed_work(system_percpu_wq, &fsa->codec_work, 0);
+ 	}
+ 
+ 	mutex_unlock(&fsa->lock);
+@@ -258,6 +308,7 @@ static int fsa4480_probe(struct i2c_client *client)
+ 
+ 	fsa->client = client;
+ 	mutex_init(&fsa->lock);
++	INIT_DELAYED_WORK(&fsa->codec_work, fsa4480_codec_work);
+ 
+ 	ret = fsa4480_parse_data_lanes_mapping(fsa);
+ 	if (ret)
+@@ -326,6 +377,7 @@ static void fsa4480_remove(struct i2c_client *client)
+ 
+ 	typec_mux_unregister(fsa->mux);
+ 	typec_switch_unregister(fsa->sw);
++	cancel_delayed_work_sync(&fsa->codec_work);
+ }
+ 
+ static const struct i2c_device_id fsa4480_table[] = {
+-- 
+2.43.0
+

@@ -1,0 +1,59 @@
+From 71c908ca8adbd7b7ab94d58e052d53e2a51b6e14 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 10:51:12 +0000
+Subject: [PATCH 35/41] soundwire: qcom: do not enable the read-enable/valid
+ mismatch interrupt
+
+SM8250 logs once per boot
+
+  qcom-soundwire 3230000.soundwire: qcom_swrm_irq_handler: SWR read enable
+  valid mismatch
+
+The handler has nothing to repair: it prints and turns the interrupt off
+until the next reset. The vendor driver for this controller does not enable
+it in the first place (SWRM_INTERRUPT_STATUS_MASK is 0x1FDFD, without bit
+9). Do the same on controllers before v2.0. The command errors, FIFO
+errors, bus clash and port collision interrupts stay enabled.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/soundwire/qcom.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 593df57..a52ba6a 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -892,10 +892,18 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
+ 	ctrl->reg_write(ctrl, SWRM_ENUMERATOR_CFG_ADDR, 1);
+ 
+ 	ctrl->intr_mask = SWRM_INTERRUPT_STATUS_RMSK;
++	/*
++	 * READ_EN_RD_VALID_MISMATCH reports the data port handshake, not a
++	 * failed command, and it fires when a stream starts. There is nothing
++	 * to recover from: do not enable it, as the vendor driver does.
++	 */
++	if (ctrl->version < SWRM_VERSION_2_0_0)
++		ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_READ_EN_RD_VALID_MISMATCH;
++
+ 	/* Mask soundwire interrupts */
+ 	if (ctrl->version < SWRM_VERSION_2_0_0)
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
+-				SWRM_INTERRUPT_STATUS_RMSK);
++				ctrl->intr_mask);
+ 
+ 	/* Configure No pings */
+ 	ctrl->reg_read(ctrl, SWRM_MCP_CFG_ADDR, &val);
+@@ -937,7 +945,7 @@ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
+ 	/* enable CPU IRQs */
+ 	if (ctrl->mmio) {
+ 		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+-				SWRM_INTERRUPT_STATUS_RMSK);
++				ctrl->intr_mask);
+ 	}
+ 
+ 	/* Set IRQ to PULSE */
+-- 
+2.43.0
+
