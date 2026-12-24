@@ -112,6 +112,7 @@ Until 2026-12-24 the import was one patch of 45,000 lines, `0001`. It is now `00
 - **Numbers from `0002` on did not change.** Commits, documents and logs name patches by these numbers.
 - **`0003` is not folded into 17,** and `0043` not into 09, so the split changes no code. For a bisect on the tablet this means: there is no board before `0002`, and the panel needs `0003` and `0004`.
 - **Checked:** `git am` of `patches/tb371fc`, `patches/mainline-7.3` and `patches/npu` on v7.3.10 gives the same tree with the old and the new files (`600b7c7f75df`).
+- **Built after every patch** (2026-12-24, `Image` and all modules, the configuration of the tablet): all 23 steps build. 22 of them without a compiler warning; `0001-13` has 40, all in the imported TFA98xx driver (18 missing prototypes and 10 enum conversions among them), the same code as before the split. Only the state after the whole series has run on the tablet.
 
 ## Static checks before the build
 
