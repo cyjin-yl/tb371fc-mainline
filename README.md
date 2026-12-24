@@ -88,7 +88,7 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 | Stability | The memory-load freeze of 7.3.4 to 7.3.9 is gone; five kernel warnings per boot |
 | Pen charging | Driver runs; needs a recheck on the current image |
 | USB 3, USB host, DisplayPort | Enabled. USB 3 links at high speed only; the other two are untested |
-| Fingerprint reader | Not switched on for login yet. `fprintd` finds the reader through our `libfprint` driver, and everything that needs no finger is tested. Enrolling and recognising a finger are proven only with a test tool: [state](docs/fingerprint.md#desktop) |
+| Fingerprint reader | Works with `fprintd` through our `libfprint` driver, without vendor code in user space: the enrolled finger is recognised, another one refused. Switched on for login and lock screen, not yet tried there: [state](docs/fingerprint.md#desktop) |
 
 ## Licence
 

@@ -83,7 +83,7 @@ Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`f
 | Same finger, new session | Recognised, with the number from the enrolment |
 | Another finger, new session (the user's test) | Refused 5 times out of 5; then the enrolled finger was recognised at the first touch |
 
-Not tested yet: after a restart of the tablet, and how often the enrolled finger is refused.
+After a restart of the tablet the finger is still recognised. How often it is refused is not measured.
 
 Two mistakes of our tools cost one round each. `files.h` refused names with a minus sign, and the finger's number in a name can be negative (error 1035, `GF_ERROR_WRITE_SECURE_OBJECT_FAILED`, on the last sample). And `real.py` was not told to let command 1012 through.
 
@@ -114,10 +114,13 @@ Question: word 0 is the command, then 256 bytes of path, offset at 0x104, length
 
 A driver for `libfprint` and what belongs to it are in [`userspace/libfprint-tb371fc/`](../userspace/libfprint-tb371fc/). It speaks the protocol itself: no vendor library runs. For `libfprint` this is a reader with storage of its own that matches by itself; a record of `fprintd` holds only the number that the program gave the finger.
 
-**No finger has touched the sensor through this driver yet.** State of 2026-12-24, on the tablet:
+State of 2026-12-24, on the tablet:
 
 | Test | Result |
 |---|---|
+| **Real sensor, with a finger** (image `hap4`) | |
+| `fprintd-verify` with the finger that the stock library had enrolled | first touch `verify-no-match`, second `verify-match` |
+| Another finger | `verify-no-match` |
 | **Real sensor, no finger** | |
 | `fprintd` finds the reader, inside the sandbox of its unit | works |
 | 20 sessions through `fprintd`: 10 times start and cancel enrolling, 10 times comparing | 20 good, no error |
@@ -130,17 +133,16 @@ A driver for `libfprint` and what belongs to it are in [`userspace/libfprint-tb3
 
 The simulation answers as we understand the program, so it shows only that our side is consistent.
 
-**Not tested, because it needs a finger:**
+**Not tested:**
 
-- Enrolling and recognising through this driver. The commands are those of the stock library, with which both worked.
-- Where the number of the recognised finger is in the answer. The recordings with a finger hold only its first 192 bytes. The driver looks for the numbers that the program lists. If it finds none or two, the result is an error, never a match.
-- Whether the whole answer of 1016 goes back unchanged for the image. This is seen for the first 192 bytes only.
+- Enrolling through this driver with a finger, and whether the whole answer of 1016 goes back unchanged for the image. This is seen for the first 192 bytes only.
 - Recognition without the parameters of 1111.
+- How often the right finger is refused and a wrong one accepted. Three touches say nothing about that.
 - Suspend while the reader waits, and GNOME's own dialogs.
 
 ### To switch it on
 
-Nothing of this was done: login works as before.
+Done on this tablet on 2026-12-24. Unlocking on the lock screen and the login screen has not been tried yet.
 
 1. **Kernel with patch 0077.** Image `hap3` has 0076. There the program fails after about 15 starts of the sensor, until the module is loaded again.
 2. **Take over the enrolled finger** instead of enrolling again. `fprintd` wants a name for it, and only its owner knows which one it is:
@@ -150,7 +152,18 @@ Nothing of this was done: login works as before.
    sudo tb371fc-fp-adopt USER right-index-finger   # or left-thumb, right-middle-finger, ...
    ```
 3. **Try it:** `fprintd-verify`, first with this finger, then with another one.
-4. **Login and `sudo`:** `sudo authselect enable-feature with-fingerprint`, and for the login screen the setting `org.gnome.login-screen enable-fingerprint-authentication`, which is off on this tablet.
+4. **Login, lock screen and `sudo`:** the password goes on working beside the finger.
+
+   ```sh
+   sudo authselect enable-feature with-fingerprint
+   printf '%s\n' '[org/gnome/login-screen]' 'enable-fingerprint-authentication=true' |
+       sudo tee /etc/dconf/db/local.d/50-tb371fc-fingerprint
+   sudo dconf update
+   ```
+
+   The setting is off by default in Fedora 45. In `local.d` it holds for the login screen and for the user's lock screen.
+
+To switch it off: `sudo authselect disable-feature with-fingerprint`, remove the file, `sudo dconf update`.
 
 ### The program loses memory
 
@@ -164,7 +177,7 @@ No, as far as we can see. The stock library keeps its files below `/data`, which
 
 ## Plan
 
-1. With a finger: the list under [Desktop](#desktop), then switch it on.
+1. Try the lock screen and the login screen, then the rest of the list under [Desktop](#desktop).
 2. **Test after a restart,** and count false refusals.
 3. The kernel driver goes on refusing RPMB. No Android container (the user's decision, 2026-12-24: too heavy).
 

@@ -26,7 +26,7 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 
 ## Open, in this order
 
-1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed and `fprintd` finds the reader. No finger has touched it through this driver yet; with the stock library enrolling and recognising worked. The enrolment is taken over (`tb371fc-fp-adopt`, left index finger; `fprintd-list` shows it). Next, when the user has time: `fprintd-verify` with that finger and with another one, and only then switch on the login. Protocol and plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed. With the enrolled finger `fprintd-verify` gave no match, then a match; another finger gave no match. The login by finger is switched on (`authselect`, `/etc/dconf/db/local.d/50-tb371fc-fingerprint`; the old state is in `~/tb-update/authselect-before-fp`). Next: try the lock screen, count refusals, enrol through GNOME. Protocol and plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
