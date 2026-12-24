@@ -329,29 +329,81 @@ def planar(l, shape, ch, values, rng):
     wb = bytes(raw[(k * d + i) * o + j] if j < o else zw & 255 for a in range(G) for i in range(d) for k in range(K) for j in range(16 * a, 16 * a + 16))
     x.consts = bias_ints(l, scale(rng), scale(wr), values, o, T), wb
     x.shape, x.range, x.choice, x.bytes = (oh, ow, o, ow), outr, c, ny * yt * ox * G * 32
-    # second layer; xo: columns of its result in memory
-    xo = c.get('ow') or ow
-    y2 = c.get('yt2') or min(oh, 1024 // (2 * xo)); n2 = up(oh, y2); h2 = n2 * y2; part = 2 * xo * y2
-    nin = c.get('nin2') or min(16, 2048 // part); nout = c.get('nout2') or min(16, 1024 // (xo * y2))
-    e1, e2, mul = requant(s16, 1, outr)
-    J = level(0, 0, h2, 1, T, 1, 2, ctl=0x80040000, s0=2 * xo, p0=hl(2 * xo * h2 % 2048, 2 * xo * h2 % 2048))
-    J += level(0, 1, 1, 1, 2, xo, 9, tot=(2 if oh == 1 else 1) * part - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2, p0=hl(1, 2 * xo), p1=2 << 4, p2=0x80)
-    if oh == 1: again(J, part)
-    J += level(3, 0, T, 1, 1, 1, 2, s0=xo * h2 % 1024, s1=1)
-    J += level(3, 1, 2, xo, h2, 1, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s1=33, p0=hl(xo, 1), p1=xo * h2 % 1024 << 4, p2=0x80)
+    x.wide = (ox * G, s16, z16)
+    if c.get('wide'): return x          # the next operation reads the 16 bit values itself
+    c2 = dict(ow=c.get('ow') or ow, nx=c.get('nx2')); c2['yt'] = c.get('yt2') or min(oh, 1024 // (2 * c2['ow'] // (c2['nx'] or 1)))
+    y = wide_pool({'op': 'maxpool', 'k': [1, 1], 'stride': [1, 1]}, x, c2); y.choice = c
+    return [x, y]
+
+def load_wide(kind, x, W, Y, pads, nin, z, nx, step):
+    """Input block for 16 bit values: a column has two slots, 16 channels in each; row: slots in memory of one row"""
+    row, T = x.wide[0], up(x.shape[2], 32); G = 2 * T; top, bottom, left, right = pads
+    b = [0] * (35 if T == 1 else 32); b[2] = kind; b[7] = NONE; b[15] = row; b[16] = pair(1); b[17] = G; b[18] = T - 1
+    b[19] = pair(W - 1); b[21] = pair(Y - 1); b[26] = right | left << 6 | bottom << 12 | top << 20; b[29] = nin - 1; b[31] = z & 0xffff
+    if nx > 1: b[11] = step * G; b[12] = (step - left) * G; b[20] = nx - 1
+    if T > 1: b[9] = b[10] = 2
+    else:
+        b[32] = b[33] = row; b[34] = pair(2 * W - 1)
+        if left or right: b += [pair(max(2 * left - 1, 0)), pair(max(2 * right - 1, 0))]
+    b[0] = 4 * len(b); return b
+
+def split_wide(bi, bo, row, Y, my, ny, top):
+    if my > 1: bi[13] = Y * row; bi[14] = (Y - top) * row; bi[22] = my - 1
+    bo[16] = ny - 1
+
+def wide_pool(l, x, ch):
+    """Max pooling of the 16 bit values that planar() leaves; the result has 8 bits. With a 1x1 window it only packs"""
+    outr = x.range; row, s16, z16 = x.wide
+    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, x.shape[:3], ch)
+    T = up(d, 32); K = kh * kw; yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 2)
+    P, oh2, part = my * Y * W * 2, ny * yt, ow * yt; nin, nout = min(16, 2048 // (Y * W * 2)), min(16, 1024 // part)
+    first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); e1, e2, mul = requant(s16, 1, outr)
+    J = level(0, 0, oh2, nx, T, 1, 2, ctl=0x80040000, s0=2 * sh * W, p0=hl(P * nx % 2048, P % 2048))
+    J += level(0, 1, kw, kh, 2, ow, 9, tot=2 * ow * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2, p0=hl(1, 2 * W), p1=2 * sw << 4, p2=0x80)
+    if first: again(J, 2 * part * K)
+    J += level(3, 0, T, 1, 1, 1, 2, s0=ow * oh2 * nx % 1024, s1=1)
+    J += level(3, 1, 2, ow, oh2, nx, 25, tot=2 * part - 1, ctl=0x40100000 | nout - 1 << 24, s1=33, p0=hl(ow, 1), p1=ow * oh2 % 1024 << 4, p2=0x80)
     J += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x10c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x104420ff, 0x27040008),
           (0x50021, 0xfffaff80, 0x80ff, 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000), (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
-          ((-z16 & 0xffff) << 16 | 0x1001, zo << 18 & NONE | (z16 > 0), 0x80000 | mul << 3, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
-    b = [0] * (35 if T == 1 else 32); b[0] = 4 * len(b); b[2] = 0x813a601 if T == 1 else 0x3a601; b[7] = NONE; b[15] = ox * G; b[16] = pair(1); b[17] = G; b[18] = T - 1
-    b[19] = pair(xo - 1); b[21] = pair(y2 - 1); b[22] = n2 - 1; b[26] = h2 - oh << 12 | xo - ow; b[29] = nin - 1
-    if n2 > 1: b[13] = b[14] = y2 * ox * G
-    if T > 1: b[9] = b[10] = 2
-    else: b[32] = b[33] = 2 * ox; b[34] = pair(2 * xo - 1)
-    if T == 1 and xo > ow: b += [0, pair(2 * (xo - ow) - 1)]; b[0] += 8
-    bo = store(0xa601, xo, y2, T, 1, xo * y2, 0x20000000, nout); bo[12] = T - 1; bo[16] = n2 - 1
-    y = Layer(); y.code = J; y.blocks = [(1, b, 'in'), (5, bo, 'out')]; y.cmds = START + [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
-    y.consts, y.shape, y.range, y.choice = None, (oh, ow, o, xo), outr, c
-    return [x, y]
+          ((-z16 & 0xffff) << 16 | 0x1001, zero(outr) << 18 & NONE | (z16 > 0), 0x80000 | mul << 3, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
+    y = Layer(); y.code = J; bo = store(0xa601, ow, yt, T, 1, part, 0x20000000, nout, nx); bo[12] = T - 1
+    bi = load_wide(0x813a601 if T == 1 else 0x3a601, x, W, Y, pads, nin, 0, nx, ow * sw); split_wide(bi, bo, row, Y, my, ny, pads[0])
+    y.blocks = [(1, bi, 'in'), (5, bo, 'out')]; y.cmds = START + [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
+    y.consts, y.shape, y.range, y.choice = None, (oh, need(l, x.shape[:3]), d, ow * nx), outr, ch
+    return y
+
+def wide_dwconv(l, x, ch, values):
+    """Depthwise convolution of the 16 bit values that planar() leaves"""
+    rng = x.range; row, s16, z16 = x.wide
+    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, x.shape[:3], ch); D = up(d, 32); K = kh * kw
+    two = ow % 2 == 0 and sw == 1; e = 2 if two else 1; X = ow // e
+    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 2); P, oh2, part = my * Y * W * 2, ny * yt, ow * yt
+    nin, nw = min(16, 2048 // (Y * W * 2)), min(8, 2048 // (K * 2)); first = yt <= kh if ny == 1 else sh < kh; late = kh if ny == 1 else (kh - 1) // sh
+    nout = ch.get('nout') or next(v for v in (8, 4, 2, 1) if D * ny * nx % v == 0 and v * part <= 1024)
+    I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W * 2, p0=hl(P * nx % 2048, P % 2048))
+    I += level(0, 1, kw, kh, 1, X, 9, tot=X * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2, p0=hl(2, W * 2), p1=2 * e * sw << 4, p2=0x80)
+    if first: again(I, X * yt * K)
+    I += level(1, 0, oh2, nx, D, 1, 2, p0=K * 2 << 20)
+    I += level(1, 1, kw, kh, 1, X, 9, tot=X * oh2 * nx * K - 1, ctl=0x40400000 | nw - 1 << 24, s0=2, p0=hl(2, kw * 2), p2=0x80)
+    I += level(2, 0, 1, X * nx, oh2, D, 0, s0=4, s1=1, p1=4 << 4)
+    I += level(3, 0, D * ny * nx // nout, 1, 1, 1, 2, tag=D, s1=1)
+    I += level(3, 1, 1, X, yt, nout, 25, tag=D, tot=X * yt - 1, ctl=0x40000000 | nout - 1 << 24, s0=1, s1=1, p0=hl(ow, e), p1=part << 4, p2=0x80)
+    wr, outr = l.get('w_range', [-1, 1]), l.get('out_range', [-4, 4]); zw, zo = zero(wr), zero(outr); e1, e2, mul = requant(s16, scale(wr), outr)
+    I += [(0x7a1, 0xffffff80, 0x10a4ff if two else 0x1054ff, 0x24000000), (0x7a1, 0xffffff80, 0x10d4ff if two else 0x1054ff, 0x25000000),
+          (0x28021, 0xfffd7f80, 0xe0ff if two else 0xa0ff, 0x26000000), (0x28021, 0xfffd7f80, 0x14618ff if two else 0x94618ff, 0x27000008), (0x28061, 0xfffd7f80, 0xc610ff if two else 0x8c610ff, 0x27040008),
+          (0x50021, 0xfffaff80, 0x3080ff if two else 0x1080ff, 0x28000000), (0x51000000, 0x70000 | (e1 if two else e1 + 4) << 10 | e2 << 5, 0, 0x28200000),
+          (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
+          ((-z16 & 0xffff) << 16 | 0x1111, (zo << 18 | -2 * zw & 0x3ffff | (z16 > 0)) & NONE, 0x80000 | mul << 3, 0x2b000000), (0xf if two else NONE, 0, 0, 0x2b080000)] + END
+    y = Layer(); y.code = I; bw = load_const(0x8a601, K, nw); bw[15] = bw[17] = K * D; bw[18] = D - 1
+    bo = store(0xa609, ow, yt, D, 1, part, 0x20000000 | D << 7, nout, nx); bo[12] = D - 1
+    bi = load_wide(0x813a641 if D == 1 else 0x3a641, x, W, Y, pads, nin, z16, nx, ow * sw); split_wide(bi, bo, row, Y, my, ny, pads[0])
+    y.blocks = [(1, bi, 'in'), (0, bw, 'weights'), (2, load_const(0x38401, 4 * D), 'bias'), (5, bo, 'out')]
+    y.cmds = START + [BLK(1), BLK(0), BLK(2), BLK(5), 0x70409, CAL, 0x10404, 0x20408, 0x100404, 0x10408, 0x408, 0x50408, 0x402, 0x80404, 0x40404] + TAIL
+    raw = values(l.get('weights', 'random:5'), K * d)
+    out = bytes(raw[k * d + c] if c < d else zw & 255 for a in range(D) for k in range(K) for c in range(32 * a, 32 * a + 32))
+    y.consts = bias_ints(l, s16, scale(wr), values, d, D), out
+    y.shape, y.range, y.choice = (oh, need(l, x.shape[:3]), d, ow * nx), outr, ch
+    return y
 
 def dwconv(l, shape, rng, ch, values):
     ch = columns(l, shape, ch)
@@ -523,6 +575,7 @@ def tensor_bytes(x):
 
 class Tensor:
     """at: 'in0', 'in1' .. or 'inter'; home: None or (tensor that holds it, offset in bytes, depth groups of the holder)"""
+    layer = None
     def __init__(self, shape, rng, at='inter'): self.shape, self.range, self.at, self.home, self.size = tuple(shape), rng, at, None, 0
     def place(self): return (self.home[0], self.home[1]) if self.home else (self, 0)
 
@@ -590,9 +643,12 @@ def network(spec, choices=None, values=None, order=None, inter=None):
                     x = copy_layer(J, c); out = Tensor(x.shape, x.range); steps.append((x, [J], out))
             continue
         if n + i in wide: l = {**l, 'out_range': wide[n + i]}
-        x = OPS[l['op']](l, src[0].shape, src[0].range, c, values); x = x if isinstance(x, list) else [x]
+        w = src[0].layer        # 16 bit values
+        if w and l['op'] not in ('maxpool', 'dwconv'): raise Unsupported('16 bit values')
+        x = wide_pool(l, w, c) if w and l['op'] == 'maxpool' else wide_dwconv(l, w, c, values) if w else OPS[l['op']](l, src[0].shape, src[0].range, c, values); x = x if isinstance(x, list) else [x]
         for y in x:
             out = Tensor(y.shape, y.range); out.size = tensor_bytes(y); steps.append((y, src[:1], out)); src = [out]
+        if c.get('wide'): out.layer = y
         T.append(out)
     L = [s[0] for s in steps]; steps[-1][2].at = 'out'; mids = []; top = 0
     for x, src, out in steps:                   # place the intermediate tensors in the order in which they are written

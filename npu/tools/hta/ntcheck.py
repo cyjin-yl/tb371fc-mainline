@@ -40,7 +40,7 @@ def decisions(spec, net):
     layers, recs = parse(net); ch = []; ni = len(spec['inputs'])
     place = {a: (j, v) for j, r in enumerate(recs) for a, v in r}         # block address -> (record, value)
     spot = lambda i, c: place[layers[i][2][c] + 16]
-    where = {}; mine = []; k = 0; T = [None] * ni        # T: where the tensors are (None: network input)
+    wide = {}; mine = []; k = 0; T = [None] * ni        # T: where the tensors are (None: network input)
     pooled = lambda i, o: dict(ow=o[11], nx=o[14] + 1, nout=o[19] + 1, yt=(o[15] & 0xffff) + 1)
     for j, l in enumerate(spec['layers']):               # one layer of the file for each operation, or more
         src = l.get('from', [len(T) - 1 if j else 0])
@@ -66,17 +66,16 @@ def decisions(spec, net):
             if k > len(layers): raise nf.Unsupported('operations became one layer')
             continue
         if k >= len(layers): raise nf.Unsupported('operations became one layer')
-        two = l['op'] == 'conv' and k + 1 < len(layers) and layers[k][0] == 33
-        ch.append(None); mine.append((j, l, k, two)); k += 1 + two; T.append(spot(k - 1, 5))
-    if k != len(layers) and not (layers[0][0] == 33 and layers[1][0] == 33): raise nf.Unsupported('one operation became several layers')
+        few = l['op'] == 'conv' and layers[k][0] == 33         # its results have 16 bits; is the next layer the one that packs?
+        two = few and k + 1 < len(layers) and layers[k + 1][0] == 22 and all(layers[k + 1][1][1][i] == layers[k + 1][1][5][j2] for i, j2 in ((19, 10), (21, 15)))
+        ch.append(None); mine.append((j, l, k, few)); k += 1 + two; wide[j] = few and not two; T.append(spot(k - 1, 5))
+    if k != len(layers): raise nf.Unsupported('one operation became several layers')
     for _, l, i, two in mine:
         n, b, at = layers[i]
         if two:
-            if layers[i + 1][0] != 22: raise nf.Unsupported('16 bit values between two operations')
-            if layers[i + 1][1][1][20]: raise nf.Unsupported('the pass that packs has parts in x')
-            ch[_] = planar(l, b, layers[i + 1][1]); continue
+            ch[_] = planar(l, b, None if wide[_] else layers[i + 1][1]); continue
         inp = b[0 if n == 35 else 1 if l['op'] in ('dwconv', 'maxpool', 'avgpool') else 2]
-        if len(inp) < 35: raise nf.Unsupported('other input block')
+        if len(inp) < 35 and not wide.get(_ - 1): raise nf.Unsupported('other input block')
         if inp[20] != b[5][14]: raise nf.Unsupported('parts in x differ')
         if l['op'] == 'conv':
             S = {39: 'C', 54: 'A', 57: 'B', 42: 'D'}.get(n)
@@ -114,7 +113,7 @@ def planar(l, b, c):
     """decisions of a convolution with few channels, from the blocks of its two layers"""
     i, o = b[1], b[5]; same = l.get('pad', 'same') == 'same'
     x = dict(schedule='planar', yt=(o[15] & 0xffff) + 1, nx=o[14] + 1, ox=o[9] // o[11], nin=(i[29] & 0xffff) + 1, nout=o[19] + 1,
-             yt2=(c[5][15] & 0xffff) + 1, nin2=c[1][29] + 1, nout2=c[5][19] + 1, ow=c[5][11])
+             **(dict(yt2=(c[5][15] & 0xffff) + 1, ow=c[5][11], nx2=c[5][14] + 1) if c else dict(wide=True)))
     if i[24] or i[25]: x['shift'] = True
     return x
 
