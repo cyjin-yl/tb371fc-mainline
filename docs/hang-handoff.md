@@ -287,3 +287,11 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - The next image needs 0046, and the table files in the ramdisk.
   - The user says the back camera is right now, with the blue light and with other things. The green and purple picture is not explained.
 - **08:46 (12-24) Front camera: white looked green after 0046; patch 0047 changes the Bayer order to `SGBRG10`.** The module with 0046 and 0047 is loaded on the tablet (by hand, gone after a restart). **The user confirms: both cameras are right.** The next image needs both patches.
+- **09:08 (12-24) Image `sens1`** (sha256 `c036d2b6…0260b`): patches 0046, 0047, 0050 to 0052, camera tables from files, NPU load flags. No Oops, both cameras stream. The sensor client was unmasked and installed (`tb-sensors`, `hexagonrpcd`): all sensors found, no DSP crash, the no-map region stays reserved.
+- **09:32 (12-24) Image `quiet1` is on the tablet** (sha256 `31c9fc68…59654`): `sens1` plus patches 0053 to 0059, the NPU driver built in the tree, and `boot/init` with log levels. Flashed from Fedora.
+  - **Kernel warnings and errors per boot: 6 instead of 1178**, not tainted ([debugging.md](debugging.md#coloured-messages-at-boot)).
+  - Checked: display clocks and their PLL, Wi-Fi, Bluetooth, keyboard cover and touchpad, sensors, both cameras (5 of 5 frames), NPU (10 of 10 networks of the open compiler, every byte as the reference). Audio devices are there, nothing was played. The clock KUnit tests pass in QEMU.
+  - Not checked: rotation, cover closed, waking, pen charging, sound by ear.
+  - The recordings of stock Android cannot be replayed on this image: they need the driver parameter `debug_map_at`, which is off and read-only. `npuc-2c` is a test build for an older driver and gets `Invalid argument`; use the normal `npuc`.
+  - `mlbuild.sh` has a lock: a second build or pack ends at once, without a message. Run them one after the other.
+  - Rollback: `recovery_a-before-tb371fc-quiet1.img` in `~/tb-update` (that is `sens1`).

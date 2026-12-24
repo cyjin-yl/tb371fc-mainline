@@ -1,0 +1,26 @@
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:35:00 +0000
+Subject: [PATCH] Input: nt36523: do not log information as errors
+
+NVT_DEBUG makes NVT_LOG() use pr_err(): 25 red lines in every boot for a
+touch controller that works. Without it they are pr_info(). Errors have
+their own macro.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.h |    2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.h b/drivers/input/touchscreen/nt36523/nt36xxx.h
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -30,7 +30,7 @@
+ 
+ #include "nt36xxx_mem_map.h"
+ 
+-#define NVT_DEBUG 1
++#define NVT_DEBUG 0
+ 
+ //---GPIO number---
+ #define NVTTOUCH_RST_PIN 980

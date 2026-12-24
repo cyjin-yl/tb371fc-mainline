@@ -1,0 +1,49 @@
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:35:00 +0000
+Subject: [PATCH] ASoC: codecs: lpass-rx-macro: sort the register defaults
+
+The defaults are put together from a common and a version-dependent table,
+so they are not in order. regmap wants them in order: "Driver needs
+fixing: Unsorted reg_defaults, sorting the copy".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ sound/soc/codecs/lpass-rx-macro.c |   11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -8,6 +8,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/pm_clock.h>
+ #include <linux/pm_runtime.h>
++#include <linux/sort.h>
+ #include <linux/clk.h>
+ #include <sound/soc.h>
+ #include <sound/pcm.h>
+@@ -3766,6 +3767,13 @@
+ 	.num_dapm_routes = ARRAY_SIZE(rx_audio_map),
+ };
+ 
++static int rx_macro_reg_cmp(const void *a, const void *b)
++{
++	const struct reg_default *x = a, *y = b;
++
++	return x->reg < y->reg ? -1 : x->reg > y->reg;
++}
++
+ static int rx_macro_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -3858,6 +3866,9 @@
+ 	if (!reg_config)
+ 		return -ENOMEM;
+ 
++	/* Two tables were joined, and regmap wants the result in order */
++	sort(reg_defaults, def_count, sizeof(*reg_defaults), rx_macro_reg_cmp, NULL);
++
+ 	reg_config->reg_defaults = reg_defaults;
+ 	reg_config->num_reg_defaults = def_count;
+ 

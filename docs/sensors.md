@@ -1,6 +1,6 @@
 # Sensors and the cover switch
 
-State on 2026-12-24: **the sensor DSP finds all sensors and delivers values** ([measured](#measured-on-2026-12-24)). It is switched off again until a kernel with [patches 0051 and 0052](#dsp-crashes-damaged-the-kernels-memory) is installed. The cover switch, rotation and waking are untested. The remaining tests are at the [end](#tests-on-the-tablet).
+State on 2026-12-24: **the sensor DSP finds all sensors and delivers values** ([measured](#measured-on-2026-12-24)). It runs since the images `sens1` and `quiet1`, which have [patches 0051 and 0052](#dsp-crashes-damaged-the-kernels-memory): all sensors found, no DSP crash, all 2048 pages of the no-map region still reserved (checked on `sens1`). The cover switch, rotation and waking are untested. The remaining tests are at the [end](#tests-on-the-tablet).
 
 All sensors of the tablet hang on the sensor DSP (SLPI), not on the application CPUs: the motion sensor on the DSP's SPI bus, the magnetometer and the light sensor on its I2C bus, and the hall sensor on GPIO 175, which the DSP owns. Linux asks the DSP, as stock Android does.
 

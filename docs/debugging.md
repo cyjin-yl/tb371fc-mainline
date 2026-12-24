@@ -1036,3 +1036,33 @@ journalctl -k -b | grep -i ctn730; grep ctn730 /proc/interrupts
 ```
 
 If the chip gives no sign of life, look at the reset line (GPIO 84) first. Its polarity comes from Lenovo's source and was not measured.
+
+## Coloured messages at boot
+
+Plymouth shows kernel messages of priority 4 (warning, orange) and lower (error, red) in the details view. Hiding them hides real faults too, so each one was traced to its source. `sudo dmesg -l emerg,alert,crit,err,warn | wc -l` went from **1178 to 6** between the images `sens1` and `quiet1`, and `/proc/sys/kernel/tainted` is 0.
+
+| Message | Cause | Change |
+|---|---|---|
+| `DSI PLL(0) lock failed`, 12 clock warnings with a backtrace | The clock core enabled the parent of a clock that got its parent late, and simplefb held clocks of a PLL that nobody could enable yet | 0053, 0054 |
+| `smpf1` not found, two failed `pmic-spmi` probes with a backtrace | The DT described a PM8009 that this tablet does not have | 0054 |
+| `supply … not found, using dummy regulator` | PCIe PHY: supplies missing in the DT. The rest: optional supplies that the drivers asked for as if they were required | 0054, 0056 |
+| `[NVT-ts-spi] …` | Information logged as errors | 0055 |
+| `isr: tx_sig`, `phy driver is not ready`, `Returned feature report did not match`, `HCI_IBS_WAKE_ACK in tx state 0` | Normal events | 0057 |
+| `reserved memory is beyond device's set DMA address range` | fastrpc set its DMA mask too late | 0058 |
+| `Unsorted reg_defaults` | rx_macro joins two tables | 0059 |
+| `loading out-of-tree module` | The NPU driver was built outside the tree | `npu/into-kernel.sh` |
+| `TB371FC-R38B …` | A line written to `/dev/kmsg` without a level is a warning | `boot/init` writes `<6>` |
+| `… is marked executable` | exFAT makes all files executable | `boot/init` corrects the unit files it copies from the card |
+
+What is left:
+
+- `Kernel image misaligned`: the boot loader does it.
+- `ITS: No ITS available`: true for this SoC.
+- Three `Not disabling unused …`: what `clk_ignore_unused` and its relatives on the command line ask for.
+- `Bluetooth: hci0: Frame reassembly failed (-84)`: once in the first boot of `quiet1`, not in the 7 boots before it. Most likely noise on the line while the chip powers up (not proven); its setup finished normally after it.
+
+How to do it again:
+
+1. Which supplies exist is in the command DB, `/sys/kernel/debug/cmd-db`. An address that is not there does not exist on the board.
+2. Clock core changes: build with `CLK_KUNIT_TEST` for QEMU's `virt` machine. Without `KUNIT_AUTORUN_ENABLED` the tests are built in but do not run; pass `kunit.enable=1 kunit.autorun=1` and look for `ok` lines. No output is not a pass.
+3. After such a change look at what it touched, not only at the log: picture, Wi-Fi, Bluetooth, keyboard cover, cameras, sensors, NPU.

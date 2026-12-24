@@ -77,7 +77,7 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: a check of the camera colours by eye ([docs/debugging.md](docs/debugging.md)), the NPU ([docs/npu.md](docs/npu.md)).
 - **2026-12-22**: the series moved to 7.3.10. **The hangs under memory load are solved**: 7.3.4–7.3.9 gave the ADSP memory that Linux was still using, and 7.3.10 carries the upstream fix. It passed the reproducer 6 of 6 times ([the cause](docs/hang-testing.md#the-cause)).
 - **2026-12-23**: 3 A charging. **The NPU runs networks**: recordings from stock Android give the same bytes on Linux ([docs/npu.md](docs/npu.md)). Suspend works, with the root on the SD card too ([docs/debugging.md](docs/debugging.md)). Current state, next step and how to debug: the end of [docs/hang-handoff.md](docs/hang-handoff.md).
-- **2026-12-24**: the sensor DSP finds all its sensors, but its client stays off until patches 0051 and 0052 are in an image: a crash of the DSP made mainline's fastrpc driver free foreign memory. The cover switch is untested ([docs/sensors.md](docs/sensors.md)).
+- **2026-12-24**: the sensor DSP finds all its sensors, and its client runs since patches 0051 and 0052 are in the image. Rotation, the cover switch and waking are untested ([docs/sensors.md](docs/sensors.md)). Both cameras are right (0046, 0047). A boot gives 6 kernel warnings instead of 1178 ([docs/debugging.md](docs/debugging.md#coloured-messages-at-boot)).
 - **Next**: the devices still switched off, then graphics performance, in the order of [docs/next-steps.md](docs/next-steps.md).
 
 ## Licence

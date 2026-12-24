@@ -93,7 +93,9 @@ Lessons:
 - Do not reload `npucc-sm8250` after the firmware has run: probe writes to the Q6SS PLL with the GDSC off, which is only known to be safe before the first firmware start. Reboot to test a new clock driver.
 - The boot DTB has no `__symbols__`, and nodes nobody refers to have no phandle. `npu/npu-overlay-test.c` gives them fixed ones. The other numbers in `npu/npu-overlay.dts` belong to one DTB: check them in `/proc/device-tree`.
 
-How to try it:
+In an image: [`npu/into-kernel.sh LINUX`](../npu/into-kernel.sh) puts the driver into the kernel tree before the build.
+
+How to try it without a new image:
 1. Build `npu/` with `make M=...` against the running kernel's build tree and sign both modules.
 2. Copy `npu.*` from the read-only mounted modem partition to `<dir>/qcom/sm8250/lenovo/tb371fc/` and the compiled overlay to `<dir>/npu-test.dtbo`. Write `<dir>` to `/sys/module/firmware_class/parameters/path`. Keep `<dir>` under `/run`; the firmware is never committed.
 3. `modprobe npucc-sm8250`, then `insmod` the driver and the overlay module.

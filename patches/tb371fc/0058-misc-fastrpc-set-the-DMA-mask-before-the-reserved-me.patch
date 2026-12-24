@@ -1,0 +1,50 @@
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:35:00 +0000
+Subject: [PATCH] misc: fastrpc: set the DMA mask before the reserved memory
+
+of_reserved_mem_device_init_by_idx() compares the memory with the coherent
+DMA mask of the device. The mask was set only later, so the comparison was
+with no mask: "reserved memory is beyond device's set DMA address range".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/misc/fastrpc.c |   12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2737,9 +2737,6 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
+-		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
+-
+ 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
+ 				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
+ 	if (vmcount < 0)
+@@ -2751,6 +2748,13 @@
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	/* The reserved memory is checked against the mask */
++	rdev->dma_mask = &data->dma_mask;
++	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
++
++	if (of_reserved_mem_device_init_by_idx(rdev, rdev->of_node, 0))
++		dev_info(rdev, "no reserved DMA memory for FASTRPC\n");
++
+ 	init_rwsem(&data->dma_rwsem);
+ 	mutex_init(&data->live_lock);
+ 	INIT_LIST_HEAD(&data->live_bufs);
+@@ -2778,8 +2782,6 @@
+ 	kref_init(&data->refcount);
+ 	atomic_set(&data->ctx_seq, 0);
+ 
+-	rdev->dma_mask = &data->dma_mask;
+-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+ 	INIT_LIST_HEAD(&data->users);
+ 	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
+ 	spin_lock_init(&data->lock);

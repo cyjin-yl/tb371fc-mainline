@@ -22,7 +22,7 @@ State on 2026-12-23 (image `all2`, patches 0018 to 0020):
 | Device | State |
 |---|---|
 | CDSP | Running. |
-| SLPI | Running, and its sensor service is announced. It finds all its sensors, but the client stays off until patches 0051 and 0052 are in an image: [sensors.md](sensors.md). |
+| SLPI | Running, and its sensor service is announced. It finds all its sensors, and the client runs since image `sens1`. Rotation, cover and waking are untested: [sensors.md](sensors.md). |
 | Type-C attach | Works at boot, with 0019. |
 | USB 3, device mode | Bound, but links at high speed. Try a known USB 3 cable, then the R226 PHY tables. |
 | USB host | Enabled, **not tested**: the user has no OTG adapter. |

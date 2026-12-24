@@ -1,0 +1,139 @@
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:35:00 +0000
+Subject: [PATCH] PCI: qcom, HID: i2c-hid-of, drm/msm: treat optional supplies as optional
+
+The bindings do not require vdda and vddpe-3v3 of the PCIe controller, vdd
+and vddl of a hid-over-i2c device, and vdd and vddcx of the GPU. When they
+are absent, the regulator core warns and gives a dummy, for PCIe again
+with each deferred probe: 18 lines. Ask only for the supplies that the
+device tree has.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/gpu/drm/msm/msm_gpu.c          |    4 ++--
+ drivers/hid/i2c-hid/i2c-hid-of.c       |   17 +++++++++--------
+ drivers/pci/controller/dwc/pcie-qcom.c |   17 ++++++++++-------
+ 3 files changed, 21 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -956,12 +956,12 @@
+ 		gpu->ebi1_clk = NULL;
+ 
+ 	/* Acquire regulators: */
+-	gpu->gpu_reg = devm_regulator_get(&pdev->dev, "vdd");
++	gpu->gpu_reg = devm_regulator_get_optional(&pdev->dev, "vdd");
+ 	DBG("gpu_reg: %p", gpu->gpu_reg);
+ 	if (IS_ERR(gpu->gpu_reg))
+ 		gpu->gpu_reg = NULL;
+ 
+-	gpu->gpu_cx = devm_regulator_get(&pdev->dev, "vddcx");
++	gpu->gpu_cx = devm_regulator_get_optional(&pdev->dev, "vddcx");
+ 	DBG("gpu_cx: %p", gpu->gpu_cx);
+ 	if (IS_ERR(gpu->gpu_cx))
+ 		gpu->gpu_cx = NULL;
+diff --git a/drivers/hid/i2c-hid/i2c-hid-of.c b/drivers/hid/i2c-hid/i2c-hid-of.c
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -39,6 +39,7 @@
+ 	struct gpio_desc *reset_gpio;
+ 	struct gpio_desc *wake_gpio;
+ 	struct regulator_bulk_data supplies[2];
++	int num_supplies;
+ 	int post_power_delay_ms;
+ 	int post_reset_delay_ms;
+ };
+@@ -49,8 +50,7 @@
+ 	struct device *dev = &ihid_of->client->dev;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(ihid_of->supplies),
+-				    ihid_of->supplies);
++	ret = regulator_bulk_enable(ihid_of->num_supplies, ihid_of->supplies);
+ 	if (ret) {
+ 		dev_warn(dev, "Failed to enable supplies: %d\n", ret);
+ 		return ret;
+@@ -73,8 +73,7 @@
+ 
+ 	gpiod_set_value_cansleep(ihid_of->reset_gpio, 1);
+ 	gpiod_set_value_cansleep(ihid_of->wake_gpio, 0);
+-	regulator_bulk_disable(ARRAY_SIZE(ihid_of->supplies),
+-			       ihid_of->supplies);
++	regulator_bulk_disable(ihid_of->num_supplies, ihid_of->supplies);
+ }
+ 
+ static int i2c_hid_of_probe(struct i2c_client *client)
+@@ -129,10 +128,12 @@
+ 	if (IS_ERR(ihid_of->wake_gpio))
+ 		return PTR_ERR(ihid_of->wake_gpio);
+ 
+-	ihid_of->supplies[0].supply = "vdd";
+-	ihid_of->supplies[1].supply = "vddl";
+-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ihid_of->supplies),
+-				      ihid_of->supplies);
++	/* Both are optional in the binding */
++	if (device_property_present(dev, "vdd-supply"))
++		ihid_of->supplies[ihid_of->num_supplies++].supply = "vdd";
++	if (device_property_present(dev, "vddl-supply"))
++		ihid_of->supplies[ihid_of->num_supplies++].supply = "vddl";
++	ret = devm_regulator_bulk_get(dev, ihid_of->num_supplies, ihid_of->supplies);
+ 	if (ret)
+ 		return ret;
+ 
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -237,6 +237,7 @@
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
+ 	struct regulator_bulk_data supplies[QCOM_PCIE_2_7_0_MAX_SUPPLIES];
++	int num_supplies;
+ 	struct reset_control *rst;
+ };
+ 
+@@ -1004,10 +1005,12 @@
+ 	if (IS_ERR(res->rst))
+ 		return PTR_ERR(res->rst);
+ 
+-	res->supplies[0].supply = "vdda";
+-	res->supplies[1].supply = "vddpe-3v3";
+-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(res->supplies),
+-				      res->supplies);
++	/* Both are optional in the binding */
++	if (of_property_present(dev->of_node, "vdda-supply"))
++		res->supplies[res->num_supplies++].supply = "vdda";
++	if (of_property_present(dev->of_node, "vddpe-3v3-supply"))
++		res->supplies[res->num_supplies++].supply = "vddpe-3v3";
++	ret = devm_regulator_bulk_get(dev, res->num_supplies, res->supplies);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1028,7 +1031,7 @@
+ 	u32 val;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(res->supplies), res->supplies);
++	ret = regulator_bulk_enable(res->num_supplies, res->supplies);
+ 	if (ret < 0) {
+ 		dev_err(dev, "cannot enable regulators\n");
+ 		return ret;
+@@ -1089,7 +1092,7 @@
+ err_disable_clocks:
+ 	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+ err_disable_regulators:
+-	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
++	regulator_bulk_disable(res->num_supplies, res->supplies);
+ 
+ 	return ret;
+ }
+@@ -1138,7 +1141,7 @@
+ 
+ 	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+ 
+-	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
++	regulator_bulk_disable(res->num_supplies, res->supplies);
+ }
+ 
+ static int qcom_pcie_config_sid_1_9_0(struct qcom_pcie *pcie)

@@ -1,0 +1,87 @@
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:35:00 +0000
+Subject: [PATCH] usb, drm/msm, HID, Bluetooth: do not report normal events as errors
+
+- qcom_pmic_typec_pdphy: the interrupt after each sent signal.
+- msm dsi: a deferred probe while the PHY driver is not there yet.
+- hid-multitouch: a device that returns an empty feature report. The
+  touchpad of the TB371FC keyboard (17EF:6175) does it; the ID in an empty
+  report says nothing.
+- hci_qca: the second WAKE_ACK, after two WAKEs, can come when the
+  transmitter sleeps again. The first ACK has already done the work.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/bluetooth/hci_qca.c                        |    7 +++++--
+ drivers/gpu/drm/msm/dsi/dsi.c                      |    4 ++--
+ drivers/hid/hid-multitouch.c                       |    2 ++
+ .../usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c    |    2 +-
+ 4 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -864,7 +864,11 @@
+ 
+ 	switch (qca->tx_ibs_state) {
+ 	case HCI_IBS_TX_AWAKE:
+-		/* Expect one if we send 2 WAKEs */
++	case HCI_IBS_TX_ASLEEP:
++		/*
++		 * Expect one if we send 2 WAKEs. The second one can come when
++		 * we have gone to sleep again.
++		 */
+ 		BT_DBG("Received HCI_IBS_WAKE_ACK in tx state %d",
+ 		       qca->tx_ibs_state);
+ 		break;
+@@ -881,7 +885,6 @@
+ 		qca->tx_ibs_state = HCI_IBS_TX_AWAKE;
+ 		break;
+ 
+-	case HCI_IBS_TX_ASLEEP:
+ 	default:
+ 		BT_ERR("Received HCI_IBS_WAKE_ACK in tx state %d",
+ 		       qca->tx_ibs_state);
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.c b/drivers/gpu/drm/msm/dsi/dsi.c
+--- a/drivers/gpu/drm/msm/dsi/dsi.c
++++ b/drivers/gpu/drm/msm/dsi/dsi.c
+@@ -82,12 +82,12 @@
+ 	of_node_put(phy_node);
+ 
+ 	if (!phy_pdev) {
+-		DRM_DEV_ERROR(&pdev->dev, "%s: phy driver is not ready\n", __func__);
++		dev_dbg(&pdev->dev, "phy driver is not ready\n");
+ 		return -EPROBE_DEFER;
+ 	}
+ 	if (!msm_dsi->phy) {
+ 		put_device(&phy_pdev->dev);
+-		DRM_DEV_ERROR(&pdev->dev, "%s: phy driver is not ready\n", __func__);
++		dev_dbg(&pdev->dev, "phy driver is not ready\n");
+ 		return -EPROBE_DEFER;
+ 	}
+ 
+diff --git a/drivers/hid/hid-multitouch.c b/drivers/hid/hid-multitouch.c
+--- a/drivers/hid/hid-multitouch.c
++++ b/drivers/hid/hid-multitouch.c
+@@ -540,6 +540,8 @@
+ 	if (ret < 0) {
+ 		dev_warn(&hdev->dev, "failed to fetch feature %d\n",
+ 			 report->id);
++	} else if (!ret) {
++		dev_dbg(&hdev->dev, "feature %d is empty\n", report->id);
+ 	} else {
+ 		/*
+ 		 * The report ID in the request and the response should match.
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+@@ -379,7 +379,7 @@
+ 
+ 	switch (irq_data->virq) {
+ 	case PMIC_PDPHY_SIG_TX_IRQ:
+-		dev_err(dev, "isr: tx_sig\n");
++		dev_dbg(dev, "isr: tx_sig\n");
+ 		break;
+ 	case PMIC_PDPHY_SIG_RX_IRQ:
+ 		schedule_work(&pmic_typec_pdphy->reset_work);
