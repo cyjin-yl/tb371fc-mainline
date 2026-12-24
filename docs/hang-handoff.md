@@ -295,3 +295,5 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - The recordings of stock Android cannot be replayed on this image: they need the driver parameter `debug_map_at`, which is off and read-only. `npuc-2c` is a test build for an older driver and gets `Invalid argument`; use the normal `npuc`.
   - `mlbuild.sh` has a lock: a second build or pack ends at once, without a message. Run them one after the other.
   - Rollback: `recovery_a-before-tb371fc-quiet1.img` in `~/tb-update` (that is `sens1`).
+- **09:46 (12-24) Cover and accelerometer measured with the user.** `tb-sensors lid --print`: closed is `near`, open is `far`. `monitor-sensor`: turning the tablet gives `left-up`, then `normal` again. `install.sh cover near` is done, `tb-cover` and `tb-cover-screen` run, and logind sees the lid switch.
+  - Mutter's `PanelOrientationManaged` is false with the keyboard cover attached, so the picture will probably not turn then (Mutter turns it in touch mode only). Next: the user closes and opens the cover (screen off and on), and turns the tablet without the keyboard.

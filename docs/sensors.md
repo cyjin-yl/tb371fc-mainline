@@ -1,6 +1,6 @@
 # Sensors and the cover switch
 
-State on 2026-12-24: **the sensor DSP finds all sensors and delivers values** ([measured](#measured-on-2026-12-24)). It runs since the images `sens1` and `quiet1`, which have [patches 0051 and 0052](#dsp-crashes-damaged-the-kernels-memory): all sensors found, no DSP crash, all 2048 pages of the no-map region still reserved (checked on `sens1`). The cover switch, rotation and waking are untested. The remaining tests are at the [end](#tests-on-the-tablet).
+State on 2026-12-24: **the sensor DSP finds all sensors and delivers values** ([measured](#measured-on-2026-12-24)). It runs since the images `sens1` and `quiet1`, which have [patches 0051 and 0052](#dsp-crashes-damaged-the-kernels-memory): all sensors found, no DSP crash, all 2048 pages of the no-map region still reserved (checked on `sens1`). The hall sensor tells closed from open (*closed* is `near`), and the accelerometer reports turns. The cover switch is installed; whether the screen follows the cover and the picture turns is not confirmed yet. Waking is untested. The remaining tests are at the [end](#tests-on-the-tablet).
 
 All sensors of the tablet hang on the sensor DSP (SLPI), not on the application CPUs: the motion sensor on the DSP's SPI bus, the magnetometer and the light sensor on its I2C bus, and the hall sensor on GPIO 175, which the DSP owns. Linux asks the DSP, as stock Android does.
 
@@ -61,7 +61,7 @@ The tablet lay flat and untouched.
 | Light | 0.9, then 0 lux. The light in the room was not noted |
 | Gyroscope | Present on the hub. `ssccli` has no option for it, so no values were read |
 | Proximity | Not available, as expected |
-| Hall | Status 3, "magnet far", with the cover open. Closed: not measured |
+| Hall | Cover closed: "magnet near". Open: "magnet far". Status 3 both times (closed and opened by the user, 09:45) |
 | Registry copy after the DSP had rewritten it | Same contents as the originals |
 
 ## Why the DSP crashed
@@ -143,7 +143,7 @@ cc -O2 -Wall -D_GNU_SOURCE -Iinclude -o hexagonrpcd hexagonrpcd/*.c libhexagonrp
 2. **Hub:** `sudo settings/sensors/install.sh hub B H`. It ends with "the sensor hub has all sensors". If not: `journalctl -u hexagonrpcd-sdsp`, and `journalctl -k | grep -i 5c00000` for crashes of the DSP. More than one crash: stop the service.
 3. **Raw values:** `sudo ssccli --help` lists the sensors. Flat on the table the accelerometer shows about 9.8 on z. Then turn the tablet for the gyroscope and cover the light sensor.
 4. **Proxy:** `monitor-sensor`. Upright in landscape it must say `normal`. Turn the tablet a quarter each way and compare with the picture.
-5. **Hall, print only:** `sudo tb-sensors lid --print`. Close and open the cover with a hand on the power key, and note whether *closed* is `near` or `far`. The stock documentation suggests `near`, but stock itself reports 1 for *open*.
+5. **Hall, print only:** `sudo tb-sensors lid --print`. Close and open the cover with a hand on the power key, and note whether *closed* is `near` or `far`. On this tablet it is `near`. Start the recording before the cover moves: nothing else logs it.
 6. **Cover switch:** `sudo settings/sensors/install.sh cover near` (or `far`), then the two `systemctl --user` commands that it prints. Close: the screen goes off. Open: it comes on. `journalctl -b -u systemd-logind` must not show a suspend.
 7. **GNOME:** automatic brightness in the power settings. Rotation after a boot without the cover.
 8. **Restart:** reboot, repeat 4 and 6.
