@@ -34,7 +34,7 @@ On top of that:
 | Path | What it is |
 |---|---|
 | [`KERNEL_BASE`](KERNEL_BASE) | The upstream tag the series applies to. |
-| [`patches/tb371fc/`](patches/tb371fc/) | The series: every TB371FC driver and change, then the board DT. Applies with `git am` to `KERNEL_BASE`. It needs nothing from the 6.12 repository. |
+| [`patches/tb371fc/`](patches/tb371fc/) | The series: every TB371FC driver and change, then the board DT. Applies with `git am` to `KERNEL_BASE`. It needs nothing from the 6.12 repository. `0001-01` to `0001-23` are the import from 6.12, [split by function](docs/import-log.md#the-import-as-23-patches). |
 | [`patches/mainline-7.3/`](patches/mainline-7.3/) | Two fixes for mainline code, applied after the series. |
 | [`patches/perf/`](patches/perf/), [`configs/perf/`](configs/perf/), [`settings/perf/`](settings/perf/) | Performance variants, off unless named in `PERF=`, and Fedora settings to try ([docs/performance.md](docs/performance.md)). |
 | [`patches/hexagonrpc/`](patches/hexagonrpc/) | Patches for `hexagonrpcd` 0.5.0, the file server of the sensor DSP (GPL-3.0-or-later). |

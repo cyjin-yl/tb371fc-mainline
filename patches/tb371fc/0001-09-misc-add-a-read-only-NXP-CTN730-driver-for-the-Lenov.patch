@@ -1,0 +1,776 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] misc: add a read-only NXP CTN730 driver for the Lenovo
+ TB371FC
+
+State of the wireless charger for the stylus. The driver never writes
+firmware and has no factory test commands.
+
+"power: supply: replace the CTN730 stub with a stylus charger driver",
+later in this series, replaces it. It is a patch of its own here so that
+the series gives the same tree as before it was split.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/misc/Kconfig                |  12 +
+ drivers/misc/Makefile               |   1 +
+ drivers/misc/ctn730-wlc.c           | 406 ++++++++++++++++++++++++++++
+ drivers/misc/tb371fc-ctn730-proto.h | 302 +++++++++++++++++++++
+ 4 files changed, 721 insertions(+)
+ create mode 100644 drivers/misc/ctn730-wlc.c
+ create mode 100644 drivers/misc/tb371fc-ctn730-proto.h
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 7364931da..e96334d31 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -568,6 +568,18 @@ config MCHP_LAN966X_PCI
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config TB371FC_CTN730_WLC
++	tristate "NXP CTN730 WLC-HCI wireless stylus charger companion (read-safe)"
++	depends on I2C && GPIOLIB
++	help
++	  Minimal companion driver for the NXP CTN730 wireless charging
++	  controller used for active stylus dock/charge telemetry on the
++	  Lenovo TB371FC tablet (QUPv3 SE1 @ 0x28). Firmware flashing and
++	  factory BIST commands are intentionally excluded.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called ctn730-wlc.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index e8d8d5d88..eff9f47b3 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,3 +71,4 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++obj-$(CONFIG_TB371FC_CTN730_WLC)	+= ctn730-wlc.o
+diff --git a/drivers/misc/ctn730-wlc.c b/drivers/misc/ctn730-wlc.c
+new file mode 100644
+index 000000000..01715884c
+--- /dev/null
++++ b/drivers/misc/ctn730-wlc.c
+@@ -0,0 +1,406 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal read-safe NXP CTN730 WLC-HCI companion driver for Lenovo TB371FC.
++ *
++ * Copy `mainline-port/drivers/misc/tb371fc-ctn730-proto.h` alongside this
++ * file before enabling CONFIG_TB371FC_CTN730_WLC.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/of.h>
++#include <linux/pm.h>
++#include <linux/pm_wakeup.h>
++#include <linux/power_supply.h>
++#include <linux/workqueue.h>
++
++#include "tb371fc-ctn730-proto.h"
++
++static BLOCKING_NOTIFIER_HEAD(ctn730_dock_notifier_list);
++
++struct ctn730_wlc {
++	struct i2c_client *client;
++	struct gpio_desc *enable_gpio;
++	struct gpio_desc *rst_gpio;
++	struct gpio_desc *irq_gpio;
++	struct mutex lock;
++	struct work_struct reset_work;
++	u64 stuck_state4_since_ms;
++	int battery_level;
++	u8 charge_state;
++	struct power_supply *psy;
++	struct power_supply_desc psy_desc;
++	u8 device_state;
++	bool attached;
++	bool overtemp;
++	bool suspended;
++};
++
++
++static enum power_supply_property ctn730_wlc_psy_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_SCOPE,
++};
++
++static int ctn730_wlc_psy_get_prop(struct power_supply *psy,
++				   enum power_supply_property psp,
++				   union power_supply_propval *val)
++{
++	struct ctn730_wlc *ctx = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		if (!ctx->attached)
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (ctx->overtemp)
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		else if (ctx->battery_level == 100 && ctx->charge_state == 0)
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++		else if (ctx->charge_state == 1)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		return 0;
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = ctx->overtemp ? POWER_SUPPLY_HEALTH_OVERHEAT
++					    : POWER_SUPPLY_HEALTH_GOOD;
++		return 0;
++	case POWER_SUPPLY_PROP_PRESENT:
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = ctx->attached ? 1 : 0;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		if (ctx->battery_level < 0 || ctx->battery_level > 100)
++			return -ENODATA;
++		val->intval = ctx->battery_level;
++		return 0;
++	case POWER_SUPPLY_PROP_SCOPE:
++		val->intval = POWER_SUPPLY_SCOPE_DEVICE;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static void ctn730_wlc_notify_change(struct ctn730_wlc *ctx)
++{
++	if (ctx->psy)
++		power_supply_changed(ctx->psy);
++}
++
++int ctn730_wlc_register_notifier(struct notifier_block *nb);
++int ctn730_wlc_unregister_notifier(struct notifier_block *nb);
++
++int ctn730_wlc_register_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_register(&ctn730_dock_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(ctn730_wlc_register_notifier);
++
++int ctn730_wlc_unregister_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_unregister(&ctn730_dock_notifier_list, nb);
++}
++EXPORT_SYMBOL_GPL(ctn730_wlc_unregister_notifier);
++
++static int ctn730_wlc_send(struct ctn730_wlc *ctx, const u8 *buf, size_t len)
++{
++	int ret;
++
++	ret = i2c_master_send(ctx->client, buf, len);
++	if (ret == (int)len)
++		return 0;
++	if (ret == -ENOTCONN) {
++		msleep(CTN730_ENOTCONN_RETRY_MS);
++		ret = i2c_master_send(ctx->client, buf, len);
++		if (ret == (int)len)
++			return 0;
++	}
++	return ret < 0 ? ret : -EIO;
++}
++
++static void ctn730_wlc_reset_work(struct work_struct *work)
++{
++	struct ctn730_wlc *ctx = container_of(work, struct ctn730_wlc, reset_work);
++
++	disable_irq(ctx->client->irq);
++	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++	msleep(CTN730_HARD_RESET_LOW_MS);
++	gpiod_set_value_cansleep(ctx->enable_gpio, 1);
++	enable_irq(ctx->client->irq);
++}
++
++static irqreturn_t ctn730_wlc_irq_thread(int irq, void *data)
++{
++	struct ctn730_wlc *ctx = data;
++	struct ctn730_decoded_msg msg;
++	u8 hdr[CTN730_HDR_LEN] = { 0 };
++	u8 payload[CTN730_MAX_PAYLOAD_LEN];
++	int ret;
++
++	mutex_lock(&ctx->lock);
++	if (ctx->suspended) {
++		pm_wakeup_event(&ctx->client->dev, CTN730_WAKEUP_HOLD_MS);
++		ctx->suspended = false;
++		msleep(CTN730_RESUME_SETTLE_MS);
++	}
++
++	if (ctx->irq_gpio && !gpiod_get_value_cansleep(ctx->irq_gpio)) {
++		mutex_unlock(&ctx->lock);
++		return IRQ_HANDLED;
++	}
++
++	ret = i2c_master_recv(ctx->client, hdr, sizeof(hdr));
++	if (ret != sizeof(hdr)) {
++		dev_warn(&ctx->client->dev, "header read failed: %d\n", ret);
++		goto out;
++	}
++
++	if (hdr[1] > 0) {
++		ret = i2c_master_recv(ctx->client, payload, hdr[1]);
++		if (ret != hdr[1]) {
++			dev_warn(&ctx->client->dev, "payload(%u) read failed: %d\n",
++				 hdr[1], ret);
++			goto out;
++		}
++	}
++
++	ret = ctn730_decode_frame(hdr, payload, hdr[1], &msg);
++	if (ret)
++		goto out;
++
++	if (ctn730_watchdog_should_reset(&msg, jiffies_to_msecs(jiffies),
++					 &ctx->stuck_state4_since_ms)) {
++		dev_warn(&ctx->client->dev, "stuck EVT 0x92 {0x04} > %u ms; resetting\n",
++			 CTN730_STUCK_STATE4_TIMEOUT_MS);
++		schedule_work(&ctx->reset_work);
++		goto out;
++	}
++
++	switch (msg.kind) {
++	case CTN730_KIND_EVT_RESET:
++		if (msg.status_or_code == CTN730_RESET_MODE_NORMAL) {
++			ctx->attached = false;
++			ctx->overtemp = false;
++			ctx->charge_state = 0;
++			ctx->device_state = 0;
++			ctx->battery_level = -1;
++			blocking_notifier_call_chain(&ctn730_dock_notifier_list, 0, NULL);
++			ctn730_wlc_notify_change(ctx);
++		}
++		break;
++	case CTN730_KIND_EVT_CHG_STOPPED:
++		ctx->overtemp = msg.overtemp;
++		ctx->charge_state = 0;
++		ctn730_wlc_notify_change(ctx);
++		break;
++	case CTN730_KIND_EVT_DEVICE_STATE: {
++		bool was_attached = ctx->attached;
++
++		ctx->device_state = msg.status_or_code;
++		ctx->attached = (msg.status_or_code == 0x01 ||
++				 msg.status_or_code == 0x02 ||
++				 msg.status_or_code == 0x05);
++		if (!ctx->attached) {
++			ctx->charge_state = 0;
++			ctx->battery_level = -1;
++		}
++		if (was_attached != ctx->attached)
++			blocking_notifier_call_chain(&ctn730_dock_notifier_list,
++						     ctx->attached ? 1 : 0, NULL);
++		ctn730_wlc_notify_change(ctx);
++		break;
++	}
++	case CTN730_KIND_EVT_CHARGE_STATE:
++		ctx->charge_state = msg.status_or_code;
++		ctn730_wlc_notify_change(ctx);
++		break;
++	case CTN730_KIND_EVT_BATTERY_LEVEL:
++		ctx->battery_level = msg.battery_level;
++		ctn730_wlc_notify_change(ctx);
++		break;
++	case CTN730_KIND_EVT_APP_CHN_STATE:
++		if (msg.status_or_code == 0x01)
++			dev_dbg(&ctx->client->dev, "app channel disconnected\n");
++		break;
++	default:
++		break;
++	}
++out:
++	mutex_unlock(&ctx->lock);
++	return IRQ_HANDLED;
++}
++
++static ssize_t battery_level_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	struct ctn730_wlc *ctx = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "%d\n", ctx->battery_level);
++}
++static DEVICE_ATTR_RO(battery_level);
++
++static ssize_t overtemp_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct ctn730_wlc *ctx = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "%u\n", ctx->overtemp);
++}
++static DEVICE_ATTR_RO(overtemp);
++
++static ssize_t attached_show(struct device *dev,
++			     struct device_attribute *attr, char *buf)
++{
++	struct ctn730_wlc *ctx = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "%u\n", ctx->attached);
++}
++static DEVICE_ATTR_RO(attached);
++
++static ssize_t charge_state_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct ctn730_wlc *ctx = i2c_get_clientdata(to_i2c_client(dev));
++
++	return sysfs_emit(buf, "%u\n", ctx->charge_state);
++}
++static DEVICE_ATTR_RO(charge_state);
++
++static struct attribute *ctn730_wlc_attrs[] = {
++	&dev_attr_attached.attr,
++	&dev_attr_charge_state.attr,
++	&dev_attr_battery_level.attr,
++	&dev_attr_overtemp.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(ctn730_wlc);
++
++static int ctn730_wlc_probe(struct i2c_client *client)
++{
++	struct ctn730_wlc *ctx;
++	u8 cmd[4];
++	int len, ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return -EOPNOTSUPP;
++
++	ctx = devm_kzalloc(&client->dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->client = client;
++	ctx->battery_level = -1;
++	mutex_init(&ctx->lock);
++	INIT_WORK(&ctx->reset_work, ctn730_wlc_reset_work);
++	i2c_set_clientdata(client, ctx);
++
++	ctx->enable_gpio = devm_gpiod_get(&client->dev, "enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(ctx->enable_gpio))
++		return PTR_ERR(ctx->enable_gpio);
++	ctx->rst_gpio = devm_gpiod_get_optional(&client->dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->rst_gpio))
++		return PTR_ERR(ctx->rst_gpio);
++	if (!ctx->rst_gpio) {
++		ctx->rst_gpio = devm_gpiod_get_optional(&client->dev, "rst", GPIOD_OUT_LOW);
++		if (IS_ERR(ctx->rst_gpio))
++			return PTR_ERR(ctx->rst_gpio);
++	}
++	ctx->irq_gpio = devm_gpiod_get_optional(&client->dev, "interrupt", GPIOD_IN);
++	if (IS_ERR(ctx->irq_gpio))
++		return PTR_ERR(ctx->irq_gpio);
++
++	ret = devm_request_threaded_irq(&client->dev, client->irq, NULL,
++					ctn730_wlc_irq_thread,
++					IRQF_ONESHOT,
++					"ctn730-wlc", ctx);
++	if (ret)
++		return ret;
++
++	device_init_wakeup(&client->dev, of_property_read_bool(client->dev.of_node,
++							       "wakeup-source"));
++
++	{
++		struct power_supply_config psy_cfg = { .drv_data = ctx };
++
++		ctx->psy_desc.name = "ctn730-stylus-charger";
++		ctx->psy_desc.type = POWER_SUPPLY_TYPE_BATTERY;
++		ctx->psy_desc.properties = ctn730_wlc_psy_props;
++		ctx->psy_desc.num_properties = ARRAY_SIZE(ctn730_wlc_psy_props);
++		ctx->psy_desc.get_property = ctn730_wlc_psy_get_prop;
++		ctx->psy = devm_power_supply_register(&client->dev,
++						      &ctx->psy_desc, &psy_cfg);
++		if (IS_ERR(ctx->psy)) {
++			dev_warn(&client->dev, "power_supply register failed: %ld\n",
++				 PTR_ERR(ctx->psy));
++			ctx->psy = NULL;
++		}
++	}
++
++	/* Optionally keep charging-info helper referenced without altering state. */
++	len = ctn730_build_charging_info_cfg(cmd, false);
++	if (len < 0)
++		return len;
++	(void)ctn730_wlc_send;
++	return 0;
++}
++
++static void ctn730_wlc_remove(struct i2c_client *client)
++{
++	struct ctn730_wlc *ctx = i2c_get_clientdata(client);
++
++	cancel_work_sync(&ctx->reset_work);
++}
++
++static int ctn730_wlc_suspend(struct device *dev)
++{
++	struct ctn730_wlc *ctx = dev_get_drvdata(dev);
++
++	ctx->suspended = true;
++	if (device_may_wakeup(dev))
++		enable_irq_wake(ctx->client->irq);
++	return 0;
++}
++
++static int ctn730_wlc_resume(struct device *dev)
++{
++	struct ctn730_wlc *ctx = dev_get_drvdata(dev);
++
++	if (device_may_wakeup(dev))
++		disable_irq_wake(ctx->client->irq);
++	ctx->suspended = false;
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ctn730_wlc_pm_ops, ctn730_wlc_suspend, ctn730_wlc_resume);
++
++static const struct of_device_id ctn730_wlc_of_match[] = {
++	{ .compatible = "nxp,ctn730" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ctn730_wlc_of_match);
++
++static struct i2c_driver ctn730_wlc_driver = {
++	.driver = {
++		.name = "ctn730-wlc",
++		.of_match_table = ctn730_wlc_of_match,
++		.pm = pm_sleep_ptr(&ctn730_wlc_pm_ops),
++		.dev_groups = ctn730_wlc_groups,
++	},
++	.probe = ctn730_wlc_probe,
++	.remove = ctn730_wlc_remove,
++};
++module_i2c_driver(ctn730_wlc_driver);
++
++MODULE_DESCRIPTION("NXP CTN730 WLC-HCI stylus charger companion driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/tb371fc-ctn730-proto.h b/drivers/misc/tb371fc-ctn730-proto.h
+new file mode 100644
+index 000000000..5021a3f06
+--- /dev/null
++++ b/drivers/misc/tb371fc-ctn730-proto.h
+@@ -0,0 +1,302 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * NXP CTN730 WLC-HCI (Wireless Charging Host Control Interface) wire framing
++ * and AP500U stylus charging state constants for Lenovo TB371FC (SE1 @ 0x28).
++ *
++ * Extracted via read-only disassembly of stock boot_a ctn730 driver functions
++ * (`ctn730_dev_irq_handler`, `ctn730_parse_message`, `ctn730_i2c_send`,
++ * `ctn730_dev_hard_reset`) and cross-checked against live safe sysfs attributes
++ * (`version=1041`, `attached`, `charge_state`, `status`, `enable`, `level`).
++ *
++ * Dual-use header: builds identically inside Linux 6.12 kernel modules and
++ * freestanding ISO C11 host unit tests (`-std=c11 -Wall -Wextra -Werror`).
++ * Intentionally omits firmware-flash write and factory BIST/`cn_test` builders.
++ */
++
++#ifndef _TB371FC_CTN730_PROTO_H
++#define _TB371FC_CTN730_PROTO_H
++
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/types.h>
++#else
++#include <errno.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++typedef uint8_t u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++#endif
++
++#define CTN730_I2C_ADDR			0x28
++#define CTN730_HDR_LEN			2
++#define CTN730_MAX_PAYLOAD_LEN		255
++#define CTN730_MAX_FRAME_LEN		(CTN730_HDR_LEN + CTN730_MAX_PAYLOAD_LEN)
++
++/* Message type field in header byte 0 bits [7:6]. */
++#define CTN730_MT_MASK			0xc0u
++#define CTN730_INS_MASK			0x3fu
++#define CTN730_MT_CMD			0x00u	/* Host -> CTN730 command */
++#define CTN730_MT_RSP			0x40u	/* CTN730 -> Host response */
++#define CTN730_MT_EVT			0x80u	/* CTN730 -> Host unsolicited event */
++
++#define CTN730_MAKE_HDR(mt, ins)	((u8)(((mt) & CTN730_MT_MASK) | ((ins) & CTN730_INS_MASK)))
++#define CTN730_GET_MT(hdr)		((u8)((hdr) & CTN730_MT_MASK))
++#define CTN730_GET_INS(hdr)		((u8)((hdr) & CTN730_INS_MASK))
++
++/* Verified 6-bit instruction opcodes from stock RSP/EVT switch tables. */
++#define CTN730_INS_HOST_CTRL_RESET			0x00u
++#define CTN730_INS_HOST_CTRL_DL_OPEN_SESSION		0x03u
++#define CTN730_INS_HOST_CTRL_DL_COMMIT_SESSION		0x04u
++#define CTN730_INS_HOST_CTRL_DL_WRITE_FLASH		0x05u
++#define CTN730_INS_HOST_CTRL_BIST			0x06u
++#define CTN730_INS_HOST_CTRL_WRITE_SESSION_PARAM	0x07u
++#define CTN730_INS_CHG_ENABLE				0x10u
++#define CTN730_INS_CHG_DISABLE				0x11u
++#define CTN730_INS_CHG_DEVICE_STATE			0x12u
++#define CTN730_INS_CHG_CHARGE_STATE			0x14u
++#define CTN730_INS_CHG_BATTERY_LEVEL			0x15u
++#define CTN730_INS_APP_CTRL_CHN_ENABLE			0x20u
++#define CTN730_INS_APP_CTRL_CHN_DISABLE			0x21u
++#define CTN730_INS_APP_CTRL_CHN_STATE			0x22u
++#define CTN730_INS_APP_CTRL_CHN_SEND_DATA		0x23u
++#define CTN730_INS_APP_CTRL_CHN_RECEIVE_DATA		0x24u
++
++/* Verified host driver timings (milliseconds). */
++#define CTN730_CHG_ENABLE_DEFAULT_PERIOD_MS	500u	/* 0x01f4 LE16 */
++#define CTN730_HARD_RESET_LOW_MS		2000u	/* ven_gpio LOW hold */
++#define CTN730_WAKEUP_HOLD_MS			10000u	/* pm_wakeup_ws_event */
++#define CTN730_RESUME_SETTLE_MS			50u	/* post-suspend IRQ delay */
++#define CTN730_ENOTCONN_RETRY_MS		1u	/* single retry on -107 */
++#define CTN730_STUCK_STATE4_TIMEOUT_MS		300u	/* EVT 0x92 {0x04} guard */
++
++/* Decoded event payloads. */
++#define CTN730_RESET_MODE_NORMAL		0x00u
++#define CTN730_RESET_MODE_DOWNLOAD		0x01u
++#define CTN730_RESET_MODE_FAULT			0x02u
++
++#define CTN730_CHG_STOP_NORMAL			0x00u
++#define CTN730_CHG_STOP_OVERTEMP		0x01u
++
++#define CTN730_DEV_STATE_STUCK_RESET_CODE	0x04u
++#define CTN730_BATTERY_LEVEL_UNKNOWN_RAW	0xffu
++
++enum ctn730_decoded_kind {
++	CTN730_KIND_UNKNOWN = 0,
++	CTN730_KIND_RSP_STATUS,
++	CTN730_KIND_EVT_RESET,
++	CTN730_KIND_EVT_CHG_STOPPED,
++	CTN730_KIND_EVT_DEVICE_STATE,
++	CTN730_KIND_EVT_CHARGE_STATE,
++	CTN730_KIND_EVT_BATTERY_LEVEL,
++	CTN730_KIND_EVT_APP_CHN_STATE,
++	CTN730_KIND_EVT_APP_CHN_TX_DONE,
++	CTN730_KIND_EVT_APP_CHN_RX_DATA,
++};
++
++struct ctn730_decoded_msg {
++	u8 mt;
++	u8 ins;
++	u8 len;
++	enum ctn730_decoded_kind kind;
++	u8 status_or_code;
++	int battery_level;	/* 0..100, or -1 if raw == 0xff */
++	bool overtemp;
++	bool app_chn_more_data;
++	bool is_stuck_state4_candidate;
++};
++
++/* Safe non-destructive TX command builders (return frame byte count or < 0). */
++static inline int ctn730_build_soft_reset(u8 out[3])
++{
++	if (!out)
++		return -EINVAL;
++	out[0] = CTN730_MAKE_HDR(CTN730_MT_CMD, CTN730_INS_HOST_CTRL_RESET);
++	out[1] = 0x01;
++	out[2] = 0x00;
++	return 3;
++}
++
++static inline int ctn730_build_chg_enable(u8 out[4], u16 period_ms)
++{
++	if (!out || period_ms == 0)
++		return -EINVAL;
++	out[0] = CTN730_MAKE_HDR(CTN730_MT_CMD, CTN730_INS_CHG_ENABLE);
++	out[1] = 0x02;
++	out[2] = (u8)(period_ms & 0xffu);
++	out[3] = (u8)((period_ms >> 8) & 0xffu);
++	return 4;
++}
++
++static inline int ctn730_build_chg_disable(u8 out[2])
++{
++	if (!out)
++		return -EINVAL;
++	out[0] = CTN730_MAKE_HDR(CTN730_MT_CMD, CTN730_INS_CHG_DISABLE);
++	out[1] = 0x00;
++	return 2;
++}
++
++static inline int ctn730_build_charging_info_cfg(u8 out[4], bool enable)
++{
++	if (!out)
++		return -EINVAL;
++	out[0] = CTN730_MAKE_HDR(CTN730_MT_CMD, CTN730_INS_HOST_CTRL_WRITE_SESSION_PARAM);
++	out[1] = 0x02;
++	out[2] = 0x00;
++	out[3] = enable ? 0x01 : 0x00;
++	return 4;
++}
++
++static inline int ctn730_build_app_chn_enable(u8 out[2])
++{
++	if (!out)
++		return -EINVAL;
++	out[0] = CTN730_MAKE_HDR(CTN730_MT_CMD, CTN730_INS_APP_CTRL_CHN_ENABLE);
++	out[1] = 0x00;
++	return 2;
++}
++
++/*
++ * Decode a 2-byte WLC-HCI header + optional payload into a structured message.
++ * Mirrors `ctn730_dev_irq_handler` + `ctn730_parse_message` switch tables.
++ */
++static inline int ctn730_decode_frame(const u8 hdr[CTN730_HDR_LEN],
++				      const u8 *payload, size_t payload_buf_len,
++				      struct ctn730_decoded_msg *msg)
++{
++	u8 mt, ins, len;
++
++	if (!hdr || !msg)
++		return -EINVAL;
++
++	mt = CTN730_GET_MT(hdr[0]);
++	ins = CTN730_GET_INS(hdr[0]);
++	len = hdr[1];
++
++	if (len > 0 && (!payload || payload_buf_len < len))
++		return -EMSGSIZE;
++
++	msg->mt = mt;
++	msg->ins = ins;
++	msg->len = len;
++	msg->kind = CTN730_KIND_UNKNOWN;
++	msg->status_or_code = 0;
++	msg->battery_level = -1;
++	msg->overtemp = false;
++	msg->app_chn_more_data = false;
++	msg->is_stuck_state4_candidate = false;
++
++	if (mt == CTN730_MT_RSP) {
++		switch (ins) {
++		case CTN730_INS_HOST_CTRL_DL_OPEN_SESSION:
++		case CTN730_INS_HOST_CTRL_DL_COMMIT_SESSION:
++		case CTN730_INS_HOST_CTRL_DL_WRITE_FLASH:
++		case CTN730_INS_HOST_CTRL_BIST:
++		case CTN730_INS_HOST_CTRL_WRITE_SESSION_PARAM:
++		case CTN730_INS_CHG_ENABLE:
++		case CTN730_INS_CHG_DISABLE:
++		case CTN730_INS_APP_CTRL_CHN_ENABLE:
++		case CTN730_INS_APP_CTRL_CHN_DISABLE:
++		case CTN730_INS_APP_CTRL_CHN_SEND_DATA:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_RSP_STATUS;
++			msg->status_or_code = payload[0];
++			return 0;
++		default:
++			return 0;
++		}
++	}
++
++	if (mt == CTN730_MT_EVT) {
++		switch (ins) {
++		case CTN730_INS_HOST_CTRL_RESET:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_EVT_RESET;
++			msg->status_or_code = payload[0];
++			return 0;
++		case CTN730_INS_CHG_DISABLE:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_EVT_CHG_STOPPED;
++			msg->status_or_code = payload[0];
++			msg->overtemp = (payload[0] == CTN730_CHG_STOP_OVERTEMP);
++			return 0;
++		case CTN730_INS_CHG_DEVICE_STATE:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_EVT_DEVICE_STATE;
++			msg->status_or_code = payload[0];
++			msg->is_stuck_state4_candidate =
++				(len == 1 && payload[0] == CTN730_DEV_STATE_STUCK_RESET_CODE);
++			return 0;
++		case CTN730_INS_CHG_CHARGE_STATE:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_EVT_CHARGE_STATE;
++			msg->status_or_code = payload[0];
++			return 0;
++		case CTN730_INS_CHG_BATTERY_LEVEL:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_EVT_BATTERY_LEVEL;
++			msg->status_or_code = payload[0];
++			/* Stock ARM64: cmp w8, #0xff; csinv w2, w8, wzr, ne */
++			msg->battery_level = (payload[0] == CTN730_BATTERY_LEVEL_UNKNOWN_RAW)
++					     ? -1 : (int)payload[0];
++			return 0;
++		case CTN730_INS_APP_CTRL_CHN_STATE:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_EVT_APP_CHN_STATE;
++			msg->status_or_code = payload[0];
++			return 0;
++		case CTN730_INS_APP_CTRL_CHN_SEND_DATA:
++			msg->kind = CTN730_KIND_EVT_APP_CHN_TX_DONE;
++			return 0;
++		case CTN730_INS_APP_CTRL_CHN_RECEIVE_DATA:
++			if (len < 1)
++				return -EPROTO;
++			msg->kind = CTN730_KIND_EVT_APP_CHN_RX_DATA;
++			msg->status_or_code = payload[0];
++			/* Stock @ 0x804a54: payload[0] == 1 -> last data, else more data. */
++			msg->app_chn_more_data = (payload[0] != 0x01u);
++			return 0;
++		default:
++			return 0;
++		}
++	}
++
++	return -EPROTO;
++}
++
++/*
++ * Check whether repeated EVT 0x92 {0x04} requires a 2000 ms ven_gpio hard reset
++ * (stock `ctn730_dev_irq_handler` triggers reset once elapsed > 300 ms).
++ */
++static inline bool ctn730_watchdog_should_reset(const struct ctn730_decoded_msg *msg,
++						u64 now_ms, u64 *first_seen_ms)
++{
++	if (!msg || !first_seen_ms)
++		return false;
++	if (!msg->is_stuck_state4_candidate) {
++		*first_seen_ms = 0;
++		return false;
++	}
++	if (*first_seen_ms == 0) {
++		*first_seen_ms = now_ms ? now_ms : 1;
++		return false;
++	}
++	if (now_ms > *first_seen_ms &&
++	    (now_ms - *first_seen_ms) > CTN730_STUCK_STATE4_TIMEOUT_MS) {
++		*first_seen_ms = 0;
++		return true;
++	}
++	return false;
++}
++
++#endif /* _TB371FC_CTN730_PROTO_H */

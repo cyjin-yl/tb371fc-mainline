@@ -81,6 +81,39 @@ The series is two patches on top of v7.3.9, in [`patches/tb371fc/`](../patches/t
 - **`sdhci-msm.c`**: `sdhci_pltfm_init()` is device-managed in 7.3, so the error path returns instead of jumping to `pltfm_free`.
 - **`tfa98xx.c`**: `snd_soc_component_get_dapm()` is now `snd_soc_component_to_dapm()`.
 
+## The import as 23 patches
+
+Until 2026-12-24 the import was one patch of 45,000 lines, `0001`. It is now `0001-01` to `0001-23` ([issue #2](https://github.com/cyjin-yl/tb371fc-mainline/issues/2)). Bindings come first, and each patch comes after those that it needs. "Applied" includes small changes for the API of 7.3.
+
+| Patch | Content | From the 6.12 series |
+|---|---|---|
+| 01 | DT bindings | applied |
+| 02 | 150 MHz for SDCC2 | applied |
+| 03 | SD card: switched redriver, 1.8 V pads | applied |
+| 04 | DP drive level of the v4 PHY | applied |
+| 05 | PS5169 redriver | applied |
+| 06 | MM8013: status from the charger | applied |
+| 07 | PM8150B charger | applied |
+| 08 | Dual KTZ8866 backlight | applied |
+| 09 | CTN730 stub, replaced by `0043` | applied |
+| 10, 11, 12 | GT9772, Hi-1339, S5K4H7 | tables moved to files |
+| 13 | TFA98xx codec | applied |
+| 14 | Primary TDM back end | applied |
+| 15 | i2c-hid wake GPIO | applied |
+| 16 | `drm_panel`: agree on a frame rate | hunks placed by hand |
+| 17 | DSI PHY profile of the board | applied; its bit is fixed by `0003` |
+| 18 | Stop the bootloader's timing engines | applied |
+| 19 | DPU catalog entry | rebuilt on 7.3's catalog |
+| 20 | Dual DSI with DSC on one CTL | merged by hand |
+| 21 | Frame rate change without a modeset | merged by hand |
+| 22 | The two panels | merged by hand |
+| 23 | NT36523 touch and pen | applied |
+
+- **Numbers from `0002` on did not change.** Commits, documents and logs name patches by these numbers.
+- **`0003` is not folded into 17,** and `0043` not into 09, so the split changes no code. For a bisect on the tablet this means: there is no board before `0002`, and the panel needs `0003` and `0004`.
+- **Checked:** `git am` of `patches/tb371fc`, `patches/mainline-7.3` and `patches/npu` on v7.3.10 gives the same tree with the old and the new files (`600b7c7f75df`).
+- **Built after every patch** (2026-12-24, `Image` and all modules, the configuration of the tablet): all 23 steps build. 22 of them without a compiler warning; `0001-13` has 40, all in the imported TFA98xx driver (18 missing prototypes and 10 enum conversions among them), the same code as before the split. Only the state after the whole series has run on the tablet.
+
 ## Static checks before the build
 
 A full build takes tens of minutes. It also stops at the first failing directory, so each run shows only a few errors. Two static checks find a whole porting round's problems in about two minutes instead.

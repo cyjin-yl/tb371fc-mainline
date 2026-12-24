@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] drm/msm/dpu: add a catalog entry for the Lenovo TB371FC
+
+SM8250's catalog with a plane line width of 1880, the value the display
+was verified with: wide linear planes are split through multirect.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../msm/disp/dpu1/catalog/dpu_6_0_sm8250.h    | 43 +++++++++++++++++++
+ .../gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h    |  1 +
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c       |  1 +
+ 3 files changed, 45 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
+index 0e311d54e..0750e9345 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/catalog/dpu_6_0_sm8250.h
+@@ -18,6 +18,21 @@ static const struct dpu_caps sm8250_dpu_caps = {
+ 	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
+ };
+ 
++/*
++ * TB371FC: the same DPU, with the plane line width the 6.12 display work was
++ * verified with (wide linear planes split through multirect).
++ */
++static const struct dpu_caps tb371fc_dpu_caps = {
++	.max_mixer_width = DEFAULT_DPU_OUTPUT_LINE_WIDTH,
++	.max_mixer_blendstages = 0xb,
++	.has_src_split = true,
++	.has_dim_layer = true,
++	.has_idle_pc = true,
++	.has_3d_merge = true,
++	.max_linewidth = 1880,
++	.pixel_ram_size = DEFAULT_PIXEL_RAM_SIZE,
++};
++
+ static const struct dpu_mdp_cfg sm8250_mdp = {
+ 	.name = "top_0",
+ 	.base = 0x0, .len = 0x494,
+@@ -383,4 +398,32 @@ const struct dpu_mdss_cfg dpu_sm8250_cfg = {
+ 	.perf = &sm8250_perf_data,
+ };
+ 
++/* All resources are SM8250's; only the caps differ. */
++const struct dpu_mdss_cfg dpu_tb371fc_cfg = {
++	.mdss_ver = &sm8250_mdss_ver,
++	.caps = &tb371fc_dpu_caps,
++	.mdp = &sm8250_mdp,
++	.cdm = &dpu_cdm_5_x,
++	.ctl_count = ARRAY_SIZE(sm8250_ctl),
++	.ctl = sm8250_ctl,
++	.sspp_count = ARRAY_SIZE(sm8250_sspp),
++	.sspp = sm8250_sspp,
++	.mixer_count = ARRAY_SIZE(sm8250_lm),
++	.mixer = sm8250_lm,
++	.dspp_count = ARRAY_SIZE(sm8250_dspp),
++	.dspp = sm8250_dspp,
++	.dsc_count = ARRAY_SIZE(sm8250_dsc),
++	.dsc = sm8250_dsc,
++	.pingpong_count = ARRAY_SIZE(sm8250_pp),
++	.pingpong = sm8250_pp,
++	.merge_3d_count = ARRAY_SIZE(sm8250_merge_3d),
++	.merge_3d = sm8250_merge_3d,
++	.intf_count = ARRAY_SIZE(sm8250_intf),
++	.intf = sm8250_intf,
++	.vbif = &sdm845_vbif,
++	.wb_count = ARRAY_SIZE(sm8250_wb),
++	.wb = sm8250_wb,
++	.perf = &sm8250_perf_data,
++};
++
+ #endif
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+index f45faf873..c874ecbba 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_catalog.h
+@@ -781,6 +781,7 @@ extern const struct dpu_mdss_cfg dpu_sm8150_cfg;
+ extern const struct dpu_mdss_cfg dpu_sc8180x_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm7150_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm8250_cfg;
++extern const struct dpu_mdss_cfg dpu_tb371fc_cfg;
+ extern const struct dpu_mdss_cfg dpu_sc7180_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm6115_cfg;
+ extern const struct dpu_mdss_cfg dpu_sm6125_cfg;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index 8a3103172..71e638c60 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -1542,6 +1542,7 @@ static const struct of_device_id dpu_dt_match[] = {
+ 	{ .compatible = "qcom,sm6375-dpu", .data = &dpu_sm6375_cfg, },
+ 	{ .compatible = "qcom,sm7150-dpu", .data = &dpu_sm7150_cfg, },
+ 	{ .compatible = "qcom,sm8150-dpu", .data = &dpu_sm8150_cfg, },
++	{ .compatible = "lenovo,tb371fc-dpu", .data = &dpu_tb371fc_cfg, },
+ 	{ .compatible = "qcom,sm8250-dpu", .data = &dpu_sm8250_cfg, },
+ 	{ .compatible = "qcom,sm8350-dpu", .data = &dpu_sm8350_cfg, },
+ 	{ .compatible = "qcom,sm8450-dpu", .data = &dpu_sm8450_cfg, },

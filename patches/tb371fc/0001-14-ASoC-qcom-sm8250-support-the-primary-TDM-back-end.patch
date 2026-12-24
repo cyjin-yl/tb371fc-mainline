@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] ASoC: qcom: sm8250: support the primary TDM back end
+
+The speaker amplifiers of the Lenovo TB371FC are on the primary TDM
+interface: four 32-bit slots at 48 kHz, one channel in each.
+
+Also the microphone test card used for bring-up. It is only used with a
+device tree with the compatible "lenovo,tb371fc-mic-diagnostic".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ sound/soc/qcom/sm8250.c | 154 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 153 insertions(+), 1 deletion(-)
+
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+index 76dc3a3f4..eea946ee1 100644
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -2,7 +2,9 @@
+ // Copyright (c) 2020, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
++#include <dt-bindings/sound/qcom,q6asm.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+@@ -17,6 +19,13 @@
+ #include "sdw.h"
+ 
+ #define MI2S_BCLK_RATE		1536000
++/* Primary TDM back end: four 32-bit slots at 48 kHz, one channel per slot. */
++#define TDM_SLOTS		4
++#define TDM_SLOT_WIDTH		32
++#define TDM_BCLK_RATE		(48000 * TDM_SLOTS * TDM_SLOT_WIDTH)
++
++/* Byte offset of each channel in the TDM frame. */
++static const unsigned int sm8250_tdm_slot_offset[TDM_SLOTS] = { 0, 4, 8, 12 };
+ 
+ struct sm8250_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+@@ -63,9 +72,21 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 	struct snd_interval *channels = hw_param_interval(params,
+ 					SNDRV_PCM_HW_PARAM_CHANNELS);
+ 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++
++	/* This diagnostic accepts 16-bit samples in 32-bit wire slots. */
++	if (cpu_dai->id == PRIMARY_TDM_RX_0 &&
++	    of_machine_is_compatible("lenovo,tb371fc-audio-diagnostic")) {
++		int ret = snd_mask_refine_set(fmt, (__force unsigned int)SNDRV_PCM_FORMAT_S16_LE);
++
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	rate->min = rate->max = 48000;
+ 	channels->min = channels->max = 2;
++	if (cpu_dai->id == PRIMARY_TDM_RX_0)
++		channels->min = channels->max = TDM_SLOTS;
+ 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+ 
+ 	return 0;
+@@ -78,6 +99,7 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+ 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	int ret;
+ 
+ 	switch (cpu_dai->id) {
+ 	case PRIMARY_MI2S_RX:
+@@ -128,6 +150,14 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
+ 		snd_soc_dai_set_fmt(cpu_dai, fmt);
+ 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
+ 		break;
++	case PRIMARY_TDM_RX_0:
++		/* The codecs take their TDM format from their own setup. */
++		ret = snd_soc_dai_set_sysclk(cpu_dai,
++			Q6AFE_LPASS_CLK_ID_PRI_TDM_IBIT,
++			TDM_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
++		if (ret)
++			return ret;
++		break;
+ 	default:
+ 		break;
+ 	}
+@@ -153,9 +183,32 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
+ 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
+ }
+ 
++static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int ret;
++
++	if (cpu_dai->id == PRIMARY_TDM_RX_0) {
++		ret = snd_soc_dai_set_tdm_slot(cpu_dai, 0, GENMASK(TDM_SLOTS - 1, 0),
++					       TDM_SLOTS, TDM_SLOT_WIDTH);
++		if (ret)
++			return ret;
++
++		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL, TDM_SLOTS,
++						  sm8250_tdm_slot_offset);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static const struct snd_soc_ops sm8250_be_ops = {
+ 	.startup = sm8250_snd_startup,
+ 	.shutdown = qcom_snd_sdw_shutdown,
++	.hw_params = sm8250_snd_hw_params,
+ 	.hw_free = sm8250_snd_hw_free,
+ 	.prepare = sm8250_snd_prepare,
+ };
+@@ -175,6 +228,97 @@ static void sm8250_add_be_ops(struct snd_soc_card *card)
+ 	}
+ }
+ 
++/*
++ * These settings belong only to the explicitly tagged diagnostic card.
++ * Its one known input is AMIC1, not the unqualified dual-SoundWire route.
++ */
++static int sm8250_mic_fe_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	int ret;
++
++	if (substream->stream != SNDRV_PCM_STREAM_CAPTURE)
++		return -EINVAL;
++
++	ret = snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
++					   SNDRV_PCM_FMTBIT_S16_LE);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_pcm_hw_constraint_single(runtime, SNDRV_PCM_HW_PARAM_RATE,
++					   48000);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_pcm_hw_constraint_single(runtime, SNDRV_PCM_HW_PARAM_CHANNELS,
++					   1);
++	return ret < 0 ? ret : 0;
++}
++
++static const struct snd_soc_ops sm8250_mic_fe_ops = {
++	.startup = sm8250_mic_fe_startup,
++};
++
++static int sm8250_mic_be_fixup(struct snd_soc_pcm_runtime *rtd,
++			      struct snd_pcm_hw_params *params)
++{
++	const struct snd_interval rate = { .min = 48000, .max = 48000, .integer = 1 };
++	const struct snd_interval channels = { .min = 1, .max = 1, .integer = 1 };
++	int ret;
++
++	ret = snd_mask_refine_set(hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT),
++				  (__force unsigned int)SNDRV_PCM_FORMAT_S16_LE);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_interval_refine(hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE),
++				  &rate);
++	if (ret < 0)
++		return ret;
++
++	ret = snd_interval_refine(hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS),
++				  &channels);
++	return ret < 0 ? ret : 0;
++}
++
++static int sm8250_add_mic_diagnostic_ops(struct snd_soc_card *card)
++{
++	struct snd_soc_dai_link *link, *fe = NULL, *be = NULL;
++	int i;
++
++	if (card->num_links != 2)
++		goto invalid;
++
++	for_each_card_prelinks(card, i, link) {
++		if (!fe && link->dynamic && !link->no_pcm &&
++		    link->id == MSM_FRONTEND_DAI_MULTIMEDIA2 &&
++		    link->num_codecs == 1) {
++			fe = link;
++		} else if (!be && !link->dynamic && link->no_pcm &&
++			   link->id == TX_CODEC_DMA_TX_3 &&
++			   link->num_codecs == 3) {
++			be = link;
++		} else {
++			goto invalid;
++		}
++	}
++
++	if (!fe || !be)
++		goto invalid;
++
++	fe->capture_only = 1;
++	fe->ops = &sm8250_mic_fe_ops;
++	be->capture_only = 1;
++	/* Do not install the headset jack/MBHC start callback. */
++	be->be_hw_params_fixup = sm8250_mic_be_fixup;
++	be->ops = &sm8250_be_ops;
++	return 0;
++
++invalid:
++	return dev_err_probe(card->dev, -EINVAL,
++			     "TB371FC mic diagnostic requires one capture FE and BE\n");
++}
++
+ static int sm8250_platform_probe(struct platform_device *pdev)
+ {
+ 	struct snd_soc_card *card;
+@@ -200,7 +344,15 @@ static int sm8250_platform_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	card->driver_name = of_device_get_match_data(dev);
+-	sm8250_add_be_ops(card);
++	if (of_machine_is_compatible("lenovo,tb371fc-mic-diagnostic")) {
++		if (!of_machine_is_compatible("lenovo,tb371fc"))
++			return -EINVAL;
++		ret = sm8250_add_mic_diagnostic_ops(card);
++		if (ret)
++			return ret;
++	} else {
++		sm8250_add_be_ops(card);
++	}
+ 	return devm_snd_soc_register_card(dev, card);
+ }
+ 

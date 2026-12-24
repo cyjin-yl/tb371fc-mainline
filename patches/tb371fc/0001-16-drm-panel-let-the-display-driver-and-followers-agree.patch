@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] drm/panel: let the display driver and followers agree on a
+ frame rate
+
+drm_panel_set_refresh() tells a panel that the display controller changed
+the frame rate without a modeset.
+
+drm_panel_lock_refresh() lets a follower ask for one frame rate, for
+example an in-cell pen digitizer that only works at one. The display
+driver applies it and the user's mode stays as it is.
+
+The display driver and the touch driver later in this series use both.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/gpu/drm/drm_panel.c | 59 +++++++++++++++++++++++++++++++++++++
+ include/drm/drm_panel.h     | 40 +++++++++++++++++++++++++
+ 2 files changed, 99 insertions(+)
+
+diff --git a/drivers/gpu/drm/drm_panel.c b/drivers/gpu/drm/drm_panel.c
+index f8f6082e6..472f92500 100644
+--- a/drivers/gpu/drm/drm_panel.c
++++ b/drivers/gpu/drm/drm_panel.c
+@@ -282,6 +282,65 @@ void drm_panel_enable(struct drm_panel *panel)
+ }
+ EXPORT_SYMBOL(drm_panel_enable);
+ 
++/**
++ * drm_panel_set_refresh - tell a panel about a seamless frame-rate change
++ * @panel: DRM panel
++ * @vrefresh: new frame rate in Hz
++ *
++ * Called by the display controller after it changed only the porches of a
++ * running video stream. Panels that need to know the frame rate (for
++ * example to tell an in-cell touch controller) implement set_refresh.
++ *
++ * Return: 0 on success or a negative error code.
++ */
++int drm_panel_set_refresh(struct drm_panel *panel, unsigned int vrefresh)
++{
++	if (!panel || !panel->prepared || !panel->funcs ||
++	    !panel->funcs->set_refresh)
++		return 0;
++
++	return panel->funcs->set_refresh(panel, vrefresh);
++}
++EXPORT_SYMBOL(drm_panel_set_refresh);
++
++/**
++ * drm_panel_lock_refresh - a follower needs the panel at one frame rate
++ * @panel: DRM panel
++ * @vrefresh: required rate in Hz, or 0 to release the requirement
++ *
++ * The display driver registered with drm_panel_set_refresh_lock_notify()
++ * applies the rate while keeping the user's mode, when it can do so without
++ * a modeset, and restores the user's rate on release. May sleep.
++ */
++void drm_panel_lock_refresh(struct drm_panel *panel, unsigned int vrefresh)
++{
++	void (*notify)(struct drm_panel *panel, void *data);
++
++	if (!panel || READ_ONCE(panel->refresh_lock) == vrefresh)
++		return;
++
++	WRITE_ONCE(panel->refresh_lock, vrefresh);
++	notify = READ_ONCE(panel->refresh_lock_notify);
++	if (notify)
++		notify(panel, READ_ONCE(panel->refresh_lock_data));
++}
++EXPORT_SYMBOL(drm_panel_lock_refresh);
++
++/**
++ * drm_panel_set_refresh_lock_notify - register the refresh-lock consumer
++ * @panel: DRM panel
++ * @notify: called after &drm_panel.refresh_lock changes
++ * @data: argument for @notify
++ */
++void drm_panel_set_refresh_lock_notify(struct drm_panel *panel,
++				       void (*notify)(struct drm_panel *panel, void *data),
++				       void *data)
++{
++	WRITE_ONCE(panel->refresh_lock_data, data);
++	WRITE_ONCE(panel->refresh_lock_notify, notify);
++}
++EXPORT_SYMBOL(drm_panel_set_refresh_lock_notify);
++
+ /**
+  * drm_panel_disable - disable a panel
+  * @panel: DRM panel
+diff --git a/include/drm/drm_panel.h b/include/drm/drm_panel.h
+index b87323443..04442c7ed 100644
+--- a/include/drm/drm_panel.h
++++ b/include/drm/drm_panel.h
+@@ -71,6 +71,14 @@ enum drm_panel_orientation;
+  * does not need to implement the functionality to enable/disable backlight.
+  */
+ struct drm_panel_funcs {
++	/**
++	 * @set_refresh:
++	 *
++	 * Optional. The display controller changed the frame rate seamlessly
++	 * (porches only, no disable/unprepare cycle); tell the panel.
++	 */
++	int (*set_refresh)(struct drm_panel *panel, unsigned int vrefresh);
++
+ 	/**
+ 	 * @prepare:
+ 	 *
+@@ -268,6 +276,32 @@ struct drm_panel {
+ 	 */
+ 	bool prepare_prev_first;
+ 
++	/**
++	 * @refresh_lock:
++	 *
++	 * Frame rate in Hz a follower needs right now (0: none), e.g. an
++	 * in-cell pen digitizer that only syncs at one rate. Set with
++	 * drm_panel_lock_refresh(); applied by the display driver.
++	 */
++	unsigned int refresh_lock;
++
++	/** @refresh_lock_notify: display driver callback for @refresh_lock. */
++	void (*refresh_lock_notify)(struct drm_panel *panel, void *data);
++
++	/** @refresh_lock_data: argument for @refresh_lock_notify. */
++	void *refresh_lock_data;
++
++	/**
++	 * @refresh_modes:
++	 *
++	 * The panel's modes, for the display driver to pick the one that
++	 * satisfies @refresh_lock without a modeset.
++	 */
++	const struct drm_display_mode *refresh_modes;
++
++	/** @num_refresh_modes: number of entries in @refresh_modes. */
++	unsigned int num_refresh_modes;
++
+ 	/**
+ 	 * @prepared:
+ 	 *
+@@ -294,6 +328,12 @@ struct drm_panel {
+ 	struct kref refcount;
+ };
+ 
++int drm_panel_set_refresh(struct drm_panel *panel, unsigned int vrefresh);
++void drm_panel_lock_refresh(struct drm_panel *panel, unsigned int vrefresh);
++void drm_panel_set_refresh_lock_notify(struct drm_panel *panel,
++				       void (*notify)(struct drm_panel *panel, void *data),
++				       void *data);
++
+ void *__devm_drm_panel_alloc(struct device *dev, size_t size, size_t offset,
+ 			     const struct drm_panel_funcs *funcs,
+ 			     int connector_type);
