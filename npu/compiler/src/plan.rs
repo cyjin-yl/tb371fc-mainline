@@ -268,7 +268,7 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             buffers("output", p.nout, 16, 1024 / n)?;
             if depthwise {
                 buffers("weight", p.nw, 8, 1024 / (k * z.e.max(s.bytes)))?;
-                if (d * z.ny * p.nx) % p.nout != 0 {
+                if !(d * z.ny * p.nx).is_multiple_of(p.nout) {
                     fail!("{} output buffers for {} parts", p.nout, d * z.ny * p.nx);
                 }
             } else if p.nw != 1 {

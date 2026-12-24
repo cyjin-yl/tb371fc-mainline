@@ -330,25 +330,34 @@ fn main() {
             }
         };
         let s = sample(dir);
-        let mut search = Search { l: &l, s: &s, best: (0, String::from("no plan")), left: 3000 };
-        match search.run(&mut Vec::new(), &Memory::new(&l), 0x80) {
-            Some(c) => {
+        // The sample may have one more copy at the end.
+        let mut all = vec![l.clone()];
+        all.extend(l.with_copy());
+        let mut best = (0, String::from("no plan"));
+        let found = all.iter().find_map(|l| {
+            let mut search = Search { l, s: &s, best: best.clone(), left: 3000 };
+            let c = search.run(&mut Vec::new(), &Memory::new(l), 0x80);
+            best = search.best;
+            Some((l, c?))
+        });
+        match found {
+            Some((l, c)) => {
                 let same = own_plans == c.plans;
                 equal += 1;
                 own += u32::from(same);
                 table[kind(g)][0] += 1;
                 table[kind(g)][1] += u32::from(same);
-                let plans = plan_texts(&l, &c.plans);
+                let plans = plan_texts(l, &c.plans);
                 // What our compiler makes of the same plans must be the equal
                 // file too, not one with other places, numbers or order.
-                let normal = compile_with(&l, &c.plans).unwrap();
+                let normal = compile_with(l, &c.plans).unwrap();
                 let mut note = String::new();
                 if c.relocations != normal.relocations {
                     note += ", other places between layers";
                     moved += 1;
                 } else if c.file != normal.file {
                     let same = |o: &&[Buffer; 3]| {
-                        compile_order(&l, &c.plans, **o, None).is_ok_and(|x| x.file == c.file)
+                        compile_order(l, &c.plans, **o, None).is_ok_and(|x| x.file == c.file)
                     };
                     let order = ORDERS.iter().find(same);
                     note += &format!(", other order of records {order:?}");
@@ -371,7 +380,7 @@ fn main() {
             None => {
                 different += 1;
                 table[kind(g)][2] += 1;
-                println!("{name}: different, {}", search.best.1);
+                println!("{name}: different, {}", best.1);
             }
         }
     }
