@@ -29,7 +29,7 @@ npuc compile GRAPH OUT-DIR          write network.bin, constants.bin, patches.tx
 npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
                                     run in software; several inputs: file names with commas
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU
-npuc check GRAPH HASH               run on the NPU with five test inputs and compare with software
+npuc check GRAPH HASH [INPUT...]    run on the NPU with these or five other test inputs and compare with software
 ```
 
 Input and output files are NHWC bytes. `run` and `check` want the hash of the network (from `compile`), so that nobody starts another network than the one that was checked. **Only run a network that `compare` found equal to a sample.** A wrong address in a network can write to a wrong place, and the driver cannot check it.
@@ -64,13 +64,14 @@ concat from=sum,small
 - `softmax beta=1` can be the last line. It runs on the CPU, and the output file has `f32` instead of bytes.
 - `form=few` on a first convolution with 1 to 15 input channels takes the form with planes as input, 3 bytes instead of 32 for each point of an RGB image. It rounds twice (16 bits, then 8 bits), so some results differ by 1 from the normal form; `reference` does the same. Without it the normal form is used.
 - `form=few16` is the same with one layer less: the depthwise convolution or max pooling that follows reads the 16 bit values itself.
+- `places at=N,...` fixes the places of the tensors between layers in the intermediate buffer, in the order in which they are written.
 - `plan=...` fixes the free decisions of a layer (`compile` prints them; with `/` between them if the layer needs several steps, such as the copies of a concat). Without it the compiler takes the plan with the fewest parts.
 
 As a library: `npuc::compile(&Graph)`, `npuc::lower` (graph to layers of the file), `npuc::reference::run`, `npuc::drm::Device`.
 
 ### Long networks
 
-A file has 10 layers at most, the largest number in the samples. The format page has no rule for more. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part reads the output of the one before, so a cut is only possible where one tensor is enough for the rest. `run` and `check` then take the hashes of all parts with commas; this has not run on the NPU.
+A file has up to 70 layers, in chunks of at most 30720 bytes, the largest values in the samples. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part reads the output of the one before, so a cut is only possible where one tensor is enough for the rest. `run` and `check` then take the hashes of all parts with commas. Neither several chunks nor several files have run on the NPU.
 
 ### Check of all addresses
 
@@ -99,7 +100,7 @@ If an activation cuts off a part of the range that the model has for a tensor, o
 
 ### A complete network: MobileNet v1 0.25, 128x128
 
-[mobilenet_v1_0.25_128_quant.tgz](https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_08_02/mobilenet_v1_0.25_128_quant.tgz), listed in `research/slim/nets/mobilenet_v1.md` of [tensorflow/models](https://github.com/tensorflow/models). That repository is under Apache 2.0, but the archive has no licence text of its own, so the weights are not in our repository. SHA-256 of the `.tflite` file: `3799e7cdb3ec44beacaf47ef5c884111c919e51bb50b34ac836244b08d4b953b`. The larger one, 1.0 with 224x224, is refused: its depthwise layers have more than 256 channels.
+[mobilenet_v1_0.25_128_quant.tgz](https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_08_02/mobilenet_v1_0.25_128_quant.tgz), listed in `research/slim/nets/mobilenet_v1.md` of [tensorflow/models](https://github.com/tensorflow/models). That repository is under Apache 2.0, but the archive has no licence text of its own, so the weights are not in our repository. SHA-256 of the `.tflite` file: `3799e7cdb3ec44beacaf47ef5c884111c919e51bb50b34ac836244b08d4b953b`. The larger one, 1.0 with 224x224, has not been tried again since depthwise layers may have more than 256 channels.
 
 `examples/tflite.py` compares our **software reference** with LiteRT 2.5.0. Three photos, noise and a grey image, 29 layers:
 
@@ -108,28 +109,28 @@ If an activation cuts off a part of the range that the model has for a tensor, o
 - This model is that sensitive: the two kernel sets of LiteRT itself, reference and default, differ by up to 85 in the same layer, and by up to 5 in the last one, with 0.13 % unequal bytes, all by 1, in the first layer.
 - **Best class**: equal for 4 of 5 inputs. In the fifth, LiteRT gives two classes exactly the same value (0.246) and we the second of them (0.295 against 0.227). The largest difference of a probability is 0.068. Whether the accuracy on many images changes has not been measured.
 
-The network becomes 3 files with 10, 10 and 9 layers and 115 transfer blocks, all inside their buffers. `compare` also writes the form of every layer of an equal sample (sizes, kernel, padding, plan) to `checked.txt`. Against these 705 forms:
+The network is one file with 29 layers, 2 chunks and 115 transfer blocks, all inside their buffers. The stock compiler was given the same layers with other weights (`whole-0` to `whole-2`), and our files for these are equal byte for byte. With the real weights and the plans and places of such a sample,
 
-| | Layers |
-|---|---|
-| Same sizes and same plan as a sample | **none of the 29** |
-| Samples with the same operation, kernel, stride, number of channel groups and schedule, but other sizes | 0 to 23 |
-| No such sample | 24 to 28: 1x1 from 4 to 8, 8 to 8 and 8 to 32 groups, depthwise with 8 groups, average pooling 4x4 with 8 groups |
+```
+compare structure GRAPH SAMPLE-DIR OUT-GRAPH
+```
 
-So **none of the three files is proven by a sample**. The 721 equal files say that the same code writes such forms correctly in other sizes, and the check says that the blocks stay in their buffers, no more. The way to a proof: compile the same three parts with the stock compiler and let `compare` look at them. There are 20 different forms.
+says whether every word outside of the weights and biases is the same, except the shifts, the factor m and the zero points. It prints yes or no and the kinds of words that differ. SAMPLE-DIR must have `exact true` in the `checked.txt` that a run of `compare` wrote. The answer for this network is **yes**.
+
+`examples/run-model.sh` prepares and runs it with photos: model checksum, structure, bounds, hash, then the NPU, every byte against `npuc reference`, the time of each run, and the kernel messages after it. It has **not run on the NPU yet**.
 
 ## Supported
 
 | | |
 |---|---|
 | Operations | convolution, 1x1 convolution, depthwise convolution, max pooling, average pooling with and without padding, copy with another range, add, concat in depth |
-| Networks | chains and branches, up to 10 layers in a file; longer ones in several files |
+| Networks | chains and branches, up to 70 layers in a file; longer ones in several files |
 | Padding | `same`, `valid` |
 | Kernel | up to 49 values (7x7); max pooling 64, average pooling without padding 168, convolution with schedule B 315 |
 | Width of the input | up to 224 (500 with `form=few`), cut into parts next to each other in x where needed |
 | Input channels | 1 or more; 1 to 15 also as planes (`form=few`, `form=few16`) |
 | Schedules | A, B, C, and D for 1x1 with many outputs |
-| Channels | depthwise, pooling and copy up to 256 |
+| Channels | depthwise and pooling without padding up to 1024 |
 
 Everything else stops with a message that names the layer and the reason: other operations or fields, larger kernels, wrong sizes of the weight or bias files, padding when the input range does not include 0, a range that needs factors that do not fit. The limits are the sizes of the local memories and the largest values in the format page, not known limits of the hardware. The full list is in `src/plan.rs` and `src/few.rs`.
 
@@ -147,6 +148,8 @@ Not supported: an add of the result of a layer with itself (of an input of the n
 examples/prepare.py CORPUS OUT
 cargo run --release --example compare OUT/*
 ```
+
+**Newer samples** (292, with networks of 29 layers, zero points outside of 0 to 255, more channels): 8 were left out by an old `prepare.py`, 271 were equal, 13 different. 46 of the equal ones we refuse to compile for a run: 42 with a zero point outside of 0 to 255, 4 with padding at the bottom in two parts. Changes for 12 of the 13 are in the code, but only the three `whole` samples were compared again since. The table below is from before these changes and has to be made again.
 
 2026-12-24, 723 different samples: 327 of the first series, 257 random networks, and 139 single layers with 129 to 224 columns.
 

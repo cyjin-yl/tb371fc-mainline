@@ -304,7 +304,7 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
     let conv = s.kind == Kind::Conv;
     let zw = j.f.out.zw as u8;
     let (d, o) = (s.groups_in(), s.groups_out());
-    let mut bias: Vec<u8> = quant::bias(&weights.bias, j.f.input, weights.range.quant()?)?
+    let mut bias: Vec<u8> = quant::bias(&weights.bias, j.f.input, weights.range.quant()?, s.bytes)?
         .iter()
         .flat_map(|b| b.to_le_bytes())
         .collect();

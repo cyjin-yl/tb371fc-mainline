@@ -7,6 +7,7 @@ use std::path::Path;
 use npuc::check::{Use, check};
 use npuc::graph::Weights;
 use npuc::network::Buffer;
+use npuc::quant::Quant;
 use npuc::reference::{Rounding, run, run_plans};
 use npuc::tensor::Form;
 use npuc::text::parse;
@@ -170,6 +171,13 @@ fn few_channels() {
     let input = [(0..60 * 70 * 3u32).map(|i| (i * i % 251) as u8).collect()];
     let a = run(&g, &input, Rounding::default()).unwrap();
     assert!(a.iter().any(|x| *x != a[0]));
+    // Biases in steps of 8 bit inputs mean the same for a layer that reads 16 bit values.
+    let (input, scale) = (Quant { scale: 0.02, zero: 0 }, Quant { scale: 0.01, zero: 3 });
+    let wide = Quant { scale: 0.02 / 257.0, zero: 0 };
+    let raw = npuc::quant::bias(&Bias::Raw(vec![500, -70]), wide, scale, 2).unwrap();
+    assert_eq!(raw, [500 * 257, -70 * 257]);
+    assert_eq!(npuc::quant::bias(&Bias::Real(vec![0.1, -0.014]), wide, scale, 2).unwrap(), raw);
+    assert_eq!(npuc::quant::bias(&Bias::Raw(vec![500]), input, scale, 1).unwrap(), [500]);
     let want = Form::Planes { rows: 60, slots: 5, top: 0, left: 1, fill: 0 };
     // Two layers for the convolution, or one if the pooling reads the 16 bit values.
     for (raw, layers) in [(false, 3), (true, 2)] {

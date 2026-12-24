@@ -151,8 +151,9 @@ impl Means {
     }
 }
 
-/// The biases in units of input scale * weight scale.
-pub fn bias(b: &Bias, input: Quant, weights: Quant) -> Result<Vec<i32>> {
+/// The biases in units of input scale * weight scale. `bytes` is the size of an input value: raw
+/// biases count in steps of 8 bit values, and 16 bit values have 257 steps for each of these.
+pub fn bias(b: &Bias, input: Quant, weights: Quant, bytes: u32) -> Result<Vec<i32>> {
     let unit = f64::from(input.scale) * f64::from(weights.scale);
     let one = |x: f64| {
         let r = rnd(x);
@@ -163,7 +164,10 @@ pub fn bias(b: &Bias, input: Quant, weights: Quant) -> Result<Vec<i32>> {
     };
     match b {
         Bias::Real(v) => v.iter().map(|x| one(x / unit)).collect(),
-        Bias::Raw(v) => Ok(v.clone()),
+        Bias::Raw(v) => {
+            let steps = if bytes == 2 { 257.0 } else { 1.0 };
+            v.iter().map(|&x| one(f64::from(x) * steps)).collect()
+        }
         Bias::Scaled { values, range } => {
             let step = (f64::from(range.max) - f64::from(range.min)) / 4294967296.0 / unit;
             values.iter().map(|&v| one(f64::from(v) * step)).collect()

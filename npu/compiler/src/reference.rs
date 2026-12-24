@@ -79,7 +79,7 @@ pub fn run_layers(
         if raw(plan) {
             bytes[step.to] = 2;
         }
-        let result = one(l, i, &f, plan, rounding, &data).map_err(|e| at_step(l, i, e))?;
+        let result = one(l, i, &f, plan, rounding, &data, bytes[step.from[0]]).map_err(|e| at_step(l, i, e))?;
         // A part of a concat is only some of the channels.
         let (o, all) = (step.shape.o as usize, l.tensors[step.to].size.2 as usize);
         let first = step.group as usize * 32;
@@ -121,6 +121,7 @@ fn one(
     plan: Option<&LayerPlan>,
     r: Rounding,
     all: &[Vec<u16>],
+    bytes: u32,
 ) -> Result<Vec<u16>> {
     let step = &l.steps[i];
     let (s, data) = (step.shape, &all[step.from[0]][..]);
@@ -131,7 +132,7 @@ fn one(
     };
     let zi = i64::from(f.out.zi);
     if let Some(w) = &step.weights {
-        let bias = quant::bias(&w.bias, f.input, w.range.quant()?)?;
+        let bias = quant::bias(&w.bias, f.input, w.range.quant()?, bytes)?;
         return Ok(weighted(data, &s, &w.data, &bias, &f.out, &finish));
     }
     let d = s.d as usize;
