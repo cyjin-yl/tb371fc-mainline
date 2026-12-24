@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Puts the layers together: network file, constants, patch list.
 
-use crate::emit::{self, ADDRESS_WORD, Job, Role};
+use crate::emit::{self, ADDRESS_WORD, Factors, GAP_WORD, Job, Piece, Role};
 use crate::few;
-use crate::graph::{Graph, Op, Shape};
-use crate::plan::{self, LayerPlan, Schedule};
-use crate::quant::{self, Output, Quant};
+use crate::graph::{Graph, Kind, Shape};
+use crate::lower::{Lowered, Place, lower};
+use crate::plan::{self, Geometry, LayerPlan, Schedule};
+use crate::quant::{self, Means, Output};
 use crate::tensor::Form;
-use crate::{Result, fail, up};
+use crate::{Error, Result, fail, up};
 
 const HEADER: u32 = 0x40;
 /// Tensors above this size are refused. Keeps the arithmetic in 32 bits.
 const MAX_TENSOR: u64 = 64 << 20;
+/// The largest file in the samples.
+const MAX_LAYERS: usize = 10;
 
 /// Which buffer a record of the relocation table is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Buffer {
-    Input,
+    Input(usize),
     Output,
     Intermediate,
     Constants,
@@ -29,6 +32,9 @@ pub struct Relocation {
     /// relative to the chunk
     pub place: u32,
     pub value: u32,
+    /// For the output of a layer between layers: the number of the tensor and the
+    /// distance from its start.
+    pub writes: Option<(usize, u32)>,
 }
 
 /// One entry of the patch list for the firmware, without the final one.
@@ -49,16 +55,16 @@ pub struct Compiled {
     pub intermediate_size: usize,
     /// Bytes of the output buffer. Can be more than the tensor has.
     pub output_size: usize,
-    pub input: (u32, u32, u32),
-    pub input_form: Form,
+    pub inputs: Vec<(u32, u32, u32)>,
+    pub input_forms: Vec<Form>,
     pub output: (u32, u32, u32),
-    /// Columns of the output in memory. Can be more than the output has.
-    pub output_width: u32,
     /// Layers in the file; the form for few channels has two for one operation.
     pub layers: u32,
     pub relocations: Vec<Relocation>,
-    pub input_patch: Patch,
+    /// One for each layer that reads an input of the network. Input `i` has the number `1 + i`.
+    pub input_patches: Vec<Patch>,
     pub output_patch: Patch,
+    /// One for each step of [`lower`].
     pub plans: Vec<LayerPlan>,
 }
 
@@ -76,7 +82,7 @@ impl Compiled {
             let base = match r.buffer {
                 Buffer::Constants => constants,
                 Buffer::Intermediate => intermediate,
-                Buffer::Input | Buffer::Output => continue,
+                Buffer::Input(_) | Buffer::Output => continue,
             };
             let at = (HEADER + r.place) as usize;
             file[at..at + 4].copy_from_slice(&base.wrapping_add(r.value).to_le_bytes());
@@ -96,102 +102,198 @@ fn bytes(words: &[u32]) -> impl Iterator<Item = u8> + '_ {
     words.iter().flat_map(|w| w.to_le_bytes())
 }
 
-/// Quantisation of the input, then of the output of every layer, and the factors.
-pub fn factors(graph: &Graph) -> Result<(Quant, Vec<Output>)> {
-    let first = graph.range.quant()?;
-    let mut range = graph.range;
-    let mut all = Vec::new();
-    for (i, l) in graph.layers.iter().enumerate() {
-        let at = |e: crate::Error| crate::Error(format!("layer {i}: {e}"));
-        let q = range.quant().map_err(at)?;
-        all.push(match &l.op {
-            Op::Conv { weights, out, .. } | Op::Depthwise { weights, out } => {
-                let zw = weights.range.quant().map_err(at)?;
-                if !(0..=255).contains(&zw.zero) {
-                    fail!("layer {i}: the weight range must include 0");
+/// The factors of step `i`. The plan matters for few channels and add; `bytes` is the
+/// size of an input value.
+pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u32) -> Result<Factors> {
+    let step = &l.steps[i];
+    let from = l.tensors[step.from[0]].range;
+    let to = l.tensors[step.to].range;
+    let out = to.quant()?;
+    let input = if bytes == 2 { from.quant16()? } else { from.quant()? };
+    let si = f64::from(input.scale);
+    let few = plan.and_then(|p| p.few);
+    let mut f =
+        Factors { input, out: Output::same(input), second: None, means: vec![] };
+    if let Some(w) = &step.weights {
+        let zw = w.range.quant()?;
+        if !(0..=255).contains(&zw.zero) {
+            fail!("the weight range must include 0");
+        }
+        let unit = si * f64::from(zw.scale);
+        if let Some(few) = few {
+            let middle = to.quant16()?;
+            f.out = Output::new(unit, input.zero, zw.zero, to, middle)?;
+            if !few.raw {
+                f.second = Some(Output::new(middle.scale.into(), middle.zero, 0, to, out)?);
+            }
+        } else {
+            f.out = Output::new(unit, input.zero, zw.zero, to, out)?;
+        }
+        return Ok(f);
+    }
+    match step.shape.kind {
+        Kind::Average => f.out = Output::new(si / f64::from(step.shape.k()), input.zero, 0, to, out)?,
+        Kind::AveragePadded => {
+            let m = Means::new(&step.shape, input)?;
+            (f.out, f.means) = (m.out, m.weights);
+        }
+        Kind::Add => {
+            let scales = [from.quant()?.scale, l.tensors[step.from[1]].range.quant()?.scale];
+            let w = match plan.and_then(|p| p.add) {
+                Some(a) => a.weights,
+                None => add_weights(l, i)?,
+            };
+            // The factors must have the ratio of the scales, as far as whole numbers can.
+            let [a, b] = [0, 1].map(|i| f64::from(scales[i]) * f64::from(w[1 - i]));
+            if (a - b).abs() > f64::from(scales[0].max(scales[1])) {
+                fail!("the factors {w:?} do not fit the ranges of the inputs");
+            }
+            let unit = f64::from(scales[0].max(scales[1])) / f64::from(w[0].max(w[1]));
+            f.out = Output::new(unit, 0, 0, to, out)?;
+        }
+        _ if bytes == 2 || from != to => f.out = Output::new(si, input.zero, 0, to, out)?,
+        _ => {}
+    }
+    Ok(f)
+}
+
+fn add_plan(l: &Lowered, i: usize) -> Result<LayerPlan> {
+    let step = &l.steps[i];
+    let [a, b] = [l.tensors[step.from[0]].range.quant()?, l.tensors[step.from[1]].range.quant()?];
+    plan::choose_add(&step.shape, [a.scale, b.scale])
+}
+
+/// Factors of the two inputs of an add in our own plan.
+pub(crate) fn add_weights(l: &Lowered, i: usize) -> Result<[u32; 2]> {
+    let Some(a) = add_plan(l, i)?.add else { fail!("this step is not an add") };
+    Ok(a.weights)
+}
+
+/// How the tensors lie in memory after some steps: columns and bytes of a value.
+#[derive(Clone)]
+pub struct Memory(Vec<Option<(u32, u32)>>);
+
+impl Memory {
+    pub fn new(l: &Lowered) -> Memory {
+        let one = |t: &crate::lower::Tensor| {
+            matches!(t.place, Place::Input(_)).then_some((t.size.1, 1))
+        };
+        Memory(l.tensors.iter().map(one).collect())
+    }
+
+    /// The shape of step `i` with this memory.
+    pub fn shape(&self, l: &Lowered, i: usize) -> Result<Shape> {
+        let s = &l.steps[i];
+        let Some((stride, bytes)) = self.0[s.from[0]] else { fail!("a tensor is read too early") };
+        if s.from.iter().any(|&t| self.0[t] != self.0[s.from[0]]) {
+            fail!("the inputs of an add have rows of different length in memory");
+        }
+        Ok(Shape { stride, bytes, ..s.shape })
+    }
+
+    fn write(&mut self, l: &Lowered, i: usize, p: &LayerPlan, z: &Geometry) -> Result<()> {
+        let (s, bytes) = (&l.steps[i], if p.few.is_some_and(|f| f.raw) { 2 } else { 1 });
+        let tensor = &l.tensors[s.to];
+        if tensor.place == Place::Output && (z.ox > tensor.size.1 || bytes == 2) {
+            fail!("the output of the network cannot have extra columns or 16 bit values");
+        }
+        if bytes == 2 && up(tensor.size.2, 32) != s.shape.groups_out() {
+            fail!("16 bit values cannot be a part of a concat");
+        }
+        if self.0[s.to].replace((z.ox, bytes)).is_some_and(|x| x != (z.ox, bytes)) {
+            fail!("the parts of a concat have rows of different length in memory");
+        }
+        Ok(())
+    }
+}
+
+/// Step `i` with one plan; `memory` is that after the steps before it.
+pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -> Result<Job<'a>> {
+    let step = &l.steps[i];
+    let shape = memory.shape(l, i)?;
+    let geo = plan::check(&shape, &plan)?;
+    if plan.schedule == Schedule::Few {
+        let t = step.from[0];
+        if !matches!(l.tensors[t].place, Place::Input(_)) || l.readers(t).count() > 1 {
+            fail!("the form for few channels must be the only one that reads an input of the network");
+        }
+    }
+    memory.write(l, i, &plan, &geo)?;
+    let f = factors(l, i, Some(&plan), shape.bytes)?;
+    let padded = f.second.is_some() || shape.top + shape.left + geo.bottom + geo.right > 0;
+    if padded && shape.bytes == 1 && shape.kind != Kind::Max && !(0..=255).contains(&f.out.zi) {
+        fail!("with padding the input range must include 0");
+    }
+    let groups = up(l.tensors[step.to].size.2, 32);
+    for (h, w, g) in [(shape.h, shape.stride, shape.groups_in()), (geo.written, geo.ox, groups)] {
+        if u64::from(h) * u64::from(w) * u64::from(g) * 32 > MAX_TENSOR {
+            fail!("a tensor is larger than {} MiB", MAX_TENSOR >> 20);
+        }
+    }
+    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, groups })
+}
+
+/// The code of a step as it is in the file. For tests of a single choice.
+pub fn code(j: &Job) -> Result<Vec<u8>> {
+    Ok(emit::pieces(j)?.iter().flat_map(|p| bytes(&p.code)).collect())
+}
+
+/// Constants of the two inputs of an add; `swap`: the second one is first in memory.
+fn add_constants(l: &Lowered, i: usize, weights: [u32; 2], swap: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    let step = &l.steps[i];
+    let mut zero = 0i64;
+    for (t, w) in step.from.iter().zip(weights) {
+        zero -= i64::from(l.tensors[*t].range.quant()?.zero) * i64::from(w);
+    }
+    let Ok(zero) = i32::try_from(zero) else { fail!("the zero points are too large") };
+    let mut bias = zero.to_le_bytes().repeat(32);
+    bias.resize(256, 0);
+    let order = if swap { [weights[1], weights[0]] } else { weights };
+    Ok((bias, order.iter().flat_map(|&w| (w as i16).to_le_bytes().repeat(32)).collect()))
+}
+
+/// Weights of an average pooling with padding: `[nx][ny][yt][xt][K]`, each part in whole slots.
+fn mean_table(j: &Job) -> Vec<u8> {
+    let (s, p, z) = (&j.shape, &j.plan, &j.geo);
+    let mut w = Vec::new();
+    for px in 0..p.nx {
+        for py in 0..z.ny {
+            for y in py * p.yt..(py + 1) * p.yt {
+                for x in px * z.ow..(px + 1) * z.ow {
+                    let real = y < s.oh && x < s.ow;
+                    let v = if real { j.f.means[(y * s.ow + x) as usize] } else { j.f.out.zw as u8 };
+                    w.extend(std::iter::repeat_n(v, s.k() as usize));
                 }
-                range = *out;
-                Output::new(q, zw, *out).map_err(at)?
             }
-            Op::MaxPool => Output { zi: q.zero, zw: 0, zo: q.zero, e1: 0, e2: 0, m: 1 },
-        });
-    }
-    Ok((first, all))
-}
-
-/// Factors of the two steps, if the first layer has the form for few channels.
-pub fn steps(graph: &Graph, i: usize, plan: &LayerPlan) -> Result<Option<(Output, Output)>> {
-    let (Schedule::Few, Op::Conv { weights, out, .. }) = (plan.schedule, &graph.layers[i].op) else {
-        return Ok(None);
-    };
-    if i > 0 {
-        fail!("the form for few channels is only for the first layer");
-    }
-    Output::steps(graph.range.quant()?, weights.range.quant()?, *out).map(Some)
-}
-
-fn jobs<'a>(graph: &'a Graph, shapes: &[Shape], plans: &[LayerPlan]) -> Result<Vec<Job<'a>>> {
-    if plans.len() != shapes.len() {
-        fail!("{} plans for {} layers", plans.len(), shapes.len());
-    }
-    let (_, outs) = factors(graph)?;
-    let mut stride = graph.input.1;
-    let mut jobs = Vec::new();
-    for (i, l) in graph.layers.iter().enumerate() {
-        let (shape, plan, out) = (shapes[i], plans[i], outs[i]);
-        if plan.wide && i + 1 == shapes.len() {
-            fail!("the last layer cannot have an extra column");
+            w.resize(w.len().next_multiple_of(32), 0);
         }
-        let geo = plan::check(&shape, &l.op, &plan)
-            .map_err(|e| crate::Error(format!("layer {i}: {e}")))?;
-        let steps = steps(graph, i, &plan)?;
-        let padded = steps.is_some()
-            || shape.top + shape.left + geo.bottom + geo.right > 0;
-        if padded && !matches!(l.op, Op::MaxPool) && !(0..=255).contains(&out.zi) {
-            fail!("layer {i}: with padding the input range must include 0");
-        }
-        let groups = u64::from(shape.groups_in()).max(shape.groups_out().into());
-        for (h, w) in [(shape.h, stride), (geo.written, geo.ox)] {
-            if u64::from(h) * u64::from(w) * groups * 32 > MAX_TENSOR {
-                fail!("layer {i}: a tensor is larger than {} MiB", MAX_TENSOR >> 20);
-            }
-        }
-        jobs.push(Job { shape, op: &l.op, plan, geo, out, stride, steps });
-        stride = geo.ox;
     }
-    Ok(jobs)
+    w
 }
 
-/// The code of one layer. For tests of a single choice.
-pub fn layer_code(graph: &Graph, i: usize, plan: LayerPlan) -> Result<Vec<u8>> {
-    let shapes = graph.shapes()?;
-    let Some(&shape) = shapes.get(i) else { fail!("there is no layer {i}") };
-    let op = &graph.layers[i].op;
-    let geo = plan::check(&shape, op, &plan)?;
-    let out = factors(graph)?.1[i];
-    let steps = steps(graph, i, &plan)?;
-    let pieces = emit::pieces(&Job { shape, op, plan, geo, out, stride: shape.w, steps })?;
-    Ok(pieces.iter().flat_map(|p| bytes(&p.code)).collect())
-}
-
-/// Bias and weights of a layer in the order of its schedule.
-fn constants(j: &Job, input: Quant) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+/// Bias and weights of a layer in the order of its schedule. Not for add.
+fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
     let (s, p) = (&j.shape, &j.plan);
-    let (weights, conv) = match j.op {
-        Op::Conv { weights, .. } => (weights, true),
-        Op::Depthwise { weights, .. } => (weights, false),
-        Op::MaxPool => return Ok(None),
+    let Some(weights) = j.weights else {
+        let mut one = vec![0; 32];
+        one[0] = 1;
+        return Ok((vec![], match s.kind {
+            Kind::Average => one,
+            Kind::AveragePadded => mean_table(j),
+            _ => vec![],
+        }));
     };
-    let zw = j.out.zw as u8;
+    let conv = s.kind == Kind::Conv;
+    let zw = j.f.out.zw as u8;
     let (d, o) = (s.groups_in(), s.groups_out());
-    let mut bias: Vec<u8> = quant::bias(&weights.bias, input, weights.range.quant()?)?
+    let mut bias: Vec<u8> = quant::bias(&weights.bias, j.f.input, weights.range.quant()?)?
         .iter()
         .flat_map(|b| b.to_le_bytes())
         .collect();
     bias.resize((o as usize * 128).next_multiple_of(256), 0);
 
     if p.schedule == Schedule::Few {
-        return Ok(Some((bias, few::weights(s, &weights.data, zw))));
+        return Ok((bias, few::weights(s, &weights.data, zw)));
     }
     let mut w = Vec::with_capacity((s.k() * d * 32) as usize * if conv { o as usize * 32 } else { 1 });
     if !conv {
@@ -202,7 +304,7 @@ fn constants(j: &Job, input: Quant) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
                 }
             }
         }
-        return Ok(Some((bias, w)));
+        return Ok((bias, w));
     }
     let (q, r) = if p.schedule == Schedule::B { (p.q, p.r) } else { (d / p.g, s.kh) };
     let (steps, t) = (d / p.g, o / p.nt);
@@ -232,85 +334,227 @@ fn constants(j: &Job, input: Quant) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
             }
         }
     }
-    Ok(Some((bias, w)))
+    Ok((bias, w))
 }
 
-/// Places for the tensors between layers. A tensor lives from the layer that
-/// writes it to the next one, so only neighbours must not overlap.
-fn intermediate(sizes: &[usize]) -> (Vec<u32>, usize) {
-    let mut places: Vec<u32> = Vec::new();
-    let mut total = 0;
-    for (i, &size) in sizes.iter().enumerate() {
-        let at = match i.checked_sub(1) {
-            Some(p) if (places[p] as usize) < size => {
-                (places[p] as usize + sizes[p]).next_multiple_of(1024)
-            }
-            _ => 0,
-        };
-        places.push(at as u32);
-        total = total.max(at + size);
+/// A tensor in the buffer for tensors between layers.
+#[derive(Debug, Clone, Copy)]
+struct Between {
+    /// bytes to reserve, and bytes with values
+    room: usize,
+    written: usize,
+    /// first and last layer of the file that uses it
+    from: usize,
+    to: usize,
+}
+
+impl Between {
+    fn meets(&self, other: &Between) -> bool {
+        self.from <= other.to && other.from <= self.to
     }
-    (places, total.next_multiple_of(4096))
 }
 
-fn given_places(places: &[u32], sizes: &[usize]) -> Result<(Vec<u32>, usize)> {
-    let end = |i: usize| places[i] as usize + sizes[i];
-    if places.len() != sizes.len() || sizes.iter().enumerate().any(|(i, _)| end(i) > 1 << 31) {
+/// The lowest free place for each tensor, in the order in which they are written.
+fn find_places(tensors: &[Between]) -> Vec<usize> {
+    let mut places: Vec<usize> = Vec::new();
+    for (i, t) in tensors.iter().enumerate() {
+        let mut used: Vec<(usize, usize)> = (0..i)
+            .filter(|&k| tensors[k].meets(t))
+            .map(|k| (places[k], places[k] + tensors[k].room))
+            .collect();
+        used.sort_unstable();
+        let mut at = 0usize;
+        for (from, to) in used {
+            if at + t.room > from {
+                at = at.max(to.next_multiple_of(1024));
+            }
+        }
+        places.push(at);
+    }
+    places
+}
+
+fn check_places(places: &[usize], tensors: &[Between]) -> Result<()> {
+    let end = |i: usize| places[i] + tensors[i].written;
+    if places.len() != tensors.len() || (0..places.len()).any(|i| end(i) > 1 << 31) {
         fail!("bad places for the tensors between layers");
     }
-    for i in 1..sizes.len() {
-        if (places[i] as usize) < end(i - 1) && (places[i - 1] as usize) < end(i) {
-            fail!("the output of layer {i} would overwrite its input");
+    for i in 1..tensors.len() {
+        for k in 0..i {
+            if tensors[i].meets(&tensors[k]) && places[i] < end(k) && places[k] < end(i) {
+                fail!("two tensors between layers overlap");
+            }
         }
     }
-    let total = (0..sizes.len()).map(end).max().unwrap_or(0);
-    Ok((places.to_vec(), total.next_multiple_of(4096)))
+    Ok(())
 }
 
-/// Compile with the choices of [`plan::choose`].
-pub fn compile(graph: &Graph) -> Result<Compiled> {
-    let shapes = graph.shapes()?;
-    let mut plans = Vec::new();
-    for (i, (s, l)) in shapes.iter().zip(&graph.layers).enumerate() {
-        plans.push(plan::choose(s, &l.op).map_err(|e| crate::Error(format!("layer {i}: {e}")))?);
+/// The plan that [`compile`] takes for step `i`.
+pub fn choose(l: &Lowered, memory: &Memory, i: usize) -> Result<LayerPlan> {
+    let shape = memory.shape(l, i)?;
+    if shape.kind == Kind::Add {
+        return add_plan(l, i);
     }
-    compile_with(graph, &plans)
+    // Only the operations that read rows know what to do with extra columns.
+    let to = l.steps[i].to;
+    let exact = l.tensors[to].place == Place::Output
+        || l.steps.iter().filter(|s| s.to == to).count() > 1
+        || l.readers(to).any(|s| s.shape.kind == Kind::Add);
+    plan::choose(&shape, exact)
+}
+
+/// Compile with the choices of [`choose`].
+pub fn compile(graph: &Graph) -> Result<Compiled> {
+    let (l, plans) = plan_graph(graph, |_, _, _| Ok(None))?;
+    compile_with(&l, &plans)
+}
+
+/// The steps of a graph and a plan for each one. If the last layer cannot do without extra
+/// columns, there is one more copy after it.
+pub fn plan_graph(
+    graph: &Graph,
+    given: impl Fn(&Lowered, usize, &Shape) -> Result<Option<LayerPlan>>,
+) -> Result<(Lowered<'_>, Vec<LayerPlan>)> {
+    let l = lower(graph)?;
+    let first = match plans(&l, |i, s| given(&l, i, s)) {
+        Ok(p) => return Ok((l, p)),
+        Err(e) => e,
+    };
+    let l = l.with_copy()?;
+    let p = plans(&l, |i, s| given(&l, i, s)).map_err(|_| first)?;
+    Ok((l, p))
+}
+
+/// A plan for every step: the one that `given` has, or our own choice.
+pub fn plans(
+    l: &Lowered,
+    given: impl Fn(usize, &Shape) -> Result<Option<LayerPlan>>,
+) -> Result<Vec<LayerPlan>> {
+    let mut memory = Memory::new(l);
+    let mut plans = Vec::new();
+    for i in 0..l.steps.len() {
+        let mut one = || -> Result<LayerPlan> {
+            let p = match given(i, &memory.shape(l, i)?)? {
+                Some(p) => p,
+                None => choose(l, &memory, i)?,
+            };
+            job(l, &mut memory, i, p)?;
+            Ok(p)
+        };
+        plans.push(one().map_err(|e| at_step(l, i, e))?);
+    }
+    Ok(plans)
+}
+
+pub(crate) fn at_step(l: &Lowered, i: usize, e: Error) -> Error {
+    Error(format!("layer {}: {e}", l.steps[i].layer))
 }
 
 /// Compile with given choices.
-pub fn compile_with(graph: &Graph, plans: &[LayerPlan]) -> Result<Compiled> {
-    use Buffer::{Constants, Input, Intermediate};
+pub fn compile_with(l: &Lowered, plans: &[LayerPlan]) -> Result<Compiled> {
+    use Buffer::{Constants, Intermediate, Output};
     // The order has no known meaning; this is the one of the stock compiler.
     let order = match plans {
-        [p] if p.schedule != Schedule::Few => [Input, Buffer::Output, Constants, Intermediate],
-        _ => [Input, Intermediate, Constants, Buffer::Output],
+        [p] if p.schedule != Schedule::Few => [Output, Constants, Intermediate],
+        _ => [Intermediate, Constants, Output],
     };
-    compile_order(graph, plans, &order, None)
+    compile_order(l, plans, order, None)
 }
 
-/// The same with another order of the relocation records, and with given places
-/// for the tensors between layers.
+/// The same with another order of the relocation records, which come after those
+/// of the inputs, and with given places for the tensors between layers.
 pub fn compile_order(
-    graph: &Graph,
+    l: &Lowered,
     plans: &[LayerPlan],
-    order: &[Buffer],
-    places: Option<&[u32]>,
+    order: [Buffer; 3],
+    places: Option<&[usize]>,
 ) -> Result<Compiled> {
-    let shapes = graph.shapes()?;
-    let jobs = jobs(graph, &shapes, plans)?;
-    // Layer of the graph and layer of the file.
-    let mut pieces = Vec::new();
-    for (i, j) in jobs.iter().enumerate() {
-        for piece in emit::pieces(j).map_err(|e| crate::Error(format!("layer {i}: {e}")))? {
-            pieces.push((i, piece));
-        }
+    if plans.len() != l.steps.len() {
+        fail!("{} plans for {} steps", plans.len(), l.steps.len());
+    }
+    let mut memory = Memory::new(l);
+    let mut jobs = Vec::new();
+    // Step and layer of the file.
+    let mut pieces: Vec<(usize, Piece)> = Vec::new();
+    // Tensors between layers, those that the form for few channels has inside, and
+    // for each layer of the file the ones that it reads and writes.
+    let mut between: Vec<Between> = Vec::new();
+    let mut number: Vec<Option<usize>> = vec![None; l.tensors.len()];
+    let mut uses: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+    for (i, step) in l.steps.iter().enumerate() {
+        let mut one = || -> Result<()> {
+            let j = job(l, &mut memory, i, plans[i])?;
+            let new = emit::pieces(&j)?;
+            let count = new.len();
+            let mut from = number[step.from[0]];
+            for (k, piece) in new.into_iter().enumerate() {
+                let at = pieces.len();
+                if k == 0 {
+                    for n in step.from.iter().filter_map(|&t| number[t]) {
+                        between[n].to = at;
+                        if let Some(a) = &j.plan.add {
+                            let read = plan::add_slots(&j.shape, a) as usize * 32;
+                            between[n].room = between[n].room.max(read);
+                        }
+                    }
+                } else if let Some(n) = from {
+                    between[n].to = at;
+                }
+                let size = Between { room: piece.room, written: piece.written, from: at, to: at };
+                let to = if k + 1 < count {
+                    between.push(size);
+                    Some(between.len() - 1)
+                } else if l.tensors[step.to].place == Place::Output {
+                    None
+                } else if let Some(n) = number[step.to] {
+                    let b = &mut between[n];
+                    (b.room, b.to) = (b.room.max(size.room), at);
+                    b.written = b.written.max(size.written);
+                    Some(n)
+                } else {
+                    between.push(size);
+                    number[step.to] = Some(between.len() - 1);
+                    number[step.to]
+                };
+                uses.push((from, to));
+                from = to;
+                pieces.push((i, piece));
+            }
+            jobs.push(j);
+            Ok(())
+        };
+        one().map_err(|e| at_step(l, i, e))?;
     }
     let count = pieces.len();
-    let between = &pieces[..count - 1];
-    let (places, intermediate_size) = match places {
-        None => intermediate(&between.iter().map(|p| p.1.room).collect::<Vec<_>>()),
-        Some(p) => given_places(p, &between.iter().map(|p| p.1.written).collect::<Vec<_>>())?,
+    if count > MAX_LAYERS {
+        fail!("{count} layers in the file, the largest known number is {MAX_LAYERS}");
+    }
+    let places = match places {
+        None => find_places(&between),
+        Some(p) => p.to_vec(),
     };
+    check_places(&places, &between)?;
+    let ends = places.iter().zip(&between).map(|(p, b)| p + b.room);
+    let intermediate_size = ends.max().unwrap_or(0).next_multiple_of(4096);
+
+    // An add reads both tensors from the address of the first one in memory.
+    let mut swapped = vec![false; l.steps.len()];
+    for (at, (i, piece)) in pieces.iter_mut().enumerate() {
+        let step = &l.steps[*i];
+        if step.shape.kind != Kind::Add {
+            continue;
+        }
+        let (Some(a), Some(b)) = (number[step.from[0]], number[step.from[1]]) else {
+            fail!("the inputs of an add must be tensors between layers");
+        };
+        let gap = places[a].abs_diff(places[b]);
+        if gap < piece.room || gap % 32 != 0 {
+            fail!("the inputs of an add are too close to each other in memory");
+        }
+        piece.blocks[0].words[GAP_WORD] = gap as u32 / 32;
+        swapped[*i] = places[b] < places[a];
+        uses[at].0 = Some(if swapped[*i] { b } else { a });
+    }
 
     let mut code = Vec::new();
     let mut code_at = Vec::new();
@@ -320,20 +564,18 @@ pub fn compile_order(
     }
     let mut data = Vec::new();
     let mut data_at = Vec::new();
-    let mut range = graph.range;
-    for j in &jobs {
-        let mut at = (0, 0);
-        if let Some((bias, weights)) = constants(j, range.quant()?)? {
+    for (i, j) in jobs.iter().enumerate() {
+        let (bias, weights) = match j.plan.add {
+            Some(a) => add_constants(l, i, a.weights, swapped[i]),
+            None => constants(j),
+        }
+        .map_err(|e| at_step(l, i, e))?;
+        if !weights.is_empty() {
             data.resize(data.len().next_multiple_of(256), 0);
-            at.0 = data.len() as u32;
-            data.extend(bias);
-            at.1 = data.len() as u32;
-            data.extend(weights);
         }
-        data_at.push(at);
-        if let Op::Conv { out, .. } | Op::Depthwise { out, .. } = j.op {
-            range = *out;
-        }
+        data_at.push((data.len() as u32, (data.len() + bias.len()) as u32));
+        data.extend(bias);
+        data.extend(weights);
     }
     data.resize(data.len().next_multiple_of(4096), 0);
 
@@ -344,21 +586,32 @@ pub fn compile_order(
     let mut block_words = Vec::new();
     let mut command_words = Vec::new();
     let (mut n_blocks, mut n_commands) = (0, 0);
-    for (i, (layer, piece)) in pieces.iter().enumerate() {
+    for (i, (step, piece)) in pieces.iter().enumerate() {
+        let s = &l.steps[*step];
+        // Only a whole step writes a part of a tensor.
+        let slice = s.group * jobs[*step].geo.ox * 32;
         let mut offsets = Vec::new();
         for b in &piece.blocks {
             let offset = block_words.len() as u32 * 4;
             offsets.push((b.channel, offset));
-            let (buffer, value) = match b.role {
-                Role::Input if i == 0 => (Buffer::Input, 0),
-                Role::Input => (Buffer::Intermediate, places[i - 1]),
-                Role::Output if i + 1 == count => (Buffer::Output, 0),
-                Role::Output => (Buffer::Intermediate, places[i]),
-                Role::Bias => (Buffer::Constants, data_at[*layer].0),
-                Role::Weights => (Buffer::Constants, data_at[*layer].1),
+            let mut writes = None;
+            let (buffer, value) = match (b.role, uses[i]) {
+                (Role::Input, (Some(n), _)) => (Buffer::Intermediate, places[n] as u32),
+                (Role::Input, _) => match l.tensors[s.from[0]].place {
+                    Place::Input(n) => (Buffer::Input(n), 0),
+                    _ => fail!("a tensor is read too early"),
+                },
+                (Role::Output, (_, None)) => (Buffer::Output, 0),
+                (Role::Output, (_, Some(n))) => {
+                    let slice = if number[s.to] == Some(n) { slice } else { 0 };
+                    writes = Some((n, slice));
+                    (Buffer::Intermediate, places[n] as u32 + slice)
+                }
+                (Role::Bias, _) => (Buffer::Constants, data_at[*step].0),
+                (Role::Weights, _) => (Buffer::Constants, data_at[*step].1),
             };
             let place = blocks_at + offset + ADDRESS_WORD as u32 * 4;
-            relocations.push(Relocation { buffer, place, value });
+            relocations.push(Relocation { buffer, place, value, writes });
             block_words.extend(&b.words);
         }
         n_blocks += piece.blocks.len() as u32;
@@ -386,8 +639,13 @@ pub fn compile_order(
     // Relocation table.
     let mut table: Vec<u8> = Vec::new();
     let mut records = 0u32;
-    for buffer in order {
-        let entries: Vec<_> = relocations.iter().filter(|r| r.buffer == *buffer).collect();
+    let inputs = l.tensors.iter().filter_map(|t| match t.place {
+        Place::Input(i) => Some(Buffer::Input(i)),
+        _ => None,
+    });
+    let inputs: Vec<Buffer> = inputs.collect();
+    for &buffer in inputs.iter().chain(&order) {
+        let entries: Vec<_> = relocations.iter().filter(|r| r.buffer == buffer).collect();
         if entries.is_empty() {
             continue;
         }
@@ -423,29 +681,38 @@ pub fn compile_order(
     header[11] = records;
     header[12] = table_size;
 
-    // Tensor numbers count the inputs, constants and outputs of the graph.
-    let numbers: u32 = graph.layers.iter().map(|l| if l.op == Op::MaxPool { 1 } else { 3 }).sum();
-    let find = |buffer, tensor| {
-        let r = relocations.iter().find(|r| r.buffer == buffer);
-        Patch { tensor, place: r.map_or(0, |r| r.place) }
+    // Tensor numbers count the inputs, then constants and outputs of the steps.
+    let numbers: usize = l.steps.iter().map(|s| if s.weights.is_some() { 3 } else { 1 }).sum();
+    let patches = |all: &[Relocation], buffer, tensor| -> Vec<Patch> {
+        let one = |r: &Relocation| Patch { tensor, place: r.place };
+        all.iter().filter(|r| r.buffer == buffer).map(one).collect()
     };
-    let last = &jobs[jobs.len() - 1];
+    let mut input_patches = Vec::new();
+    for i in 0..inputs.len() {
+        input_patches.extend(patches(&relocations, Buffer::Input(i), 1 + i as u32));
+    }
+    let number = (inputs.len() + numbers) as u32;
+    let [output_patch] = patches(&relocations, Buffer::Output, number)[..] else {
+        fail!("the output must be written by one layer");
+    };
+    let mut input_forms = vec![Form::Groups; inputs.len()];
+    for (s, j) in l.steps.iter().zip(&jobs) {
+        if let (Place::Input(i), Schedule::Few) = (l.tensors[s.from[0]].place, j.plan.schedule) {
+            input_forms[i] = few::form(j)?;
+        }
+    }
     Ok(Compiled {
         file: bytes(&header).chain(bytes(&chunk)).chain(table).collect(),
         chunk_size,
         constants: data,
         intermediate_size,
         output_size: pieces[count - 1].1.room,
-        input: graph.input,
-        input_form: match jobs[0].steps {
-            Some(_) => few::form(&jobs[0])?,
-            None => Form::Groups,
-        },
-        output: graph.output()?,
-        output_width: last.geo.ox,
+        inputs: l.tensors[..inputs.len()].iter().map(|t| t.size).collect(),
+        input_forms,
+        output: l.tensors[l.steps[l.steps.len() - 1].to].size,
         layers: count as u32,
-        input_patch: find(Buffer::Input, 1),
-        output_patch: find(Buffer::Output, 1 + numbers),
+        input_patches,
+        output_patch,
         relocations,
         plans: plans.to_vec(),
     })

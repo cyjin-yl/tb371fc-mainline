@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Scales, zero points and the integer factors of the output stage.
 
-use crate::graph::{Bias, Range};
+use crate::graph::{Bias, Range, Shape};
 use crate::{Result, fail};
 
 /// floor(x + 0.5)
@@ -45,25 +45,8 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn new(input: Quant, weights: Quant, out: Range) -> Result<Output> {
-        Output::to(input, weights, out, out.quant()?)
-    }
-
-    /// The two steps of the form for few channels: to 16 bits, then to 8 bits.
-    pub fn steps(input: Quant, weights: Quant, out: Range) -> Result<(Output, Output)> {
-        let last = out.quant()?;
-        let scale = (out.max - out.min) / 65535.0;
-        let zero = rnd((-f64::from(out.min) / f64::from(scale)) as f32 as f64);
-        if !scale.is_normal() || !(0.0..=65535.0).contains(&zero) {
-            fail!("few channels: the output range must include 0");
-        }
-        let middle = Quant { scale, zero: zero as i32 };
-        let none = Quant { scale: 1.0, zero: 0 };
-        Ok((Output::to(input, weights, out, middle)?, Output::to(middle, none, out, last)?))
-    }
-
-    fn to(input: Quant, weights: Quant, out: Range, o: Quant) -> Result<Output> {
-        let unit = f64::from(input.scale) * f64::from(weights.scale);
+    /// For sums in units of `unit`. `o` is the quantisation of the range `out`.
+    pub fn new(unit: f64, zi: i32, zw: i32, out: Range, o: Quant) -> Result<Output> {
         let largest = f64::from(out.min.abs().max(out.max.abs())) / unit;
         let mut e1 = 0;
         while (largest / f64::from(1u32 << e1)).floor() > 32767.0 {
@@ -80,15 +63,85 @@ impl Output {
             }
             e2 -= 1;
         }
-        let mut m = rnd(factor * f64::from(1u32 << e2)) as u32;
+        let m = rnd(factor * f64::from(1u32 << e2)) as u32;
         if m == 0 {
             fail!("the output range is too large for the input and weight ranges");
         }
-        while m & 1 == 0 && e2 > 0 {
-            m /= 2;
-            e2 -= 1;
+        Ok(Output { zi, zw, zo: o.zero, e1, e2, m }.halved())
+    }
+
+    /// The smallest factor with the same meaning.
+    fn halved(mut self) -> Output {
+        while self.m & 1 == 0 && self.e2 > 1 {
+            self.m /= 2;
+            self.e2 -= 1;
         }
-        Ok(Output { zi: input.zero, zw: weights.zero, zo: o.zero, e1, e2, m })
+        self
+    }
+
+    /// For values that keep their range.
+    pub fn same(q: Quant) -> Output {
+        Output { zi: q.zero, zw: 0, zo: q.zero, e1: 0, e2: 1, m: 2 }
+    }
+}
+
+impl Range {
+    /// Scale and zero point of 16 bit values.
+    pub fn quant16(&self) -> Result<Quant> {
+        self.quant()?;
+        let scale = (self.max - self.min) / 65535.0;
+        let zero = rnd((-f64::from(self.min) / f64::from(scale)) as f32 as f64);
+        if !scale.is_normal() || !(0.0..=65535.0).contains(&zero) {
+            fail!("few channels: the output range must include 0");
+        }
+        Ok(Quant { scale, zero: zero as i32 })
+    }
+}
+
+/// Weights of an average pooling with padding: one for each output place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Means {
+    pub out: Output,
+    /// `[oh][ow]`
+    pub weights: Vec<u8>,
+}
+
+impl Means {
+    pub fn new(s: &Shape, q: Quant) -> Result<Means> {
+        // Rows or columns of the image in each window.
+        let real = |n: u32, o: u32, k: u32, step: u32, before: u32| {
+            (0..o)
+                .map(|i| (i * step + k).min(before + n) - (i * step).max(before))
+                .collect::<Vec<u32>>()
+        };
+        let rows = real(s.h, s.oh, s.kh, s.sh, s.top);
+        let columns = real(s.w, s.ow, s.kw, s.sw, s.left);
+        let counts: Vec<u32> = rows.iter().flat_map(|r| columns.iter().map(move |c| r * c)).collect();
+        let (least, most) = (*counts.iter().min().unwrap_or(&1), *counts.iter().max().unwrap_or(&1));
+        let mut common = 1u64;
+        for &c in &counts {
+            let (mut a, mut b) = (common, u64::from(c));
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            common = common / a * u64::from(c);
+            // The largest one in a sample; far above it the format is not known.
+            if common > 2_162_160 {
+                fail!("average pooling with padding: the windows have too many different sizes");
+            }
+        }
+        let (unit, zw) = if common / u64::from(least) <= 255 {
+            (common as f64, 0)
+        } else {
+            let low = 1.0 / f64::from(most);
+            let unit = 255.0 / (1.0 / f64::from(least) - low);
+            (unit, -rnd(unit * low) as i32)
+        };
+        let weights =
+            counts.iter().map(|&c| (rnd(unit / f64::from(c)) as i32 + zw) as u8).collect();
+        let m = rnd(32768.0 / unit) as u32;
+        let out = Output { zi: q.zero, zw, zo: q.zero, e1: 0, e2: 15, m }.halved();
+        Ok(Means { out, weights })
     }
 }
 

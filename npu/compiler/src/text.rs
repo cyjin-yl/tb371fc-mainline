@@ -5,15 +5,43 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::graph::{Bias, Graph, Layer, Op, Padding, Range, Weights};
 use crate::few::{self, Few};
-use crate::plan::{LayerPlan, ONE, Schedule};
+use crate::graph::{Bias, Graph, Input, Layer, Op, Padding, Range, Weights};
+use crate::lower::Lowered;
+use crate::plan::{Add, LayerPlan, ONE, Schedule};
 use crate::{Error, Result, fail};
 
-/// A graph, and a plan for every layer that names one.
+/// What a line says about the free choices.
+enum Choice {
+    Own,
+    /// The form for few channels; the next operation reads the 16 bit values or not.
+    Few { raw: bool },
+    /// One plan for each step of the layer.
+    Plans(Vec<LayerPlan>),
+}
+
+/// A graph, and what the text says about the plans of its layers.
 pub struct Parsed {
     pub graph: Graph,
-    pub plans: Vec<Option<LayerPlan>>,
+    choices: Vec<Choice>,
+}
+
+impl Parsed {
+    /// The steps of the graph and their plans: those of the text, else our own choice.
+    pub fn steps(&self) -> Result<(Lowered<'_>, Vec<LayerPlan>)> {
+        crate::network::plan_graph(&self.graph, |l, i, shape| {
+            let layer = l.steps[i].layer;
+            let same = |s: &&crate::lower::Step| s.layer == layer;
+            let (before, steps) =
+                (l.steps[..i].iter().filter(same).count(), l.steps.iter().filter(same).count());
+            Ok(match &self.choices[layer] {
+                Choice::Few { raw } if before == 0 => Some(few::choose(shape, *raw)?),
+                Choice::Plans(p) if p.len() == steps => Some(p[before]),
+                Choice::Plans(p) => fail!("{} plans for {steps} steps", p.len()),
+                _ => None,
+            })
+        })
+    }
 }
 
 struct Fields<'a>(HashMap<&'a str, &'a str>);
@@ -68,15 +96,25 @@ fn plan(text: &str) -> Result<LayerPlan> {
         Some("C") => Schedule::C,
         Some("D") => Schedule::D,
         Some("few") => Schedule::Few,
+        Some("few16") => Schedule::Few,
+        Some("add") => Schedule::Add,
         Some("single") => Schedule::Single,
-        _ => fail!("plan={text}: must start with A, B, C, D, few or single"),
+        _ => fail!("plan={text}: must start with A, B, C, D, few, few16, add or single"),
     };
     let n: Vec<u32> = w.filter_map(|x| x.parse().ok()).collect();
+    if schedule == Schedule::Add {
+        let [a, e, nin, nout, w0, w1] = n[..] else {
+            fail!("plan={text}: expected 6 numbers after add");
+        };
+        let add = Some(Add { a, e, weights: [w0, w1] });
+        return Ok(LayerPlan { schedule, nin, nout, add, ..ONE });
+    }
     if schedule == Schedule::Few {
+        let raw = text.starts_with("few16");
         let [nx, xt, yt, nin, nout, unit @ 0..=1, wide @ 0..=1, yt2, nin2, nout2] = n[..] else {
             fail!("plan={text}: expected 10 numbers after few");
         };
-        let few = Some(Few { xt, unit: unit == 1, yt: yt2, nin: nin2, nout: nout2 });
+        let few = Some(Few { xt, unit: unit == 1, raw, yt: yt2, nin: nin2, nout: nout2 });
         return Ok(LayerPlan { schedule, nx, yt, nin, nout, wide: wide == 1, few, ..ONE });
     }
     // The parts in x came later; without them it is one.
@@ -88,22 +126,38 @@ fn plan(text: &str) -> Result<LayerPlan> {
         fail!("plan={text}: expected 10 or 11 numbers after the schedule");
     };
     let (wide, round) = (wide == 1, round == 1);
-    Ok(LayerPlan { schedule, g, nt, yt, nx, q, r, nin, nw, nout, wide, round, few: None })
+    Ok(LayerPlan { schedule, g, nt, yt, nx, q, r, nin, nw, nout, wide, round, ..ONE })
 }
 
-/// The text of a plan, as [`parse`] reads it.
-pub fn plan_text(p: &LayerPlan) -> String {
+/// For each layer of the graph the text of its plans, as [`parse`] reads it.
+pub fn plan_texts(l: &Lowered, plans: &[LayerPlan]) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    for (i, (s, p)) in l.steps.iter().zip(plans).enumerate() {
+        match all.last_mut() {
+            Some(text) if i > 0 && l.steps[i - 1].layer == s.layer => *text += &format!("/{}", plan_text(p)),
+            _ => all.push(plan_text(p)),
+        }
+    }
+    all
+}
+
+fn plan_text(p: &LayerPlan) -> String {
     let s = match p.schedule {
         Schedule::A => "A",
         Schedule::B => "B",
         Schedule::C => "C",
         Schedule::D => "D",
         Schedule::Few => "few",
+        Schedule::Add => "add",
         Schedule::Single => "single",
     };
     let LayerPlan { g, nt, yt, nx, q, r, nin, nw, nout, .. } = p;
     let (wide, round) = (u32::from(p.wide), u32::from(p.round));
+    if let Some(Add { a, e, weights: [w0, w1] }) = p.add {
+        return format!("{s},{a},{e},{nin},{nout},{w0},{w1}");
+    }
     if let Some(f) = &p.few {
+        let s = if f.raw { "few16" } else { "few" };
         let unit = u32::from(f.unit);
         return format!(
             "{s},{nx},{},{yt},{nin},{nout},{unit},{wide},{},{},{}",
@@ -129,7 +183,7 @@ fn weights(f: &mut Fields, dir: &Path) -> Result<Weights> {
     Ok(Weights { data, range: f.range("weight_range")?, bias })
 }
 
-fn layer(kind: &str, f: &mut Fields, dir: &Path) -> Result<Layer> {
+fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Layer> {
     let op = match kind {
         "conv" => Op::Conv {
             channels: f.list("channels", 1)?[0],
@@ -138,52 +192,73 @@ fn layer(kind: &str, f: &mut Fields, dir: &Path) -> Result<Layer> {
         },
         "depthwise" => Op::Depthwise { weights: weights(f, dir)?, out: f.range("out_range")? },
         "maxpool" => Op::MaxPool,
+        "avgpool" => Op::AvgPool,
+        "copy" if f.0.contains_key("out_range") => Op::Copy { out: Some(f.range("out_range")?) },
+        "copy" => Op::Copy { out: None },
+        "add" => Op::Add { out: f.range("out_range")? },
+        "concat" => Op::Concat,
         _ => fail!("unknown operation {kind}"),
     };
+    if matches!(op, Op::Copy { .. } | Op::Add { .. } | Op::Concat) {
+        return Ok(Layer { from, ..Layer::new(op, (1, 1), (1, 1), Padding::Valid) });
+    }
     let (k, s) = (f.list("kernel", 2)?, f.list("stride", 2)?);
     let padding = match f.take("padding")? {
         "same" => Padding::Same,
         "valid" => Padding::Valid,
         p => fail!("padding={p}: must be same or valid"),
     };
-    Ok(Layer { op, kernel: (k[0], k[1]), stride: (s[0], s[1]), padding })
+    Ok(Layer { op, from, kernel: (k[0], k[1]), stride: (s[0], s[1]), padding })
 }
 
 /// Parse a graph. Files with weights are searched in `dir`.
 pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
-    let mut input = None;
-    let mut few = false;
-    let (mut layers, mut plans) = (Vec::new(), Vec::new());
+    let mut graph = Graph { inputs: vec![], layers: vec![] };
+    let mut choices = Vec::new();
+    // Names of the inputs and of the results of the layers.
+    let mut names: Vec<Option<&str>> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("");
         let mut words = line.split_whitespace();
         let Some(kind) = words.next() else { continue };
         let mut one = || -> Result<()> {
             let mut f = Fields::new(words.by_ref())?;
+            let name = f.0.remove("name");
+            if name.is_some() && names.contains(&name) {
+                fail!("a second tensor with this name");
+            }
             if kind == "input" {
-                if input.is_some() {
-                    fail!("a second input");
+                if !graph.layers.is_empty() {
+                    fail!("the inputs must come before the layers");
                 }
                 let s = f.list("size", 3)?;
-                input = Some(((s[0], s[1], s[2]), f.range("range")?));
+                graph.inputs.push(Input { size: (s[0], s[1], s[2]), range: f.range("range")? });
             } else {
-                let p = f.0.remove("plan").map(plan).transpose()?;
-                match f.0.remove("form") {
-                    None | Some("normal") => {}
-                    Some("few") if plans.is_empty() && p.is_none() => few = true,
-                    _ => fail!("form= must be normal, or few for the first layer without plan="),
-                }
-                plans.push(p);
-                layers.push(layer(kind, &mut f, dir)?);
+                let from = match f.0.remove("from") {
+                    Some(list) => list
+                        .split(',')
+                        .map(|x| {
+                            let at = names.iter().position(|n| *n == Some(x));
+                            at.ok_or_else(|| Error(format!("from={x}: no such tensor above")))
+                        })
+                        .collect::<Result<_>>()?,
+                    None if names.is_empty() => fail!("there is no input line"),
+                    None if matches!(kind, "add" | "concat") => fail!("from= is missing"),
+                    None => vec![names.len() - 1],
+                };
+                choices.push(match (f.0.remove("plan"), f.0.remove("form")) {
+                    (Some(p), None) => Choice::Plans(p.split('/').map(plan).collect::<Result<_>>()?),
+                    (None, None | Some("normal")) => Choice::Own,
+                    (None, Some("few")) => Choice::Few { raw: false },
+                    (None, Some("few16")) => Choice::Few { raw: true },
+                    _ => fail!("form= must be normal, few or few16, and not together with plan="),
+                });
+                graph.layers.push(layer(kind, from, &mut f, dir)?);
             }
+            names.push(name);
             f.done()
         };
         one().map_err(|e| Error(format!("line {}: {e}", n + 1)))?;
     }
-    let Some((input, range)) = input else { fail!("there is no input line") };
-    let graph = Graph { input, range, layers };
-    if few {
-        plans[0] = Some(few::choose(&graph.shapes()?[0], &graph.layers[0].op)?);
-    }
-    Ok(Parsed { graph, plans })
+    Ok(Parsed { graph, choices })
 }

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The same graph in software, with integers.
 
-use crate::graph::{Graph, Op, Shape, Weights};
-use crate::network::{factors, steps};
+use crate::emit::Factors;
+use crate::graph::{Graph, Kind, Shape};
+use crate::lower::{Lowered, lower};
+use crate::network::{add_weights, at_step, factors};
 use crate::plan::LayerPlan;
 use crate::quant::{self, Output};
 use crate::{Result, fail};
@@ -31,60 +33,122 @@ fn output(sum: i64, o: &Output, r: Rounding, most: i64) -> i64 {
     (shift(x * i64::from(o.m), o.e2, r.second) + i64::from(o.zo)).clamp(0, most)
 }
 
-/// The output stage of a layer.
-enum Stage {
-    One(Output),
-    /// To 16 bits, then to 8 bits: the form for few channels.
-    Two(Output, Output),
+/// Run the graph on NHWC bytes. For the choices that change results see [`run_plans`].
+pub fn run(graph: &Graph, inputs: &[Vec<u8>], rounding: Rounding) -> Result<Vec<u8>> {
+    run_plans(&lower(graph)?, &[], inputs, rounding)
 }
 
-impl Stage {
-    fn apply(&self, sum: i64, r: Rounding) -> u8 {
-        match self {
-            Stage::One(o) => output(sum, o, r, 255) as u8,
-            Stage::Two(a, b) => {
-                let middle = output(sum, a, r, 65535) - i64::from(b.zi);
-                output(middle, b, r, 255) as u8
-            }
-        }
-    }
-}
-
-/// Run the graph on NHWC bytes. For the form for few channels see [`run_plans`].
-pub fn run(graph: &Graph, input: &[u8], rounding: Rounding) -> Result<Vec<u8>> {
-    run_plans(graph, &[], input, rounding)
-}
-
-/// The same for the plans of a compiled network. Only the form for few channels
-/// changes the result: it rounds twice.
+/// The same for the plans of a compiled network. Two of them change the result: the form
+/// for few channels has 16 bit values in between, and an add has its own factors.
 pub fn run_plans(
-    graph: &Graph,
+    l: &Lowered,
     plans: &[LayerPlan],
-    input: &[u8],
+    inputs: &[Vec<u8>],
     rounding: Rounding,
 ) -> Result<Vec<u8>> {
-    let shapes = graph.shapes()?;
-    let (mut from, outs) = factors(graph)?;
-    let (h, w, d) = graph.input;
-    if input.len() != h as usize * w as usize * d as usize {
-        fail!("the input has {} bytes, expected {h}x{w}x{d}", input.len());
+    // Tensors as `[y][x][channel]`; 16 bits hold every value there is.
+    let mut data: Vec<Vec<u16>> = Vec::new();
+    let mut bytes = vec![1; l.tensors.len()];
+    for (i, t) in l.tensors.iter().enumerate() {
+        let (h, w, d) = t.size;
+        let n = h as usize * w as usize * d as usize;
+        data.push(match inputs.get(i) {
+            Some(x) if x.len() != n => fail!("input {i} has {} bytes, expected {h}x{w}x{d}", x.len()),
+            Some(x) => x.iter().map(|&x| x.into()).collect(),
+            None => vec![0; n],
+        });
     }
-    let mut data = input.to_vec();
-    for (i, ((l, s), o)) in graph.layers.iter().zip(&shapes).zip(&outs).enumerate() {
-        data = match &l.op {
-            Op::Conv { weights, out, .. } | Op::Depthwise { weights, out } => {
-                let bias = quant::bias(&weights.bias, from, weights.range.quant()?)?;
-                from = out.quant()?;
-                let depthwise = matches!(l.op, Op::Depthwise { .. });
-                let two = plans.get(i).map_or(Ok(None), |p| steps(graph, i, p))?;
-                let stage = two.map_or(Stage::One(*o), |(a, b)| Stage::Two(a, b));
-                let one = |sum| stage.apply(sum, rounding);
-                weighted(&data, s, weights, &bias, o, depthwise, &one)
+    let expected = l.tensors.iter().filter(|t| matches!(t.place, crate::lower::Place::Input(_)));
+    if expected.clone().count() != inputs.len() {
+        fail!("{} inputs, expected {}", inputs.len(), expected.count());
+    }
+    for (i, step) in l.steps.iter().enumerate() {
+        let plan = plans.get(i);
+        let f = factors(l, i, plan, bytes[step.from[0]]).map_err(|e| at_step(l, i, e))?;
+        if raw(plan) {
+            bytes[step.to] = 2;
+        }
+        let result = one(l, i, &f, plan, rounding, &data).map_err(|e| at_step(l, i, e))?;
+        // A part of a concat is only some of the channels.
+        let (o, all) = (step.shape.o as usize, l.tensors[step.to].size.2 as usize);
+        let first = step.group as usize * 32;
+        for (to, from) in data[step.to].chunks_mut(all).zip(result.chunks(o)) {
+            to[first..first + o].copy_from_slice(from);
+        }
+    }
+    Ok(data.pop().unwrap_or_default().iter().map(|&x| x as u8).collect())
+}
+
+/// The result is 16 bit values.
+fn raw(plan: Option<&LayerPlan>) -> bool {
+    plan.is_some_and(|p| p.few.is_some_and(|f| f.raw))
+}
+
+fn one(
+    l: &Lowered,
+    i: usize,
+    f: &Factors,
+    plan: Option<&LayerPlan>,
+    r: Rounding,
+    all: &[Vec<u16>],
+) -> Result<Vec<u16>> {
+    let step = &l.steps[i];
+    let (s, data) = (step.shape, &all[step.from[0]][..]);
+    let most = if raw(plan) || f.second.is_some() { 65535 } else { 255 };
+    let finish = |sum: i64| {
+        let first = output(sum, &f.out, r, most);
+        f.second.map_or(first, |b| output(first - i64::from(b.zi), &b, r, 255)) as u16
+    };
+    let zi = i64::from(f.out.zi);
+    if let Some(w) = &step.weights {
+        let bias = quant::bias(&w.bias, f.input, w.range.quant()?)?;
+        return Ok(weighted(data, &s, &w.data, &bias, &f.out, &finish));
+    }
+    let d = s.d as usize;
+    Ok(match s.kind {
+        Kind::Add => {
+            let weights = plan.and_then(|p| p.add).map_or_else(|| add_weights(l, i), |a| Ok(a.weights))?;
+            let mut sums = vec![0i64; data.len()];
+            for (&t, w) in step.from.iter().zip(weights) {
+                let zero = l.tensors[t].range.quant()?.zero;
+                for (sum, &x) in sums.iter_mut().zip(&all[t]) {
+                    *sum += (i64::from(x) - i64::from(zero)) * i64::from(w);
+                }
             }
-            Op::MaxPool => max_pool(&data, s),
-        };
+            sums.into_iter().map(finish).collect()
+        }
+        Kind::Max => {
+            let best = |y, x, c| {
+                let mut best = 0;
+                window(&s, y, x, |_, p| best = best.max(data[p * d + c]));
+                i64::from(best)
+            };
+            // The same range: the values stay as they are.
+            let same = f.out == Output::same(f.input);
+            points(&s, |y, x, c| {
+                let v = best(y, x, c);
+                if same { v as u16 } else { finish(v - zi) }
+            })
+        }
+        _ => points(&s, |y, x, c| {
+            let weight = f.means.get((y * s.ow + x) as usize);
+            let weight = weight.map_or(1, |&w| i64::from(w) - i64::from(f.out.zw));
+            let mut sum = 0;
+            window(&s, y, x, |_, p| sum += (i64::from(data[p * d + c]) - zi) * weight);
+            finish(sum)
+        }),
+    })
+}
+
+/// Every output value of an operation that keeps the channels.
+fn points(s: &Shape, f: impl Fn(u32, u32, usize) -> u16) -> Vec<u16> {
+    let mut out = Vec::with_capacity((s.oh * s.ow * s.d) as usize);
+    for y in 0..s.oh {
+        for x in 0..s.ow {
+            out.extend((0..s.d as usize).map(|c| f(y, x, c)));
+        }
     }
-    Ok(data)
+    out
 }
 
 /// Calls `f` with the index of the kernel value and of the input point.
@@ -100,16 +164,15 @@ fn window(s: &Shape, y: u32, x: u32, mut f: impl FnMut(usize, usize)) {
 }
 
 fn weighted(
-    data: &[u8],
+    data: &[u16],
     s: &Shape,
-    weights: &Weights,
+    weights: &[u8],
     bias: &[i32],
     o: &Output,
-    depthwise: bool,
-    finish: &dyn Fn(i64) -> u8,
-) -> Vec<u8> {
+    finish: &dyn Fn(i64) -> u16,
+) -> Vec<u16> {
     let (d, oc) = (s.d as usize, s.o as usize);
-    let weights = &weights.data;
+    let depthwise = s.kind == Kind::Depthwise;
     let mut out = Vec::with_capacity((s.oh * s.ow) as usize * oc);
     let mut sums = vec![0i64; oc];
     let (zi, zw) = (i64::from(o.zi), i64::from(o.zw));
@@ -135,23 +198,6 @@ fn weighted(
                 }
             });
             out.extend(sums.iter().map(|&a| finish(a)));
-        }
-    }
-    out
-}
-
-fn max_pool(data: &[u8], s: &Shape) -> Vec<u8> {
-    let d = s.d as usize;
-    let mut out = vec![0u8; (s.oh * s.ow) as usize * d];
-    for y in 0..s.oh {
-        for x in 0..s.ow {
-            let at = (y * s.ow + x) as usize * d;
-            let best = &mut out[at..at + d];
-            window(s, y, x, |_, p| {
-                for (b, &v) in best.iter_mut().zip(&data[p * d..(p + 1) * d]) {
-                    *b = (*b).max(v);
-                }
-            });
         }
     }
     out

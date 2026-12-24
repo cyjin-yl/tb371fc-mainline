@@ -12,11 +12,13 @@
 use std::fs::read;
 use std::path::Path;
 
-use npuc::network::{Buffer, Compiled, compile_order, layer_code};
-use npuc::few::{firsts, seconds};
-use npuc::plan::{all, check};
-use npuc::text::{parse, plan_text};
-use npuc::{Graph, LayerPlan, Op, compile};
+use npuc::few::{Few, firsts, seconds};
+use npuc::graph::Kind;
+use npuc::lower::Place;
+use npuc::network::{Buffer, Compiled, Memory, code, compile_order, job, plan_graph};
+use npuc::plan::{Add, all, choose_add};
+use npuc::text::{parse, plan_texts};
+use npuc::{Graph, LayerPlan, Lowered, Op, compile_with};
 
 struct Sample {
     network: Vec<u8>,
@@ -57,17 +59,62 @@ fn word(b: &[u8], at: usize) -> u32 {
 }
 
 /// Places that the sample uses for the tensors between layers.
-fn places(c: &Compiled, s: &Sample) -> Option<Vec<u32>> {
-    let words: Vec<u32> = c
-        .relocations
-        .iter()
-        .filter(|r| r.buffer == Buffer::Intermediate)
-        .map(|r| word(&s.network, (0x40 + r.place) as usize))
-        .collect();
-    let low = *words.iter().min()?;
+fn places(c: &Compiled, s: &Sample) -> Option<Vec<usize>> {
+    let writes = c.relocations.iter().filter_map(|r| {
+        let (tensor, slice) = r.writes?;
+        Some((tensor, word(&s.network, (0x40 + r.place) as usize).wrapping_sub(slice)))
+    });
+    let words: Vec<(usize, u32)> = writes.collect();
+    let low = words.iter().map(|w| w.1).min()?;
     let base = s.buffers.iter().find(|b| b.0 <= low && low - b.0 < b.1.len() as u32)?.0;
-    // Each tensor has two words, of the layer that writes and of the one that reads.
-    words.chunks(2).map(|w| (w[0] == *w.last()?).then(|| w[0] - base)).collect()
+    let mut places = vec![None; words.iter().map(|w| w.0).max()? + 1];
+    for (tensor, at) in words {
+        // The parts of a concat must agree.
+        if places[tensor].replace(at - base).is_some_and(|x| x != at - base) {
+            return None;
+        }
+    }
+    places.into_iter().map(|p| p.map(|p| p as usize)).collect()
+}
+
+/// The two factors of an add are free, so they are taken from the sample: 32 times the
+/// same bias, then twice 32 times the same 16 bit number.
+fn add_factors(s: &Sample) -> Vec<[u32; 2]> {
+    let mut v = Vec::new();
+    for (_, data) in &s.buffers {
+        for at in (0..data.len().saturating_sub(320)).step_by(256) {
+            let same = |from: usize, n: usize, size: usize| {
+                (0..n).all(|i| data[from + i] == data[from + i % size])
+            };
+            if same(at, 128, 4) && same(at + 256, 64, 2) && same(at + 320, 64, 2) {
+                let one = |at| u32::from(u16::from_le_bytes([data[at], data[at + 1]]));
+                let (a, b) = (one(at + 256), one(at + 320));
+                for w in [[a, b], [b, a]] {
+                    if a > 0 && b > 0 && !v.contains(&w) {
+                        v.push(w);
+                    }
+                }
+            }
+        }
+    }
+    v
+}
+
+fn add_plans(shape: &npuc::graph::Shape, s: &Sample) -> Vec<LayerPlan> {
+    let Ok(own) = choose_add(shape, [1.0, 1.0]) else { return vec![] };
+    let mut v = Vec::new();
+    for weights in add_factors(s) {
+        for e in [2, 4, 8, 16] {
+            for a in (e..=256).step_by(e as usize) {
+                for nin in 1..=(512 / a).min(8) {
+                    for nout in 1..=(1008 / a).min(8) {
+                        v.push(LayerPlan { nin, nout, add: Some(Add { a, e, weights }), ..own });
+                    }
+                }
+            }
+        }
+    }
+    v
 }
 
 /// None if equal, or what differs first. The bigger the number, the later.
@@ -98,92 +145,138 @@ fn differs(c: &Compiled, s: &Sample) -> Option<(usize, String)> {
         return Some((usize::MAX, "load arguments".into()));
     }
     let size = npuc::network::network_buffer_size(c) as u32 / 2;
-    // The number of the output tensor is free, see `numbers_differ`.
-    let number = s.patches.get(1).map_or(0, |p| p[0]);
-    let want = [
-        [c.input_patch.tensor, 1, 4, 32, 0, c.input_patch.place],
-        [number, 1, 4, 32, 0, c.output_patch.place],
-        [s.load[0] + size, size, 0, 0, 0, 0],
-    ];
-    if s.load[1] != size || s.patches[..] != want {
+    // The numbers of the tensors are free, but each tensor needs one of its own.
+    let Some((last, patches)) = s.patches.split_last() else {
+        return Some((usize::MAX, "load patches".into()));
+    };
+    let mut patches = patches.to_vec();
+    let mut ours: Vec<_> = c.input_patches.iter().chain([&c.output_patch]).collect();
+    patches.sort_by_key(|p| p[5]);
+    ours.sort_by_key(|p| p.place);
+    let same = patches.len() == ours.len()
+        && patches.iter().zip(&ours).all(|(p, o)| p[1..] == [1, 4, 32, 0, o.place])
+        && (0..ours.len()).all(|i| {
+            (0..i).all(|k| (patches[i][0] == patches[k][0]) == (ours[i].tensor == ours[k].tensor))
+        });
+    if s.load[1] != size || *last != [s.load[0] + size, size, 0, 0, 0, 0] || !same {
         return Some((usize::MAX, "load patches".into()));
     }
     None
 }
 
 fn numbers_differ(c: &Compiled, s: &Sample) -> bool {
-    s.patches[1][0] != c.output_patch.tensor
+    let ours = c.input_patches.iter().chain([&c.output_patch]).map(|p| p.tensor);
+    !ours.eq(s.patches[..s.patches.len() - 1].iter().map(|p| p[0]))
 }
 
-const ORDERS: [[Buffer; 4]; 6] = {
-    use Buffer::{Constants as C, Input as I, Intermediate as T, Output as O};
-    [[I, O, T, C], [I, O, C, T], [I, C, O, T], [I, C, T, O], [I, T, O, C], [I, T, C, O]]
+/// Orders of the records after those of the inputs.
+const ORDERS: [[Buffer; 3]; 6] = {
+    use Buffer::{Constants as C, Intermediate as T, Output as O};
+    [[O, T, C], [O, C, T], [C, O, T], [C, T, O], [T, O, C], [T, C, O]]
 };
 
-/// Plans for the layers from `i` on whose code is equal to the sample.
-fn search(g: &Graph, s: &Sample, plans: &mut Vec<LayerPlan>, at: usize, best: &mut (usize, String), left: &mut u32) -> Option<Compiled> {
-    let i = plans.len();
-    if i == g.layers.len() {
-        for order in &ORDERS {
-            *left = left.saturating_sub(1);
-            let c = match compile_order(g, plans, order, None) {
+struct Search<'a> {
+    l: &'a Lowered<'a>,
+    s: &'a Sample,
+    /// How far the best plans came, and what differs there.
+    best: (usize, String),
+    /// Whole files that may still be made.
+    left: u32,
+}
+
+impl Search<'_> {
+    fn differs_at(&mut self, at: usize, what: impl FnOnce() -> String) {
+        if at > self.best.0 {
+            self.best = (at, what());
+        }
+    }
+
+    /// Plans for the steps from `plans.len()` on whose code is equal to the sample. `at` is the
+    /// place of the next code in the sample.
+    fn run(&mut self, plans: &mut Vec<LayerPlan>, memory: &Memory, at: usize) -> Option<Compiled> {
+        let (l, s, i) = (self.l, self.s, plans.len());
+        if i == l.steps.len() {
+            return self.whole(plans);
+        }
+        let Ok(shape) = memory.shape(l, i) else { return None };
+        let theirs = &s.network[at.min(s.network.len())..];
+        let to = l.steps[i].to;
+        let exact = l.tensors[to].place == Place::Output;
+        let mut here = match shape.kind {
+            Kind::Add => add_plans(&shape, s),
+            _ => all(&shape, exact),
+        };
+        // The form for few channels: first the plans for its first layer alone.
+        if shape.kind == Kind::Conv && shape.d < 16 {
+            for p in firsts(&shape, exact) {
+                let Ok(j) = job(l, &mut memory.clone(), i, p) else { continue };
+                let Ok(ours) = code(&j) else { continue };
+                let first = word(&ours, 0) as usize;
+                match first_difference(&ours[..first], theirs) {
+                    None => {
+                        here.extend(seconds(&shape, &p));
+                        let reads = |k| matches!(k, Kind::Depthwise | Kind::Max);
+                        if !p.wide && l.readers(to).all(|r| reads(r.shape.kind)) {
+                            let few = p.few.map(|f| Few { raw: true, ..f });
+                            here.push(LayerPlan { few, ..p });
+                        }
+                    }
+                    Some(d) => {
+                        self.differs_at(at + d, || format!("code of step {i}, few channels, at {d:#x}"));
+                    }
+                }
+            }
+        }
+        for p in here {
+            let mut memory = memory.clone();
+            let Ok(j) = job(l, &mut memory, i, p) else { continue };
+            let Ok(ours) = code(&j) else { continue };
+            if let Some(d) = first_difference(&ours, theirs) {
+                self.differs_at(at + d, || format!("code of step {i}, {:?}, at {d:#x}", shape.kind));
+                continue;
+            }
+            if self.left == 0 {
+                return None;
+            }
+            plans.push(p);
+            if let Some(c) = self.run(plans, &memory, at + ours.len()) {
+                return Some(c);
+            }
+            plans.pop();
+        }
+        None
+    }
+
+    fn whole(&mut self, plans: &[LayerPlan]) -> Option<Compiled> {
+        for order in ORDERS {
+            self.left = self.left.saturating_sub(1);
+            let c = match compile_order(self.l, plans, order, None) {
                 Ok(c) => c,
                 Err(e) => {
-                    *best = (best.0.max(1), format!("refused: {e}"));
+                    self.differs_at(1, || format!("refused: {e}"));
                     return None;
                 }
             };
             // First with our own places, then with those of the sample.
-            let other = places(&c, s).and_then(|p| compile_order(g, plans, order, Some(&p)).ok());
-            for c in [Some(c), other].into_iter().flatten() {
-                match differs(&c, s) {
+            let other = places(&c, self.s).map(|p| compile_order(self.l, plans, order, Some(&p)));
+            if let Some(Err(e)) = &other {
+                self.differs_at(2, || format!("places of the sample: {e}"));
+            }
+            for c in [Some(c), other.and_then(Result::ok)].into_iter().flatten() {
+                match differs(&c, self.s) {
                     None => return Some(c),
-                    Some(d) if d.0 > best.0 => *best = d,
-                    _ => {}
+                    Some((at, what)) => self.differs_at(at, || what),
                 }
             }
         }
-        return None;
+        None
     }
-    let shape = g.shapes().unwrap()[i];
-    let (op, last) = (&g.layers[i].op, i + 1 == g.layers.len());
-    let mut plans_here = all(&shape, op, last);
-    // The form for few channels: first the plans for its first layer alone.
-    if i == 0 && matches!(op, Op::Conv { .. }) && shape.d < 16 {
-        for p in firsts(&shape, op, last) {
-            let Ok(code) = layer_code(g, i, p) else { continue };
-            let first = word(&code, 0) as usize;
-            match first_difference(&code[..first], &s.network[at.min(s.network.len())..]) {
-                None => plans_here.extend(seconds(&shape, op, &p)),
-                Some(d) if at + d > best.0 => {
-                    *best = (at + d, format!("code of layer {i}, few channels, at {d:#x}"));
-                }
-                _ => {}
-            }
-        }
-    }
-    for p in plans_here {
-        debug_assert!(check(&shape, &g.layers[i].op, &p).is_ok());
-        let Ok(code) = layer_code(g, i, p) else { continue };
-        if let Some(d) = first_difference(&code, &s.network[at.min(s.network.len())..]) {
-            if at + d > best.0 {
-                *best = (at + d, format!("code of layer {i} at {d:#x}"));
-            }
-            continue;
-        }
-        if *left == 0 {
-            return None;
-        }
-        plans.push(p);
-        if let Some(c) = search(g, s, plans, at + code.len(), best, left) {
-            return Some(c);
-        }
-        plans.pop();
-    }
-    None
 }
 
-const KINDS: [&str; 5] = ["conv", "conv 1x1", "depthwise", "max pool", "chains"];
+const KINDS: [&str; 10] = [
+    "conv", "conv 1x1", "depthwise", "max pool", "average pool", "copy", "add", "concat", "chains",
+    "branches",
+];
 
 fn kind(g: &Graph) -> usize {
     match &g.layers[..] {
@@ -191,8 +284,13 @@ fn kind(g: &Graph) -> usize {
             Op::Conv { .. } => usize::from(l.kernel == (1, 1)),
             Op::Depthwise { .. } => 2,
             Op::MaxPool => 3,
+            Op::AvgPool => 4,
+            Op::Copy { .. } => 5,
+            Op::Add { .. } => 6,
+            Op::Concat => 7,
         },
-        _ => 4,
+        all if g.inputs.len() == 1 && all.iter().enumerate().all(|(i, l)| l.from == [i]) => 8,
+        _ => 9,
     }
 }
 
@@ -209,50 +307,55 @@ fn main() {
         }
         let name = dir.file_name().unwrap().to_string_lossy();
         let text = std::fs::read_to_string(dir.join("graph.txt")).unwrap();
-        let g = match parse(&text, dir) {
-            Ok(p) => p.graph,
+        let parsed = match parse(&text, dir) {
+            Ok(p) => p,
             Err(e) => {
                 println!("{name}: refused: {e}");
                 refused += 1;
                 continue;
             }
         };
-        let ours = match compile(&g) {
+        let g = &parsed.graph;
+        let ours = plan_graph(g, |_, _, _| Ok(None)).and_then(|(l, plans)| {
+            compile_with(&l, &plans)?;
+            Ok((l, plans))
+        });
+        let (l, own_plans) = match ours {
             Ok(c) => c,
             Err(e) => {
                 println!("{name}: refused: {e}");
                 refused += 1;
-                table[kind(&g)][3] += 1;
+                table[kind(g)][3] += 1;
                 continue;
             }
         };
         let s = sample(dir);
-        let (mut best, mut left) = ((0, String::from("no plan")), 3000);
-        match search(&g, &s, &mut Vec::new(), 0x80, &mut best, &mut left) {
+        let mut search = Search { l: &l, s: &s, best: (0, String::from("no plan")), left: 3000 };
+        match search.run(&mut Vec::new(), &Memory::new(&l), 0x80) {
             Some(c) => {
-                let same = ours.plans == c.plans;
+                let same = own_plans == c.plans;
                 equal += 1;
                 own += u32::from(same);
-                table[kind(&g)][0] += 1;
-                table[kind(&g)][1] += u32::from(same);
-                let plans: Vec<String> = c.plans.iter().map(plan_text).collect();
+                table[kind(g)][0] += 1;
+                table[kind(g)][1] += u32::from(same);
+                let plans = plan_texts(&l, &c.plans);
                 // What our compiler makes of the same plans must be the equal
                 // file too, not one with other places, numbers or order.
-                let normal = npuc::compile_with(&g, &c.plans).unwrap();
+                let normal = compile_with(&l, &c.plans).unwrap();
                 let mut note = String::new();
                 if c.relocations != normal.relocations {
                     note += ", other places between layers";
                     moved += 1;
                 } else if c.file != normal.file {
-                    let same = |o: &&[Buffer; 4]| {
-                        compile_order(&g, &c.plans, *o, None).is_ok_and(|x| x.file == c.file)
+                    let same = |o: &&[Buffer; 3]| {
+                        compile_order(&l, &c.plans, **o, None).is_ok_and(|x| x.file == c.file)
                     };
                     let order = ORDERS.iter().find(same);
                     note += &format!(", other order of records {order:?}");
                     reordered += 1;
                 }
                 if numbers_differ(&c, &s) {
-                    note += ", other number of the output";
+                    note += ", other numbers of the tensors";
                     numbered += 1;
                 }
                 let choice = if same { "too" } else { "differs" };
@@ -267,8 +370,8 @@ fn main() {
             }
             None => {
                 different += 1;
-                table[kind(&g)][2] += 1;
-                println!("{name}: different, {}", best.1);
+                table[kind(g)][2] += 1;
+                println!("{name}: different, {}", search.best.1);
             }
         }
     }
