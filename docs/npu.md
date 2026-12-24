@@ -323,7 +323,7 @@ Also seen: the output of the NPU fits a reference that rounds in both steps (`>>
 
 ### A complete network: MobileNet v1 0.25, 128x128
 
-**Works since 2026-12-24** (image `hap4`, driver unchanged): 29 layers with the real weights in one file, 2 chunks, 16 bit values between the first two layers. Three photos and noise: **all 4,004 output bytes equal** to the software reference, no kernel errors, **1.70 ms for one run** (mean of 20, with the wait, without the conversion of input and output). Command: `run-model.sh` in the README of the compiler.
+**Works since 2026-12-24** (driver unchanged, level 4, `debug_map_at=0`): 29 layers with the real weights in one file, 2 chunks, 16 bit values between the first two layers. Three photos and noise: **all 4,004 output bytes equal** to the software reference, no kernel errors, **1.70 ms for one run** (mean of 20, with the wait, without the conversion of input and output). Command: `run-model.sh` in the README of the compiler.
 
 The first run gave 3,961 wrong bytes and no error. How the cause was found:
 
