@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UEFI agent <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 11:04:08 +0000
+Subject: [PATCH 1/2] tb371fc: memory map of the 8 GB tablet
+
+- Do not map what belongs to the hypervisor, to the secure world and to the
+  DSPs; announce it as reserved only.
+- Reserve the secure heap of the CDSP (0x8bf00000), it was free memory.
+- Give 0x85e00000-0x861fffff back, it is ordinary memory.
+- Keep DXE out of 0xa0000000-0xafffffff, where the boot loader leaves the
+  device tree and the ramdisk.
+- End HLOS 7 with the memory, and remove its overlap with PSTORE.
+- Add the last 2 GB.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../PlatformMemoryMapLib.c                    | 39 +++++++++++++++----
+ Platform/Lenovo/sm8250/tb371fc.dsc            |  1 +
+ 2 files changed, 32 insertions(+), 8 deletions(-)
+
+diff --git a/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c b/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+index 11a8f9d..60ef704 100644
+--- a/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c
++++ b/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+@@ -1,18 +1,33 @@
+ #include <Library/BaseLib.h>
+ #include <Library/PlatformMemoryMapLib.h>
+ 
++/*
++ * Lenovo TB371FC, 8 GB. The memory that the boot loader reports (Android's live
++ * device tree) is 0x80000000-0xbbafffff and 0xc0000000-0x27fffffff.
++ *
++ * HobOnlyNoCacheSetting: the region is announced as reserved, but it is NOT
++ * mapped. These ranges belong to the hypervisor, to the secure world or to
++ * firmware of the DSPs. A cacheable or "normal uncached" mapping would allow the
++ * CPU to read them speculatively, and a locked range answers with an abort.
++ */
+ static ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {
+-	/* Hypervisor seems needed for windows boot? */
+-	{"Hypervisor",       0x80000000, 0x00600000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
++	{"Hypervisor",       0x80000000, 0x00600000, HobOnlyNoCacheSetting, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+ 	{"HLOS 1",           0x80600000, 0x00100000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+ 	{"AOP",              0x80700000, 0x00160000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+ 	{"AOP CMD DB",       0x80860000, 0x00020000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+ 	{"XBL Log Buffer",   0x80880000, 0x00014000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+ 	{"HLOS 2",           0x80894000, 0x0006C000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+ 	{"SMEM",             0x80900000, 0x00200000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+-	{"Removed Mem",      0x80b00000, 0x05700000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
+-	{"PIL Reserved",     0x86200000, 0x05D00000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, UNCACHED_UNBUFFERED_XN},
+-	{"HLOS 3",           0x8BF00000, 0x10100000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++	/* secure world */
++	{"Removed Mem",      0x80B00000, 0x05300000, HobOnlyNoCacheSetting, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
++	/* was part of "Removed Mem"; ordinary memory for Android and for mainline Linux */
++	{"HLOS 2b",          0x85E00000, 0x00400000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++	/* firmware of camera, wlan, ipa, gpu, npu, video, cvp, cdsp, slpi, adsp, spss */
++	{"PIL Reserved",     0x86200000, 0x05D00000, HobOnlyNoCacheSetting, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
++	/* was free memory here; it is given to the CDSP's secure side */
++	{"CDSP Secure Heap", 0x8BF00000, 0x04600000, HobOnlyNoCacheSetting, SYS_MEM, SYS_MEM_CAP, Reserv, NS_DEVICE},
++	{"HLOS 3",           0x90500000, 0x0BB00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++	/* splash 0x9c000000 + 0x2300000, then 1 MiB of panel timing data */
+ 	{"Display Reserved", 0x9C000000, 0x02400000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_THROUGH_XN},
+ 	{"DBI Dump",         0x9E400000, 0x00F00000, NoHob,  MMAP_IO, INITIALIZED, Conv,   UNCACHED_UNBUFFERED_XN},
+ 	{"HLOS 4",           0x9F300000, 0x00C00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+@@ -24,15 +39,23 @@ static ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {
+ 	{"Log Buffer",       0x9FFF7000, 0x00008000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+ 	{"Info Blk",         0x9FFFF000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+ 
+-	{"HLOS 6",           0xA0000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+-	/* Set pstore size to 0x00500000, otherwise OnePlus 8 Pro will crashdump. */
++	/*
++	 * The boot loader puts everything it hands over in here: the "kernel" (this
++	 * UEFI) at 0xa0080000, the ramdisk at the end and the device tree 2 MiB below
++	 * the ramdisk. Not free until the operating system runs.
++	 */
++	{"Boot loader data", 0xA0000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
++	/* Android reserves the first 512 KiB (log of the boot loader). The rest is caution
++	   taken over from this map, not something that we have seen on this tablet. */
+ 	{"PSTORE",           0xB0000000, 0x00500000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+-	{"HLOS 7",           0xB0400000, 0x0C800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++	/* ends where the memory ends; 0xbbb00000-0xbfffffff is not reported to us */
++	{"HLOS 7",           0xB0500000, 0x0B600000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+ 
+ 	{"DXE Heap",         0xC0000000, 0x0E000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+ 	{"UEFI FD",          0xCE000000, 0x02000000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
+ 
+ 	{"RAM Partition",    0xD0000000,0x130000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++	{"RAM Partition 2", 0x200000000, 0x80000000, Mem8G,  SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+ 
+ 	/* Other memory regions */
+ 	{"IMEM Base",        0x14680000, 0x00040000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
+diff --git a/Platform/Lenovo/sm8250/tb371fc.dsc b/Platform/Lenovo/sm8250/tb371fc.dsc
+index 4363519..2aa23d2 100644
+--- a/Platform/Lenovo/sm8250/tb371fc.dsc
++++ b/Platform/Lenovo/sm8250/tb371fc.dsc
+@@ -17,6 +17,7 @@
+   GCC:*_*_AARCH64_CC_FLAGS = -DENABLE_SIMPLE_INIT -DENABLE_LINUX_SIMPLE_MASS_STORAGE
+ 
+ [PcdsFixedAtBuild.common]
++  gArmTokenSpaceGuid.PcdSystemMemorySize|0x200000000        # 8 GB, ends at 0x280000000
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferWidth|2944
+   gQcomTokenSpaceGuid.PcdMipiFrameBufferHeight|1840
+ 
