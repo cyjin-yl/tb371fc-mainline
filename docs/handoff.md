@@ -24,7 +24,7 @@ State of 2026-12-24, 15:00. Read this first when you take over. How each point w
 
 ## Open, in this order
 
-1. **Fingerprint reader.** Not started. The stock device tree has a `goodix,fingerprint` node with an interrupt (GPIO 23), a reset line (GPIO 85) and a supply, and no data bus. So the image data most likely goes straight to the secure world, where a signed program of the vendor does the matching. Plan: power, reset and interrupt in a kernel driver; a channel to the secure world (check whether mainline's QSEECOM or QCOMTEE driver works on this firmware); a backend for fprintd. Not known: the protocol of the program.
+1. **Fingerprint reader.** Studied, no code yet: the stock secure program is on the tablet, and the secure world answers the interface of mainline's QSEECOM driver. Plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
