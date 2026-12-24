@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:39:29 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: add the fingerprint
+ reader
+
+GPIOs and supply are those of the stock device tree. Its data bus is not
+described there. GPIO 28 to 31, one SPI bus, are reserved on this board
+and probably are that bus.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 25 +++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 05ee31357..c5159a9f0 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -59,6 +59,15 @@
+ 		};
+ 	};
+ 
++	fingerprint {
++		compatible = "lenovo,tb371fc-fingerprint";
++		interrupts-extended = <&tlmm 23 IRQ_TYPE_EDGE_RISING>;
++		reset-gpios = <&tlmm 85 GPIO_ACTIVE_LOW>;
++		vdd-supply = <&vreg_l11c_3p1>;
++		pinctrl-0 = <&fingerprint_default>;
++		pinctrl-names = "default";
++	};
++
+ 	gpio-keys {
+ 		compatible = "gpio-keys";
+ 
+@@ -965,6 +974,22 @@
+ 		bias-pull-down;
+ 	};
+ 
++	fingerprint_default: fingerprint-default-state {
++		irq-pins {
++			pins = "gpio23";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-down;
++		};
++
++		reset-pins {
++			pins = "gpio85";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++	};
++
+ 	pen_charger_default: pen-charger-default-state {
+ 		irq-pins {
+ 			pins = "gpio111";
