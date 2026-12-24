@@ -61,6 +61,8 @@ pub struct Compiled {
     pub chunks: Vec<(u32, u32)>,
     pub constants: Vec<u8>,
     pub intermediate_size: usize,
+    /// of the tensors between layers in that buffer, in the order in which they are written
+    pub places: Vec<usize>,
     /// Bytes of the output buffer. Can be more than the tensor has.
     pub output_size: usize,
     pub inputs: Vec<(u32, u32, u32)>,
@@ -468,6 +470,11 @@ pub(crate) fn at_step(l: &Lowered, i: usize, e: Error) -> Error {
 
 /// Compile with given choices.
 pub fn compile_with(l: &Lowered, plans: &[LayerPlan]) -> Result<Compiled> {
+    compile_at(l, plans, None)
+}
+
+/// The same with given places for the tensors between layers.
+pub fn compile_at(l: &Lowered, plans: &[LayerPlan], places: Option<&[usize]>) -> Result<Compiled> {
     use Buffer::{Constants, Intermediate, Output};
     // The order has no known meaning; this is the one that the stock compiler uses most: for one
     // layer of the graph, and for several.
@@ -475,7 +482,7 @@ pub fn compile_with(l: &Lowered, plans: &[LayerPlan]) -> Result<Compiled> {
         Some(s) if s.layer == 0 => [Output, Intermediate, Constants],
         _ => [Intermediate, Constants, Output],
     };
-    let c = compile_order(l, plans, &Choices { order, places: None, chunks: None })?;
+    let c = compile_order(l, plans, &Choices { order, places, chunks: None })?;
     verify(l, &c)?;
     Ok(c)
 }
@@ -833,6 +840,7 @@ pub fn compile_order(
         chunks: chunk_places.into_iter().zip(sizes).collect(),
         constants: data,
         intermediate_size,
+        places,
         output_size,
         inputs: l.tensors[..inputs.len()].iter().map(|t| t.size).collect(),
         input_forms,

@@ -42,6 +42,9 @@ def convert(src, dst):
             return 'fields of %s: %s' % (op, ' '.join(sorted(set(l) - KNOWN)))
         if l.get('mult', 1) != 1:
             return 'depth multiplier'
+        # Not applicable: like valid, see the format page.
+        if l.get('pad') == 'na':
+            l['pad'] = 'valid'
         if l.get('pad', 'same') not in ('same', 'valid'):
             return 'padding %s' % l['pad']
         # Tensors have numbers: first the inputs, then the results of the layers.

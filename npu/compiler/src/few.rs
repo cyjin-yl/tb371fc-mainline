@@ -110,12 +110,13 @@ fn sizes(s: &Shape, p: &LayerPlan) -> Result<Sizes> {
     let ny = up(s.oh, p.yt);
     let y = (p.yt - 1) * s.sh + s.kh;
     let (mut h, mut top, mut above) = (s.h, s.top, 0);
-    let mut bottom = ((ny * p.yt - 1) * s.sh + s.kh).saturating_sub(top + h);
     if top > p.yt * s.sh {
         above = top;
-        h += top + bottom;
-        (top, bottom) = (0, 0);
+        // The padding of the operation itself, without the rows that only fill the last part.
+        h += ((s.oh - 1) * s.sh + s.kh).saturating_sub(h);
+        top = 0;
     }
+    let bottom = ((ny * p.yt - 1) * s.sh + s.kh).saturating_sub(top + h);
     if top > 63 || bottom > 63 {
         fail!("too much padding");
     }

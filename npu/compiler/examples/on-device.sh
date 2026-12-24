@@ -36,8 +36,9 @@ pack() {
         mkdir "$tmp/ntc/cases/$name"
         sed -n 's/^hash //p' "$from/$name/checked.txt" > "$tmp/ntc/cases/$name/hash"
         # The plans of the equal file go into the graph, so that nothing is chosen again.
-        awk 'NR == FNR { if ($1 == "plans") for (i = 2; i <= NF; i++) plan[i - 1] = $i; next }
-             $1 != "input" { $0 = $0 " plan=" plan[++n] } { print }' \
+        awk 'NR == FNR { if ($1 == "places") places = $2; if ($1 == "plans") for (i = 2; i <= NF; i++) plan[i - 1] = $i; next }
+             $1 != "input" { $0 = $0 " plan=" plan[++n] } { print }
+             END { if (places != "") print "places at=" places }' \
             "$from/$name/checked.txt" "$from/$name/graph.txt" > "$tmp/ntc/cases/$name/graph.txt"
         # Weights and biases of our own networks; pooling has none.
         find "$from/$name" -maxdepth 1 -name '[wb][0-9]' -exec cp -t "$tmp/ntc/cases/$name" {} +

@@ -25,6 +25,8 @@ enum Choice {
 pub struct Parsed {
     pub graph: Graph,
     choices: Vec<Choice>,
+    /// Places of the tensors between layers, else our own.
+    places: Option<Vec<usize>>,
     /// Factor of a softmax after the network. It runs on the CPU.
     pub softmax: Option<f32>,
 }
@@ -56,6 +58,7 @@ impl Parsed {
                 let parsed = Parsed {
                     graph: self.graph.part(first, end, input),
                     choices: self.choices[first..end].to_vec(),
+                    places: None,
                     softmax: None,
                 };
                 match parsed.compile() {
@@ -78,7 +81,7 @@ impl Parsed {
 
     pub fn compile(&self) -> Result<crate::Compiled> {
         let (l, plans) = self.steps()?;
-        crate::compile_with(&l, &plans)
+        crate::network::compile_at(&l, &plans, self.places.as_deref())
     }
 
     /// The steps of the graph and their plans: those of the text, else our own choice.
@@ -291,6 +294,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
     let mut graph = Graph { inputs: vec![], layers: vec![] };
     let mut choices = Vec::new();
     let mut softmax = None;
+    let mut places = None;
     // Names of the inputs and of the results of the layers.
     let mut names: Vec<Option<&str>> = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -299,6 +303,14 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
         let Some(kind) = words.next() else { continue };
         let mut one = || -> Result<()> {
             let mut f = Fields::new(words.by_ref())?;
+            if kind == "places" {
+                let v = f.take("at")?.split(',').map(str::parse).collect::<std::result::Result<Vec<_>, _>>();
+                let Ok(v) = v else { fail!("places at= needs numbers with commas") };
+                if places.replace(v).is_some() {
+                    fail!("a second line with places");
+                }
+                return f.done();
+            }
             if softmax.is_some() {
                 fail!("softmax must be the last line");
             }
@@ -347,5 +359,5 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
         };
         one().map_err(|e| Error(format!("line {}: {e}", n + 1)))?;
     }
-    Ok(Parsed { graph, choices, softmax })
+    Ok(Parsed { graph, choices, places, softmax })
 }

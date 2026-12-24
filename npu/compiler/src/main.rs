@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use npuc::reference::{Rounding, run_layers, run_plans};
 use npuc::text::{Parsed, Part, form_texts, parse, plan_texts};
-use npuc::{Compiled, Error, Lowered, Range, Result, compile_with, drm, fail};
+use npuc::{Compiled, Error, Lowered, Range, Result, drm, fail};
 
 const USAGE: &str = "\
 npuc import MODEL.tflite OUT-DIR    write graph.txt and the weights of a quantised model
@@ -134,8 +134,8 @@ fn check(l: &Lowered, c: &Compiled, hash: &str, given: &[&str]) -> Result<()> {
 
 fn compile_part(part: &Parsed, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
-    let (l, plans) = part.steps()?;
-    let c = compile_with(&l, &plans)?;
+    let (l, _) = part.steps()?;
+    let c = part.compile()?;
     write(out.join("network.bin"), &c.file)?;
     write(out.join("constants.bin"), &c.constants)?;
     let mut text = format!(
@@ -238,8 +238,8 @@ fn main_() -> Result<()> {
                 fail!("inputs are only for a network in one file");
             }
             for (p, hash) in parts {
-                let (l, plans) = p.parsed.steps()?;
-                check(&l, &compile_with(&l, &plans)?, &hash, inputs)?;
+                let (l, _) = p.parsed.steps()?;
+                check(&l, &p.parsed.compile()?, &hash, inputs)?;
             }
         }
         _ => fail!("{USAGE}"),

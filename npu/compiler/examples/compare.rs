@@ -396,6 +396,8 @@ fn structure(graph: &str, dir: &Path, out: &str) -> Result<bool> {
     if plans.next().is_some() {
         fail!("the sample has more layers");
     }
+    let places = field("places").map_or(String::new(), |p| format!("places at={p}\n"));
+    let text = text + &places;
     std::fs::write(out, &text).map_err(|e| Error(format!("{out}: {e}")))?;
     let c = parse(&text, graph.parent().unwrap_or(Path::new(".")))?.compile()?;
     let s = sample(dir);
@@ -549,8 +551,8 @@ fn main() {
                 // What our compiler makes of the same plans must be the equal
                 // file too, not one with other places, numbers or order.
                 let order = if l.steps[l.steps.len() - 1].layer == 0 { ORDERS[0] } else { ORDERS[5] };
-                let choices = Choices { order, places: None, chunks: None };
-                let normal = compile_order(l, &c.plans, &choices).unwrap();
+                let mut choices = Choices { order, places: None, chunks: None };
+                let mut normal = compile_order(l, &c.plans, &choices).unwrap();
                 let mut note = String::new();
                 if let Err(e) = verify(l, &normal) {
                     note += &format!(", we refuse this file: {e}");
@@ -573,7 +575,15 @@ fn main() {
                     reordered += 1;
                 }
                 // The numbers of the tensors are not in the file, so they do not count here.
-                let exact = note.is_empty();
+                // The graph text can give other places, so they do not count either.
+                let mut places = String::new();
+                if c.places != normal.places {
+                    choices.places = Some(&c.places);
+                    normal = compile_order(l, &c.plans, &choices).unwrap();
+                    let list: Vec<String> = c.places.iter().map(usize::to_string).collect();
+                    places = format!("places {}\n", list.join(","));
+                }
+                let exact = normal.file == c.file && verify(l, &normal).is_ok();
                 if numbers_differ(&c, &s) {
                     note += ", other numbers of the tensors";
                     numbered += 1;
@@ -584,7 +594,7 @@ fn main() {
                 std::fs::write(
                     dir.join("checked.txt"),
                     format!(
-                        "exact {exact}\nhash {:016x}\nplans {}\nform {}\n",
+                        "exact {exact}\nhash {:016x}\n{places}plans {}\nform {}\n",
                         normal.hash(),
                         plans.join(" "),
                         form_texts(l, &c.plans).unwrap().join("\nform ")
@@ -603,7 +613,7 @@ fn main() {
         println!("{name}: equal {equal} (own choice {own}), different {different}, refused {refused}");
     }
     println!(
-        "of the equal ones: strictly {strict}, refused by us {unsafe_}, other places or chunks {moved}, order {reordered}, number {numbered}"
+        "of the equal ones: strictly {strict}, refused by us {unsafe_}, other places or chunks {moved} (exact with them), order {reordered}, number {numbered}"
     );
     println!("equal {equal} (own choice {own}), different {different}, refused {refused}");
 }

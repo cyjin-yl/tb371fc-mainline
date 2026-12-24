@@ -268,7 +268,6 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             within("the kernel", k, match s.kind {
                 Kind::Average => 168,
                 Kind::Depthwise => 117,
-                Kind::AveragePadded => 64,
                 _ => 225,
             })?;
             within("the number of depth groups", d, if s.kind == Kind::Average { 64 } else { 32 })?;
