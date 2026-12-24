@@ -2,7 +2,7 @@
 // Preloaded: library log to stderr, a pretend goodix device, no real sockets.
 #include <sys/syscall.h>
 #include "bionic.h"
-static int dev = -1, nl = -1;
+static int dev = -1, ui = -1, nl = -1;
 int __android_log_print(int prio, const char *tag, const char *fmt, ...)
 {
 	char b[1024]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof(b), fmt, a); va_end(a);
@@ -15,6 +15,8 @@ int open(const char *path, int flags, ...)
 	int fd;
 	if (strstr(path, "goodix_fp") || strstr(path, "/gf")) {
 		fd = dev = memfd_create("goodix", 0);
+	} else if (strstr(path, "/dev/uinput")) {
+		fd = ui = memfd_create("uinput", 0);
 	} else {
 		fd = syscall(SYS_openat, -100, path, flags, mode);
 	}
@@ -27,6 +29,8 @@ int ioctl(int fd, int req, void *arg)
 		dprintf(2, "SHIM goodix ioctl %08x arg %lx\n", req, (long)arg);
 		return 0;
 	}
+	if (fd == ui && ui >= 0)
+		return 0;
 	int r = syscall(SYS_ioctl, fd, req, arg);
 	dprintf(2, "SHIM ioctl fd %d %08x = %d\n", fd, req, r);
 	return r;
