@@ -5,9 +5,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use npuc::reference::{Rounding, run_layers, run_plans};
+use npuc::reference::{Rounding, run_layers, run_plans, run_tensors};
 use npuc::text::{Parsed, Part, form_texts, parse, plan_texts};
-use npuc::{Compiled, Error, Lowered, Range, Result, compile_with, drm, fail};
+use npuc::{Compiled, Error, Lowered, Range, Result, drm, fail};
 
 const USAGE: &str = "\
 npuc import MODEL.tflite OUT-DIR    write graph.txt and the weights of a quantised model
@@ -18,8 +18,10 @@ npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
                                     with the result of each layer in LAYERS-DIR
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash; several
                                     parts: hashes with commas
-npuc check GRAPH HASH               run on the NPU with test inputs, compare with software;
-                                    fails if a byte differs by more than 1";
+npuc trace GRAPH HASH INPUT         run on the NPU and compare the tensors between layers that are
+                                    still in memory, and the output
+npuc check GRAPH HASH [INPUT...]    run on the NPU with these or five other test inputs, compare
+                                    with software; fails if a byte differs by more than 1";
 
 fn load(path: &str) -> Result<Parsed> {
     let path = Path::new(path);
@@ -60,10 +62,18 @@ fn noise(n: usize, seed: u32) -> Vec<u8> {
     (0..n).map(|_| next()).collect()
 }
 
-fn check(l: &Lowered, c: &Compiled, hash: &str) -> Result<()> {
-    let mut npu = device(c, hash)?;
+/// The three largest values and their channels.
+fn best(data: &[u8]) -> String {
+    let mut order: Vec<usize> = (0..data.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(data[i]));
+    order.iter().take(3).map(|&i| format!(" {i} ({})", data[i])).collect()
+}
+
+/// `given`: inputs for a network with one input.
+fn check(l: &Lowered, c: &Compiled, hash: &str, given: &[&str]) -> Result<()> {
     // Five times the data for all inputs.
-    let inputs: Vec<Vec<Vec<u8>>> = (0..5u32)
+    let own = if given.is_empty() { 5 } else { 0 };
+    let mut inputs: Vec<Vec<Vec<u8>>> = (0..own as u32)
         .map(|kind| {
             let one = |(at, &(h, w, d)): (u32, &(u32, u32, u32))| {
                 let (n, d) = ((h * w * d) as usize, d as usize);
@@ -76,11 +86,22 @@ fn check(l: &Lowered, c: &Compiled, hash: &str) -> Result<()> {
             (0..).zip(&c.inputs).map(one).collect()
         })
         .collect();
+    for path in given {
+        inputs.push(vec![read(path)?]);
+    }
+    let mut npu = device(c, hash)?;
     let mut results = Vec::new();
-    for input in &inputs {
+    for (i, input) in inputs.iter().enumerate() {
         // Filled with other bytes, to notice places that are not written.
-        npu.fill_output(!run_plans(l, &c.plans, input, Rounding::default())?[0]);
-        results.push(npu.run(input)?);
+        let expected = run_plans(l, &c.plans, input, Rounding::default())?;
+        npu.fill_output(!expected[0]);
+        let got = npu.run(input)?;
+        // For a classifier: the best channels.
+        if let Some(path) = given.get(i) {
+            let n = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            println!("{path}: {n} of {} bytes differ, best on the NPU{}, in software{}", got.len(), best(&got), best(&expected));
+        }
+        results.push(got);
     }
     // Largest difference and number of unequal bytes with the rounding that fits best.
     let mut best = (u8::MAX, usize::MAX);
@@ -113,10 +134,49 @@ fn check(l: &Lowered, c: &Compiled, hash: &str) -> Result<()> {
     Ok(())
 }
 
+/// Compare the tensors that a run leaves behind with the software.
+fn trace(l: &Lowered, c: &Compiled, hash: &str, input: Vec<Vec<u8>>) -> Result<()> {
+    let (want, bytes) = run_tensors(l, &c.plans, &input, Rounding::default())?;
+    let mut npu = device(c, hash)?;
+    let output = npu.run(&input)?;
+    let memory = npu.intermediate(c.intermediate_size);
+    let show = |i: usize, got: Vec<u16>| {
+        let want = &want[l.steps[i].to];
+        let pairs = || got.iter().zip(want);
+        let differ = pairs().filter(|(a, b)| a != b).count();
+        let worst = pairs().map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        println!("step {i}: {differ} of {} differ, by up to {worst}", want.len());
+        for (k, (a, b)) in pairs().enumerate().filter(|(_, (a, b))| a != b).take(6) {
+            println!("    value {k}: NPU {a}, software {b}");
+        }
+    };
+    for &(i, at) in &c.left {
+        let (h, w, d) = l.tensors[l.steps[i].to].size;
+        // A tensor with extra columns in memory looks different here.
+        let ow = w as usize;
+        let slot = 32 * bytes[l.steps[i].to] as usize;
+        let mut got = Vec::new();
+        for (y, x, k) in (0..h).flat_map(|y| (0..w).flat_map(move |x| (0..d).map(move |k| (y, x, k)))) {
+            let (y, x, k) = (y as usize, x as usize, k as usize);
+            let groups = d.div_ceil(32) as usize;
+            if slot == 64 {
+                // [y][x][group][32]
+                let p = at + ((y * ow + x) * groups + k / 32) * 64 + k % 32 * 2;
+                got.push(u16::from_le_bytes([memory[p], memory[p + 1]]));
+            } else {
+                got.push(memory[at + ((y * groups + k / 32) * ow + x) * 32 + k % 32].into());
+            }
+        }
+        show(i, got);
+    }
+    show(l.steps.len() - 1, output.iter().map(|&x| x.into()).collect());
+    Ok(())
+}
+
 fn compile_part(part: &Parsed, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
-    let (l, plans) = part.steps()?;
-    let c = compile_with(&l, &plans)?;
+    let (l, _) = part.steps()?;
+    let c = part.compile()?;
     write(out.join("network.bin"), &c.file)?;
     write(out.join("constants.bin"), &c.constants)?;
     let mut text = format!(
@@ -127,7 +187,7 @@ fn compile_part(part: &Parsed, out: &Path) -> Result<()> {
         c.output_size
     );
     for r in &c.relocations {
-        text += &format!("{:?} place {:#x} value {:#x}\n", r.buffer, r.place, r.value);
+        text += &format!("{:?} chunk {} place {:#x} value {:#x}\n", r.buffer, r.chunk, r.place, r.value);
     }
     write(out.join("patches.txt"), text.as_bytes())?;
     let bounds = npuc::check::check(&c)?;
@@ -213,10 +273,20 @@ fn main_() -> Result<()> {
             }
             finish(softmax, output, &data[0])?;
         }
-        ["check", graph, hashes] => {
-            for (p, hash) in with_hashes(load(graph)?, hashes)? {
-                let (l, plans) = p.parsed.steps()?;
-                check(&l, &compile_with(&l, &plans)?, &hash)?;
+        ["check", graph, hashes, ref inputs @ ..] => {
+            let parts = with_hashes(load(graph)?, hashes)?;
+            if parts.len() > 1 && !inputs.is_empty() {
+                fail!("inputs are only for a network in one file");
+            }
+            for (p, hash) in parts {
+                let (l, _) = p.parsed.steps()?;
+                check(&l, &p.parsed.compile()?, &hash, inputs)?;
+            }
+        }
+        ["trace", graph, hash, input] => {
+            for (p, hash) in with_hashes(load(graph)?, hash)?.into_iter().take(1) {
+                let (l, _) = p.parsed.steps()?;
+                trace(&l, &p.parsed.compile()?, &hash, read_all(input)?)?;
             }
         }
         _ => fail!("{USAGE}"),

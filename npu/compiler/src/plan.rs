@@ -241,7 +241,7 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             if p.schedule != Schedule::B && (p.q, p.r) != (1, 1) {
                 fail!("q and r are only for schedule B");
             }
-            within("the kernel", k, if p.schedule == Schedule::B { 315 } else { 49 })?;
+            within("the kernel", k, if p.schedule == Schedule::B { 315 } else { 64 })?;
             within("the window width", z.window, most_w)?;
             within("the number of parts in x", p.nx, most_nx)?;
             within("the input of one part (slots)", inputs, 1024)?;
@@ -264,13 +264,13 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
                 fail!("rounded input rows need one part and a stride above the kernel");
             }
             let depthwise = s.kind == Kind::Depthwise;
-            let (room, most_w, most_nx) = if depthwise { (495, 217, 197) } else { (504, 226, 107) };
+            let (room, most_w, most_nx) = if depthwise { (501, 223, 197) } else { (512, 226, 193) };
             within("the kernel", k, match s.kind {
                 Kind::Average => 168,
-                Kind::Depthwise => 49,
-                _ => 64,
+                Kind::Depthwise => 117,
+                _ => 225,
             })?;
-            within("the number of depth groups", d, 8)?;
+            within("the number of depth groups", d, if s.kind == Kind::Average { 64 } else { 32 })?;
             within("the window width", z.window, most_w)?;
             within("the number of parts in x", p.nx, most_nx)?;
             let inputs = input * if s.bytes == 2 { 2 } else { z.e };
@@ -289,7 +289,7 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             }
             if s.kind == Kind::AveragePadded {
                 // Two buffers in the memory of 2048 slots that the other operations use for weights.
-                within("the table of weights of one part (slots)", up(n * k, 32), 1024)?;
+                within("the table of weights of one part (slots)", up(n * k, 32), 512)?;
             }
         }
     }
@@ -322,14 +322,31 @@ pub(crate) fn add_slots(s: &Shape, a: &Add) -> u32 {
     (s.h * s.groups_in() * s.stride).next_multiple_of(a.a)
 }
 
+/// The best fraction for the ratio of the scales, as the stock compiler takes it.
+fn add_factors(scales: [f32; 2]) -> [u32; 2] {
+    let [a, b] = scales;
+    if a == b {
+        return [1, 1];
+    }
+    let r = a.min(b) / a.max(b);
+    let mut top = 65535u32;
+    while f64::from(top) * (1.0 + f64::from(r)) >= 16384.0 {
+        top = top * 7 / 8;
+    }
+    let small = |m: u32| crate::quant::rnd(f64::from((f64::from(m) * f64::from(r)) as f32)) as u32;
+    let error = |m: u32| ((f64::from(small(m)) / f64::from(m)) as f32 - r).abs();
+    // On a tie the largest one.
+    let best = (1..=top).rev().min_by(|&m, &n| error(m).total_cmp(&error(n))).unwrap_or(1);
+    if a > b { [best, small(best)] } else { [small(best), best] }
+}
+
 /// The largest parts, and factors for inputs with these scales.
 pub fn choose_add(s: &Shape, scales: [f32; 2]) -> Result<LayerPlan> {
     let n = s.h * s.groups_in() * s.stride;
     // Few parts, then little room after the tensor.
     let parts = (1..=128).map(|half| 2 * half);
     let a = parts.min_by_key(|&a| (up(n, a), a)).unwrap_or(2);
-    let largest = f64::from(scales[0].max(scales[1]));
-    let weights = scales.map(|x| crate::quant::rnd(8192.0 * f64::from(x) / largest) as u32);
+    let weights = add_factors(scales);
     let add = Some(Add { a, e: 2, weights });
     let (nin, nout) = ((512 / a).min(8), (1008 / a).min(8));
     let p = LayerPlan { schedule: Schedule::Add, nin, nout, add, ..ONE };

@@ -332,6 +332,9 @@ multiple of 256. The buffer is rounded up to 4096.
 **Bias**: one int32 for each output channel, then 0 up to up(O*128, 256) bytes. A bias b as real
 number is rnd(b / (si*sw)). The stock compiler takes int32 biases with a range (bmin, bmax) and uses
 rnd(value * ((f32(bmax)-f32(bmin)) / 2^32 / (si*sw))).
+**Depthwise convolution with e = 1 (8 bit input): 32 times this number**, because its sums have 5 more bits (SHIFT(e1 + 5)). This comes from runs on the NPU
+(2026-12-24, 6 layers of MobileNet, then the whole network with every byte equal), not from samples: all their depthwise layers have the bias 0. For 16 bit input with
+e = 1 (SHIFT(e1 + 4)) the factor is probably 16, not tried.
 
 **Weights**: raw bytes without compression (the log of the compiler says that compression is off).
 Missing input and output channels are the zero point zw. Order, slowest first:

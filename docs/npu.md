@@ -321,6 +321,23 @@ These networks are small, so this is mostly the cost of a job, and it varies bet
 
 Also seen: the output of the NPU fits a reference that rounds in both steps (`>> e1` and `>> e2`). The other three kinds of rounding give wrong bytes in every network with a convolution.
 
+### A complete network: MobileNet v1 0.25, 128x128
+
+**Works since 2026-12-24** (driver unchanged, level 4, `debug_map_at=0`): 29 layers with the real weights in one file, 2 chunks, 16 bit values between the first two layers. Three photos and noise: **all 4,004 output bytes equal** to the software reference, no kernel errors, **1.70 ms for one run** (mean of 20, with the wait, without the conversion of input and output). Command: `run-model.sh` in the README of the compiler.
+
+The first run gave 3,961 wrong bytes and no error. How the cause was found:
+
+| Step | Result |
+|---|---|
+| `whole-0`: the same layers and sizes with the weights of the sample | every byte equal, so chunks, patches, 16 bit values and the driver are right |
+| `npuc trace`: tensors that are still in memory after the run | right after layers 0 and 2, wrong after layer 7 |
+| each of the layers 2 to 14 and 23 to 28 alone with the real weights | wrong: depthwise 3, 7, 9, 11, 13, 23. Right: all convolutions, the average pooling, depthwise 5 and 25 |
+| difference for each channel | the NPU adds only 1/32 of the bias |
+
+**Cause: a depthwise convolution that computes one column at once (always with stride 2) needs its bias times 32.** Its sums have 5 more bits, which the shift by e1 + 5 takes away. The format page did not say so, and could not: none of the 326 depthwise layers with a bias in the samples has one that is not 0 after the conversion to steps. For the same reason the earlier runs, all of samples, say nothing about biases of depthwise layers. Of 773 convolutions 4 have one; MobileNet now confirms the rule for those with its real biases.
+
+So a file that is equal to a sample proves only what the values of the sample use. Not tried: a bias with one column of 16 bit values at once (`npuc` refuses it), and biases in schedule B and D on the NPU.
+
 ## One interface for Linux and Android
 
 Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody who ports Android to this kernel can use the same driver.

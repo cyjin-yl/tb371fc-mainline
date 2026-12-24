@@ -153,6 +153,7 @@ pub struct Loaded {
     syncobj: u32,
     inputs: Vec<Buffer>,
     output: Buffer,
+    intermediate: Option<Buffer>,
     // The NPU uses these until the network is unloaded.
     _keep: Vec<Buffer>,
     shapes: Vec<(u32, u32, u32)>,
@@ -187,17 +188,20 @@ impl Device {
             Ok(a)
         };
         let constants = address(c.constants.len(), &c.constants)?;
-        let intermediate = address(c.intermediate_size, &[])?;
+        let intermediate = match c.intermediate_size {
+            0 => None,
+            n => Some(Buffer::new(fd, n)?),
+        };
 
         let mut network = Buffer::new(fd, network_buffer_size(c))?;
-        let file = c.place(constants, intermediate);
+        let file = c.place(constants, intermediate.as_ref().map_or(0, |b| b.address));
         let load_size = network_buffer_size(c) / 2;
         network.map.write(0, &file);
         network.map.write(load_size, &file);
 
         let patch = |p: crate::network::Patch| sys::LoadPatch {
             value: p.tensor,
-            chunk_id: 1,
+            chunk_id: p.chunk,
             instruction_size_in_bytes: 4,
             variable_size_in_bits: 32,
             shift_value_in_bits: 0,
@@ -231,6 +235,7 @@ impl Device {
             syncobj: syncobj.handle,
             inputs,
             output,
+            intermediate,
             _keep: keep,
             shapes: c.inputs.clone(),
             forms: c.input_forms.clone(),
@@ -256,6 +261,11 @@ impl Loaded {
         self.start()?;
         let (h, w, d) = self.output_shape;
         Ok(tensor::to_nhwc(&self.output.map.read(self.output_size), h, w, d))
+    }
+
+    /// The tensors between layers after a run.
+    pub fn intermediate(&self, size: usize) -> Vec<u8> {
+        self.intermediate.as_ref().map_or(vec![], |b| b.map.read(size))
     }
 
     /// Fill the output buffer, to see that a run really writes it.

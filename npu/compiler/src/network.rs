@@ -14,8 +14,10 @@ use crate::{Error, Result, check, fail, up};
 const HEADER: u32 = 0x40;
 /// Tensors above this size are refused. Keeps the arithmetic in 32 bits.
 const MAX_TENSOR: u64 = 64 << 20;
-/// The largest file in the samples.
-const MAX_LAYERS: usize = 10;
+/// The longest network in the samples.
+const MAX_LAYERS: usize = 70;
+/// The stock compiler starts a new chunk above this size. Its exact limit is not known.
+const MAX_CHUNK: usize = 30720;
 
 /// Which buffer a record of the relocation table is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,6 +32,8 @@ pub enum Buffer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Relocation {
     pub buffer: Buffer,
+    /// number of the chunk, from 1
+    pub chunk: u32,
     /// relative to the chunk
     pub place: u32,
     pub value: u32,
@@ -42,6 +46,8 @@ pub struct Relocation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Patch {
     pub tensor: u32,
+    /// number of the chunk, from 1
+    pub chunk: u32,
     /// relative to the chunk
     pub place: u32,
 }
@@ -49,11 +55,16 @@ pub struct Patch {
 /// A compiled graph. Addresses are not filled in yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiled {
-    /// Header, chunk and relocation table.
+    /// Header, chunks and relocation table.
     pub file: Vec<u8>,
-    pub chunk_size: u32,
+    /// Start and size of each chunk in the file.
+    pub chunks: Vec<(u32, u32)>,
     pub constants: Vec<u8>,
     pub intermediate_size: usize,
+    /// of the tensors between layers in that buffer, in the order in which they are written
+    pub places: Vec<usize>,
+    /// The tensors that are still in it after a run: step that wrote them, and place.
+    pub left: Vec<(usize, usize)>,
     /// Bytes of the output buffer. Can be more than the tensor has.
     pub output_size: usize,
     pub inputs: Vec<(u32, u32, u32)>,
@@ -72,9 +83,14 @@ pub struct Compiled {
 }
 
 impl Compiled {
-    /// Size of the header and the chunk.
+    /// Size of the header and the first chunk.
     pub fn first_block_size(&self) -> u32 {
-        HEADER + self.chunk_size
+        HEADER + self.chunks[0].1
+    }
+
+    /// Place in the file of a place in a chunk.
+    pub fn at(&self, chunk: u32, place: u32) -> usize {
+        (self.chunks[chunk as usize - 1].0 + place) as usize
     }
 
     /// The file with the addresses of the constants and of the buffer for the
@@ -87,7 +103,7 @@ impl Compiled {
                 Buffer::Intermediate => intermediate,
                 Buffer::Input(_) | Buffer::Output => continue,
             };
-            let at = (HEADER + r.place) as usize;
+            let at = self.at(r.chunk, r.place);
             file[at..at + 4].copy_from_slice(&base.wrapping_add(r.value).to_le_bytes());
         }
         file
@@ -223,10 +239,6 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
     }
     memory.write(l, i, &plan, &geo)?;
     let f = factors(l, i, Some(&plan), shape.bytes)?;
-    let padded = f.second.is_some() || shape.top + shape.left + geo.bottom + geo.right > 0;
-    if padded && shape.bytes == 1 && shape.kind != Kind::Max && !(0..=255).contains(&f.out.zi) {
-        fail!("with padding the input range must include 0");
-    }
     let groups = up(l.tensors[step.to].size.2, 32);
     for (h, w, g) in [(shape.h, shape.stride, shape.groups_in()), (geo.written, geo.ox, groups)] {
         if u64::from(h) * u64::from(w) * u64::from(g) * 32 > MAX_TENSOR {
@@ -236,9 +248,14 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
     Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, groups })
 }
 
-/// The code of a step as it is in the file. For tests of a single choice.
-pub fn code(j: &Job) -> Result<Vec<u8>> {
-    Ok(emit::pieces(j)?.iter().flat_map(|p| bytes(&p.code)).collect())
+/// Code and transfer blocks of a layer.
+pub type Parts = (Vec<u8>, Vec<Vec<u32>>);
+
+/// The code of each layer of a step and its transfer blocks, as they are in the file. For tests
+/// of a single choice.
+pub fn code(j: &Job) -> Result<Vec<Parts>> {
+    let one = |p: Piece| (bytes(&p.code).collect(), p.blocks.into_iter().map(|b| b.words).collect());
+    Ok(emit::pieces(j)?.into_iter().map(one).collect())
 }
 
 /// Constants of the two inputs of an add; `swap`: the second one is first in memory.
@@ -289,10 +306,19 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
     let conv = s.kind == Kind::Conv;
     let zw = j.f.out.zw as u8;
     let (d, o) = (s.groups_in(), s.groups_out());
-    let mut bias: Vec<u8> = quant::bias(&weights.bias, j.f.input, weights.range.quant()?)?
-        .iter()
-        .flat_map(|b| b.to_le_bytes())
-        .collect();
+    let mut bias = quant::bias(&weights.bias, j.f.input, weights.range.quant()?, s.bytes)?;
+    // One column at once: the sums have 5 bits more, which the shift by e1 + 5 takes away. The
+    // samples do not show it, their depthwise layers have no bias; it was found on the NPU.
+    if s.kind == Kind::Depthwise && j.geo.e == 1 && bias.iter().any(|&b| b != 0) {
+        if s.bytes == 2 {
+            fail!("a bias for one column of 16 bit values at once was never tried");
+        }
+        for b in &mut bias {
+            let Some(more) = b.checked_mul(32) else { fail!("a bias needs more than 27 bits") };
+            *b = more;
+        }
+    }
+    let mut bias: Vec<u8> = bias.iter().flat_map(|b| b.to_le_bytes()).collect();
     bias.resize((o as usize * 128).next_multiple_of(256), 0);
 
     if p.schedule == Schedule::Few {
@@ -455,6 +481,11 @@ pub(crate) fn at_step(l: &Lowered, i: usize, e: Error) -> Error {
 
 /// Compile with given choices.
 pub fn compile_with(l: &Lowered, plans: &[LayerPlan]) -> Result<Compiled> {
+    compile_at(l, plans, None)
+}
+
+/// The same with given places for the tensors between layers.
+pub fn compile_at(l: &Lowered, plans: &[LayerPlan], places: Option<&[usize]>) -> Result<Compiled> {
     use Buffer::{Constants, Intermediate, Output};
     // The order has no known meaning; this is the one that the stock compiler uses most: for one
     // layer of the graph, and for several.
@@ -462,16 +493,68 @@ pub fn compile_with(l: &Lowered, plans: &[LayerPlan]) -> Result<Compiled> {
         Some(s) if s.layer == 0 => [Output, Intermediate, Constants],
         _ => [Intermediate, Constants, Output],
     };
-    compile_order(l, plans, order, None)
+    let c = compile_order(l, plans, &Choices { order, places, chunks: None })?;
+    verify(l, &c)?;
+    Ok(c)
 }
 
-/// The same with another order of the relocation records, which come after those
-/// of the inputs, and with given places for the tensors between layers.
+/// What must hold for a file that may run: zero points that fit into a byte, and all
+/// blocks inside their tensors.
+pub fn verify(l: &Lowered, c: &Compiled) -> Result<()> {
+    for (i, s) in l.steps.iter().enumerate() {
+        for &t in s.from.iter().chain([&s.to]) {
+            let zero = l.tensors[t].range.quant()?.zero;
+            if !(0..=255).contains(&zero) {
+                return Err(at_step(l, i, Error(format!("the zero point is {zero}, the range must include 0"))));
+            }
+        }
+    }
+    check::check(c).map(|_| ())
+}
+
+/// What the format leaves open besides the plans.
+pub struct Choices<'a> {
+    /// Order of the relocation records after those of the inputs.
+    pub order: [Buffer; 3],
+    /// places of the tensors between layers
+    pub places: Option<&'a [usize]>,
+    /// Number of the layer of the file after each chunk.
+    pub chunks: Option<&'a [usize]>,
+}
+
+/// As many layers in a chunk as fit.
+fn chunk_ends(pieces: &[(usize, Piece)]) -> Result<Vec<usize>> {
+    let mut ends = Vec::new();
+    let (mut code, mut blocks, mut commands) = (0, 0, 0);
+    for (i, (_, p)) in pieces.iter().enumerate() {
+        let offsets: Vec<_> = p.blocks.iter().map(|b| (b.channel, 0)).collect();
+        let one = (
+            p.code.len() * 4,
+            p.blocks.iter().map(|b| b.words.len() * 4).sum::<usize>(),
+            emit::commands(p.commands, &offsets, 0).0.len() * 4,
+        );
+        let size = |(a, b, c): (usize, usize, usize)| {
+            (0x40usize + a + b).next_multiple_of(32) + c.next_multiple_of(32)
+        };
+        if size(one) > MAX_CHUNK {
+            fail!("one layer is too large for a chunk");
+        }
+        if size((code + one.0, blocks + one.1, commands + one.2)) > MAX_CHUNK {
+            ends.push(i);
+            (code, blocks, commands) = (0, 0, 0);
+        }
+        (code, blocks, commands) = (code + one.0, blocks + one.1, commands + one.2);
+    }
+    ends.push(pieces.len());
+    Ok(ends)
+}
+
+/// The same with other choices, and without the last checks: samples of the stock compiler can
+/// have things that [`compile_with`] refuses. Do not run such a file on the NPU.
 pub fn compile_order(
     l: &Lowered,
     plans: &[LayerPlan],
-    order: [Buffer; 3],
-    places: Option<&[usize]>,
+    choices: &Choices,
 ) -> Result<Compiled> {
     if plans.len() != l.steps.len() {
         fail!("{} plans for {} steps", plans.len(), l.steps.len());
@@ -533,12 +616,25 @@ pub fn compile_order(
     if count > MAX_LAYERS {
         fail!("{count} layers in the file, the largest known number is {MAX_LAYERS}");
     }
-    let places = match places {
+    let places = match choices.places {
         None => find_places(&between),
         Some(p) => p.to_vec(),
     };
     check_places(&places, &between)?;
     let ends = places.iter().zip(&between).map(|(p, b)| p + b.room);
+    let left = (0..between.len()).filter(|&n| {
+        // Written over by nobody later.
+        let (at, b) = (places[n], &between[n]);
+        (0..between.len()).all(|k| {
+            let c = &between[k];
+            c.from <= b.from || places[k] >= at + b.written || places[k] + c.room <= at
+        })
+    });
+    let left = left.filter_map(|n| {
+        let t = number.iter().position(|&x| x == Some(n))?;
+        Some((l.steps.iter().rposition(|s| s.to == t)?, places[n]))
+    });
+    let left = left.collect();
     let intermediate_size = ends.max().unwrap_or(0).next_multiple_of(4096);
 
     // An add reads both tensors from the address of the first one in memory.
@@ -560,12 +656,6 @@ pub fn compile_order(
         uses[at].0 = Some(if swapped[*i] { b } else { a });
     }
 
-    let mut code = Vec::new();
-    let mut code_at = Vec::new();
-    for (_, p) in &pieces {
-        code_at.push(code.len() as u32 * 4);
-        code.extend(&p.code);
-    }
     let mut data = Vec::new();
     let mut data_at = Vec::new();
     for (i, j) in jobs.iter().enumerate() {
@@ -599,85 +689,116 @@ pub fn compile_order(
     }
     let output_size = pieces[count - 1].1.room;
 
-    // Chunk: section list, code, blocks, commands.
-    let code_size = code.len() as u32 * 4;
-    let blocks_at = 0x40 + code_size;
+    // Chunks: section list, code, blocks, commands.
+    let ends = match choices.chunks {
+        Some(v) if v.last() == Some(&count) && v.is_sorted_by(|a, b| a < b) && v[0] > 0 => v.to_vec(),
+        Some(_) => fail!("bad ends of the chunks"),
+        None => chunk_ends(&pieces)?,
+    };
     let mut relocations = Vec::new();
     let mut regions = Vec::new();
-    let mut block_words = Vec::new();
-    let mut command_words = Vec::new();
-    let (mut n_blocks, mut n_commands) = (0, 0);
-    for (i, (step, piece)) in pieces.iter().enumerate() {
-        let s = &l.steps[*step];
-        // Only a whole step writes a part of a tensor.
-        let slice = s.group * jobs[*step].geo.ox * 32;
-        let mut offsets = Vec::new();
-        for b in &piece.blocks {
-            let offset = block_words.len() as u32 * 4;
-            offsets.push((b.channel, offset));
-            let mut writes = None;
-            let (buffer, value) = match (b.role, uses[i]) {
-                (Role::Input, (Some(n), _)) => (Buffer::Intermediate, places[n] as u32),
-                (Role::Input, _) => match l.tensors[s.from[0]].place {
-                    Place::Input(n) => (Buffer::Input(n), 0),
-                    _ => fail!("a tensor is read too early"),
-                },
-                (Role::Output, (_, None)) => (Buffer::Output, 0),
-                (Role::Output, (_, Some(n))) => {
-                    let slice = if number[s.to] == Some(n) { slice } else { 0 };
-                    writes = Some((n, slice));
-                    (Buffer::Intermediate, places[n] as u32 + slice)
-                }
-                (Role::Bias, _) => (Buffer::Constants, data_at[*step][0].0),
-                (Role::Weights, _) => (Buffer::Constants, data_at[*step][1].0),
-            };
-            let place = blocks_at + offset + ADDRESS_WORD as u32 * 4;
-            relocations.push(Relocation { buffer, place, value, writes });
-            let (what, start, size) = match b.role {
-                // An add reads whole parts; there is room for them after the tensor.
-                Role::Input => match uses[i].0 {
-                    Some(n) if s.shape.kind == Kind::Add => (Use::Read, value, between[n].room as u32),
-                    Some(n) => (Use::Read, value, between[n].written as u32),
-                    None => {
-                        let (h, w, d) = l.tensors[s.from[0]].size;
-                        (Use::Read, 0, input_forms[s.from[0]].size(h, w, d) as u32)
-                    }
-                },
-                Role::Output => {
-                    let n = writes.map(|w| w.0);
-                    let (at, room) = n.map_or((0, output_size), |n| (places[n], between[n].room));
-                    (Use::Write { tensor: n }, at as u32, room as u32)
-                }
-                Role::Bias => (Use::Constant, data_at[*step][0].0, data_at[*step][0].1),
-                Role::Weights => (Use::Constant, data_at[*step][1].0, data_at[*step][1].1),
-            };
-            let second = (b.role == Role::Input && s.shape.kind == Kind::Add)
-                .then(|| s.from.iter().filter_map(|&t| number[t]).map(|n| places[n] as u32).max())
-                .flatten();
-            regions.push(Region { place, what, start, size, second });
-            block_words.extend(&b.words);
+    let mut chunks: Vec<Vec<u32>> = Vec::new();
+    let mut from = 0;
+    for &end in &ends {
+        let number_of_chunk = chunks.len() as u32 + 1;
+        let here = from..end;
+        let mut code: Vec<u32> = Vec::new();
+        let mut code_at = Vec::new();
+        for (_, p) in &pieces[here.clone()] {
+            code_at.push(code.len() as u32 * 4);
+            code.extend(&p.code);
         }
-        n_blocks += piece.blocks.len() as u32;
-        let (words, n) = emit::commands(piece.commands, &offsets, code_at[i]);
-        command_words.extend(words);
-        n_commands += n;
+        let blocks_at = 0x40 + code.len() as u32 * 4;
+        let mut block_words = Vec::new();
+        let mut command_words = Vec::new();
+        let (mut n_blocks, mut n_commands) = (0, 0);
+        for i in here {
+            let (step, piece) = &pieces[i];
+            let s = &l.steps[*step];
+            // Only a whole step writes a part of a tensor.
+            let slice = s.group * jobs[*step].geo.ox * 32;
+            let mut offsets = Vec::new();
+            for b in &piece.blocks {
+                let offset = block_words.len() as u32 * 4;
+                offsets.push((b.channel, offset));
+                let mut writes = None;
+                let (buffer, value) = match (b.role, uses[i]) {
+                    (Role::Input, (Some(n), _)) => (Buffer::Intermediate, places[n] as u32),
+                    (Role::Input, _) => match l.tensors[s.from[0]].place {
+                        Place::Input(n) => (Buffer::Input(n), 0),
+                        _ => fail!("a tensor is read too early"),
+                    },
+                    (Role::Output, (_, None)) => (Buffer::Output, 0),
+                    (Role::Output, (_, Some(n))) => {
+                        let slice = if number[s.to] == Some(n) { slice } else { 0 };
+                        writes = Some((n, slice));
+                        (Buffer::Intermediate, places[n] as u32 + slice)
+                    }
+                    (Role::Bias, _) => (Buffer::Constants, data_at[*step][0].0),
+                    (Role::Weights, _) => (Buffer::Constants, data_at[*step][1].0),
+                };
+                let place = blocks_at + offset + ADDRESS_WORD as u32 * 4;
+                relocations.push(Relocation { buffer, chunk: number_of_chunk, place, value, writes });
+                let (what, start, size) = match b.role {
+                    // An add reads whole parts; there is room for them after the tensor.
+                    Role::Input => match uses[i].0 {
+                        Some(n) if s.shape.kind == Kind::Add => (Use::Read, value, between[n].room as u32),
+                        Some(n) => (Use::Read, value, between[n].written as u32),
+                        None => {
+                            let (h, w, d) = l.tensors[s.from[0]].size;
+                            (Use::Read, 0, input_forms[s.from[0]].size(h, w, d) as u32)
+                        }
+                    },
+                    Role::Output => {
+                        let n = writes.map(|w| w.0);
+                        let (at, room) = n.map_or((0, output_size), |n| (places[n], between[n].room));
+                        (Use::Write { tensor: n }, at as u32, room as u32)
+                    }
+                    Role::Bias => (Use::Constant, data_at[*step][0].0, data_at[*step][0].1),
+                    Role::Weights => (Use::Constant, data_at[*step][1].0, data_at[*step][1].1),
+                };
+                let second = (b.role == Role::Input && s.shape.kind == Kind::Add)
+                    .then(|| s.from.iter().filter_map(|&t| number[t]).map(|n| places[n] as u32).max())
+                    .flatten();
+                regions.push(Region { what, start, size, second });
+                block_words.extend(&b.words);
+            }
+            n_blocks += piece.blocks.len() as u32;
+            let (words, n) = emit::commands(piece.commands, &offsets, code_at[i - from]);
+            command_words.extend(words);
+            n_commands += n;
+        }
+        let commands_at = (blocks_at + block_words.len() as u32 * 4).next_multiple_of(32);
+        let mut chunk = vec![0u32; 16];
+        chunk[0] = number_of_chunk;
+        chunk[2] = 0x30000;
+        chunk[3] = ((end - from) as u32) << 16 | 3;
+        chunk[4] = 0x40;
+        chunk[5] = n_blocks << 16 | 2;
+        chunk[6] = blocks_at;
+        chunk[7] = n_commands << 16 | 1;
+        chunk[8] = commands_at;
+        chunk.extend(&code);
+        chunk.extend(&block_words);
+        chunk.resize(commands_at as usize / 4, 0);
+        chunk.extend(&command_words);
+        chunk.resize(chunk.len().next_multiple_of(8), 0);
+        chunks.push(chunk);
+        from = end;
     }
-    let commands_at = (blocks_at + block_words.len() as u32 * 4).next_multiple_of(32);
-    let mut chunk = vec![0u32; 16];
-    chunk[0] = 1;
-    chunk[2] = 0x30000;
-    chunk[3] = (count as u32) << 16 | 3;
-    chunk[4] = 0x40;
-    chunk[5] = n_blocks << 16 | 2;
-    chunk[6] = blocks_at;
-    chunk[7] = n_commands << 16 | 1;
-    chunk[8] = commands_at;
-    chunk.extend(&code);
-    chunk.extend(&block_words);
-    chunk.resize(commands_at as usize / 4, 0);
-    chunk.extend(&command_words);
-    chunk.resize(chunk.len().next_multiple_of(8), 0);
-    let chunk_size = chunk.len() as u32 * 4;
+    let sizes: Vec<u32> = chunks.iter().map(|c| c.len() as u32 * 4).collect();
+    let mut at = HEADER;
+    let mut chunk_places = Vec::new();
+    for size in &sizes {
+        chunk_places.push(at);
+        at += size;
+    }
+    // Each chunk knows where the next one is.
+    for i in 1..chunks.len() {
+        chunks[i - 1][1] = chunk_places[i];
+        chunks[i - 1][2] += sizes[i];
+    }
+    let chunk_size: u32 = sizes.iter().sum();
 
     // Relocation table.
     let mut table: Vec<u8> = Vec::new();
@@ -687,7 +808,7 @@ pub fn compile_order(
         _ => None,
     });
     let inputs: Vec<Buffer> = inputs.collect();
-    for &buffer in inputs.iter().chain(&order) {
+    for &buffer in inputs.iter().chain(&choices.order) {
         let entries: Vec<_> = relocations.iter().filter(|r| r.buffer == buffer).collect();
         if entries.is_empty() {
             continue;
@@ -697,7 +818,7 @@ pub fn compile_order(
         table.extend(0u32.to_le_bytes());
         table.extend((entries.len() as u16).to_le_bytes());
         for r in entries {
-            table.extend(1u32.to_le_bytes());
+            table.extend(r.chunk.to_le_bytes());
             table.extend(4u16.to_le_bytes());
             table.extend(32u16.to_le_bytes());
             table.extend(0u16.to_le_bytes());
@@ -714,9 +835,9 @@ pub fn compile_order(
     header[1] = 0x40;
     header[2] = 0x0002_0001;
     header[3] = HEADER + chunk_size + 130 * records + table_size;
-    header[4] = 1;
-    header[5] = chunk_size;
-    header[6] = chunk_size;
+    header[4] = chunks.len() as u32;
+    header[5] = sizes[0];
+    header[6] = sizes.iter().copied().max().unwrap_or(0);
     header[7] = HEADER + chunk_size + table_size;
     header[8] = records;
     header[9] = 130 * records;
@@ -727,7 +848,7 @@ pub fn compile_order(
     // Tensor numbers count the inputs, then constants and outputs of the steps.
     let numbers: usize = l.steps.iter().map(|s| if s.weights.is_some() { 3 } else { 1 }).sum();
     let patches = |all: &[Relocation], buffer, tensor| -> Vec<Patch> {
-        let one = |r: &Relocation| Patch { tensor, place: r.place };
+        let one = |r: &Relocation| Patch { tensor, chunk: r.chunk, place: r.place };
         all.iter().filter(|r| r.buffer == buffer).map(one).collect()
     };
     let mut input_patches = Vec::new();
@@ -739,10 +860,12 @@ pub fn compile_order(
         fail!("the output must be written by one layer");
     };
     let c = Compiled {
-        file: bytes(&header).chain(bytes(&chunk)).chain(table).collect(),
-        chunk_size,
+        file: bytes(&header).chain(chunks.iter().flat_map(|c| bytes(c))).chain(table).collect(),
+        chunks: chunk_places.into_iter().zip(sizes).collect(),
         constants: data,
         intermediate_size,
+        left,
+        places,
         output_size,
         inputs: l.tensors[..inputs.len()].iter().map(|t| t.size).collect(),
         input_forms,
@@ -754,7 +877,6 @@ pub fn compile_order(
         regions,
         plans: plans.to_vec(),
     };
-    check::check(&c)?;
     Ok(c)
 }
 

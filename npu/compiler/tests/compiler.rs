@@ -7,6 +7,7 @@ use std::path::Path;
 use npuc::check::{Use, check};
 use npuc::graph::Weights;
 use npuc::network::Buffer;
+use npuc::quant::Quant;
 use npuc::reference::{Rounding, run, run_plans};
 use npuc::tensor::Form;
 use npuc::text::parse;
@@ -51,6 +52,19 @@ fn reference_by_hand() {
     assert_eq!(run(&g, &input, Rounding::default()).unwrap(), [219]);
 }
 
+/// With one column at once the sums have 5 bits more, and so has the bias. Seen on the NPU.
+#[test]
+fn bias_of_depthwise() {
+    for (stride, factor) in [(1, 1), (2, 32)] {
+        let mut w = weights(9 * 8, 8, 1);
+        w.bias = Bias::Raw(vec![-207; 8]);
+        let op = Op::Depthwise { weights: w, out: UNIT };
+        let layers = vec![layer(op, (3, 3), (stride, stride), Padding::Same)];
+        let c = compile(&Graph::chain((16, 16, 8), UNIT, layers)).unwrap();
+        assert_eq!(c.constants[..4], (-207i32 * factor).to_le_bytes());
+    }
+}
+
 #[test]
 fn refuses_what_is_not_covered() {
     let conv = |d: u32, o: u32, k: u32| Op::Conv {
@@ -68,8 +82,11 @@ fn refuses_what_is_not_covered() {
     refused((8, 225, 32), vec![layer(conv(32, 32, 9), (3, 3), (1, 1), same)], "width of the input");
     refused((8, 8, 32), vec![layer(conv(16, 32, 9), (3, 3), (1, 1), same)], "weights, expected");
     refused((8, 8, 32), vec![layer(Op::MaxPool, (2, 2), (0, 1), same)], "is not in 1 to");
-    refused((8, 8, 288), vec![layer(Op::MaxPool, (2, 2), (2, 2), same)], "depth groups");
+    refused((8, 8, 1056), vec![layer(Op::MaxPool, (2, 2), (2, 2), same)], "depth groups");
     refused((1, 1, 32), vec![layer(Op::MaxPool, (2, 2), (1, 1), Padding::Valid)], "larger than the");
+    // Without 0 in the range the zero point does not fit into the byte for the padding.
+    let g = Graph::chain((8, 8, 32), Range { min: 1.0, max: 2.0 }, vec![layer(conv(32, 32, 1), (1, 1), (1, 1), same)]);
+    assert!(compile(&g).unwrap_err().0.contains("must include 0"));
 }
 
 /// Any shape gives a file or an error, never an overflow, and the addresses
@@ -100,7 +117,7 @@ fn any_shape() {
         good += 1;
         assert_eq!(c.first_block_size() % 32, 0);
         for r in &c.relocations {
-            assert!(r.place + 4 <= c.chunk_size);
+            assert!(r.place + 4 <= c.chunks[0].1);
             assert!(r.value == 0 || (r.value as usize) < c.constants.len());
         }
         let (oh, ow, o) = c.output;
@@ -167,6 +184,13 @@ fn few_channels() {
     let input = [(0..60 * 70 * 3u32).map(|i| (i * i % 251) as u8).collect()];
     let a = run(&g, &input, Rounding::default()).unwrap();
     assert!(a.iter().any(|x| *x != a[0]));
+    // Biases in steps of 8 bit inputs mean the same for a layer that reads 16 bit values.
+    let (byte, scale) = (Quant { scale: 0.02, zero: 0 }, Quant { scale: 0.01, zero: 3 });
+    let wide = Quant { scale: 0.02 / 257.0, zero: 0 };
+    let raw = npuc::quant::bias(&Bias::Raw(vec![500, -70]), wide, scale, 2).unwrap();
+    assert_eq!(raw, [500 * 257, -70 * 257]);
+    assert_eq!(npuc::quant::bias(&Bias::Real(vec![0.1, -0.014]), wide, scale, 2).unwrap(), raw);
+    assert_eq!(npuc::quant::bias(&Bias::Raw(vec![500]), byte, scale, 1).unwrap(), [500]);
     let want = Form::Planes { rows: 60, slots: 5, top: 0, left: 1, fill: 0 };
     // Two layers for the convolution, or one if the pooling reads the 16 bit values.
     for (raw, layers) in [(false, 3), (true, 2)] {
@@ -404,7 +428,7 @@ fn tflite() {
 #[test]
 fn long_networks() {
     let mut text = String::from("input size=8,8,32 range=0,255\n");
-    for _ in 0..12 {
+    for _ in 0..72 {
         text += "avgpool kernel=2,2 stride=1,1 padding=same\n";
     }
     let whole = parse(&text, Path::new(".")).unwrap();
@@ -412,7 +436,12 @@ fn long_networks() {
     let input: Vec<u8> = (0..8 * 8 * 32u32).map(|i| ((i * i) >> 3) as u8).collect();
     let expected = run(&whole.graph, std::slice::from_ref(&input), Rounding::default()).unwrap();
     let parts = whole.parts().unwrap();
-    assert_eq!(parts.iter().map(|p| p.first).collect::<Vec<_>>(), [0, 10]);
+    assert_eq!(parts.iter().map(|p| p.first).collect::<Vec<_>>(), [0, 70]);
+    // The first part has several chunks; compile has checked its blocks.
+    let c = parts[0].parsed.compile().unwrap();
+    assert!(c.chunks.len() > 1 && c.chunks.iter().all(|x| x.1 <= 30720), "{:?}", c.chunks);
+    assert_eq!(c.chunks.windows(2).filter(|w| w[0].0 + w[0].1 != w[1].0).count(), 0);
+    assert_eq!((c.input_patches[0].chunk, c.output_patch.chunk), (1, c.chunks.len() as u32));
     let data = parts.iter().fold(input, |x, p| {
         let (l, plans) = p.parsed.steps().unwrap();
         run_plans(&l, &plans, &[x], Rounding::default()).unwrap()
@@ -433,7 +462,7 @@ fn bounds() {
     let blocks = check(&c).unwrap();
     assert_eq!(blocks.len(), 10);
     for (r, region) in c.relocations.iter().zip(&c.regions) {
-        let at = |word: usize| 0x40 + r.place as usize - 16 + 4 * word;
+        let at = |word: usize| c.at(r.chunk, r.place) - 16 + 4 * word;
         // Counts, stored twice in a word or less one.
         let (pairs, counts): (&[usize], &[usize]) = match region.what {
             // Between layers there can be rows that nobody needs, so only the input of the network.
