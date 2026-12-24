@@ -226,7 +226,7 @@ pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
             buffers("input", p.nin, 16, 2048 / inputs)?;
             if depthwise {
                 buffers("weight", p.nw, 8, 2048 / (k * z.e))?;
-                buffers("output", p.nout, 8, 1024 / n)?;
+                buffers("output", p.nout, 16, 1024 / n)?;
                 if (d * z.ny * p.nx) % p.nout != 0 {
                     fail!("{} output buffers for {} parts", p.nout, d * z.ny * p.nx);
                 }
@@ -347,10 +347,12 @@ pub fn choose(s: &Shape, op: &Op) -> Result<LayerPlan> {
             return;
         }
         let (nin, nw, nout) = most_buffers(s, op, &p);
-        let p = LayerPlan { nin, nw, nout, ..p };
-        if check(s, op, &p).is_err() {
-            return;
-        }
+        // Most samples have no more than 8 output buffers for depthwise.
+        let most = if matches!(op, Op::Depthwise { .. }) { nout.min(8) } else { nout };
+        let p = LayerPlan { nin, nw, ..p };
+        let fits = |nout: &u32| check(s, op, &LayerPlan { nout: *nout, ..p }).is_ok();
+        let Some(nout) = (1..=most).rev().find(fits) else { return };
+        let p = LayerPlan { nout, ..p };
         let u = |b: bool| u64::from(b);
         let slow = 300 * u(p.schedule == Schedule::B)
             + 200 * (u(nin < 2) + u(nw < 2 && !matches!(op, Op::MaxPool)))
