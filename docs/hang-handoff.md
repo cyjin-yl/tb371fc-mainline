@@ -286,4 +286,4 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - The three new camera modules (tables from files, 0046) run on the tablet since 08:37 on a clean boot, both cameras stream, no Oops. They were loaded by hand: **after a restart the old ones of `pen1` are back**, until the next image.
   - The next image needs 0046, and the table files in the ramdisk.
   - The user says the back camera is right now, with the blue light and with other things. The green and purple picture is not explained.
-- **08:46 (12-24) Front camera: white looked green after 0046; patch 0047 changes the Bayer order to `SGBRG10`.** The module with 0046 and 0047 is loaded on the tablet (by hand, gone after a restart). Waiting for the user to judge the colours. The next image needs both patches.
+- **08:46 (12-24) Front camera: white looked green after 0046; patch 0047 changes the Bayer order to `SGBRG10`.** The module with 0046 and 0047 is loaded on the tablet (by hand, gone after a restart). **The user confirms: both cameras are right.** The next image needs both patches.
