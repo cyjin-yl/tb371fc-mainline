@@ -606,8 +606,8 @@ def network(spec, choices=None, values=None, order=None, inter=None):
     for k, J in enumerate(mids):
         J.offset = inter[k] if inter else top; top = max(top, J.offset + up(J.size, 1024) * 1024)
     def spot(t): J, o = t.place(); return (J.at, (J.offset if J.at == 'inter' else 0) + o)
-    ins = ['in%d' % i for i in range(n)]; first = {}
-    code, dma, cmds, ncmd, nblk, consts, use = b'', [], [], 0, 0, b'', {k: [] for k in ins + ['out', 'inter', 'const']}
+    names = ['in%d' % i for i in range(n)]; first = {}
+    code, dma, cmds, ncmd, nblk, consts, use = b'', [], [], 0, 0, b'', {k: [] for k in names + ['out', 'inter', 'const']}
     for x, src, out in steps:
         consts = consts.ljust(up(len(consts), 256) * 256, b'\0')
         x.start = len(code); ins = list(x.code) + [(NONE,) * 4] * (1 - len(x.code) % 2)
@@ -629,7 +629,7 @@ def network(spec, choices=None, values=None, order=None, inter=None):
     chunk = struct.pack('<16I', 1, 0, 0x30000, len(L) << 16 | 3, 64, nblk << 16 | 2, dma_at, ncmd << 16 | 1, cmd_at, *[0] * 7) + code
     chunk = (chunk + struct.pack('<%dI' % len(dma), *dma)).ljust(cmd_at, b'\0') + struct.pack('<%dI' % len(cmds), *cmds)
     chunk = chunk.ljust(up(len(chunk), 32) * 32, b'\0')
-    order = order or [k for k in ins + ['out', 'inter', 'const'] if use[k]]
+    order = order or [k for k in names + ['out', 'inter', 'const'] if use[k]]
     table = b''
     for i, k in enumerate(order):
         table += struct.pack('<HHIH', 10 + 18 * len(use[k]), i, 0, len(use[k])) + b''.join(struct.pack('<IHHHII', 1, 4, 32, 0, dma_at + loc, v) for loc, v in use[k])
