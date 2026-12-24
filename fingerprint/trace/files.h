@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Answers the file services of the secure-world program with files in /store.
 // Layout learned from its questions: word 0 command, path in 256 bytes at 4.
+// Answer of 10: command, result. Of 0x7000: command, 0 or -1, count, contents.
 #define SERVICE_LEN 524288
 #define FP_DIR "/data/vendor_de/0/fpdata/"
 
@@ -36,29 +37,37 @@ static int store_read(const char *path, uint32_t at, unsigned char *out, uint32_
 	return n;
 }
 
-/* FP_ANSWER=N: where the contents start in the answer to a read */
 static void serve(uint32_t id, unsigned char *b)
 {
-	uint32_t *w = (uint32_t *)b, cmd = w[0], at = w[0x104 / 4], len = w[0x108 / 4], more = w[0x10c / 4];
-	const char *e = getenv("FP_ANSWER"); int data = e ? atoi(e) : 8;
+	uint32_t *w = (uint32_t *)b, cmd = w[0], at = w[0x104 / 4], len = w[0x108 / 4];
 	static unsigned char contents[SERVICE_LEN];
-	int32_t ret = -1; char path[320];
+	int32_t status = -1, count = 0; char path[320];
 	int ours = store_path(b + 4, path, sizeof(path));
 
 	b[259] = 0;
-	dprintf(2, "SERVICE %x command %x %s words %x %x %x\n", id, cmd, ours ? path : (char *)b + 4, at, len, more);
-	if (id == 10 && cmd == 0x202) ret = ours && !access(path, 0) ? 3 : -1;	/* open; nothing uses the number */
-	else if (id == 10 && cmd == 0x209) ret = 0;	/* close */
-	else if (id == 0x7000 && ours && cmd == 0 && len <= SERVICE_LEN - 0x110) ret = store_read(path, at, contents, len);
-	else if (id == 0x7000 && ours && cmd == 1 && !at && len <= SERVICE_LEN - 0x110) ret = store_write(path, b + 0x110, len) ? -1 : (int)len;
-	else if (id == 0x7000 && ours && cmd == 2) ret = unlink(path);
-	else dprintf(2, " not known\n");
-	memset(b, 0, 0x110);
-	w[0] = cmd; w[1] = ret;
-	if (id == 10 && cmd == 0x21c) w[1] = 2;	/* errno */
-	if (id == 0x7000 && cmd == 0 && ret > 0) {
-		if (data >= 0) memcpy(b + data, contents, ret);
-		else for (int i = -data; i + ret < 0x8000; i += ret) memcpy(b + i, contents, ret);	/* everywhere */
+	dprintf(2, "SERVICE %x command %x", id, cmd);
+	if (id == 10 && cmd == 0x209) {			/* close */
+		status = 0;
+	} else if (id == 10 && cmd == 0x21c) {		/* errno: no such file */
+		status = 2;
+	} else {
+		dprintf(2, " %s at %x length %x", ours ? path : (char *)b + 4, at, len);
+		if (id == 10 && cmd == 0x202)		/* open; the program does nothing with the number but close it */
+			status = ours && !access(path, 0) ? 3 : -1;
+		else if (id == 0x7000 && ours && cmd == 0 && len <= SERVICE_LEN - 12)
+			count = store_read(path, at, contents, len), status = count < 0 ? -1 : 0;
+		else if (id == 0x7000 && ours && cmd == 1 && !at && len <= SERVICE_LEN - 0x110)
+			status = store_write(path, b + 0x110, len), count = status ? 0 : len;
+		else if (id == 0x7000 && ours && cmd == 2)
+			status = unlink(path);
+		else
+			dprintf(2, " not known");
 	}
-	dprintf(2, " answered %d\n", ret);
+	memset(b, 0, 0x110);
+	w[0] = cmd; w[1] = status;
+	if (id == 0x7000 && count > 0) {
+		w[2] = count;
+		if (!cmd) memcpy(b + 12, contents, count);
+	}
+	dprintf(2, ": %d, %d\n", status, count);
 }
