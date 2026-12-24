@@ -48,6 +48,7 @@ make_error (int r, const char *what)
 
 /* ---- prints ---- */
 
+/* returns a floating reference */
 static FpPrint *
 print_new (FpDevice *dev, guint32 finger)
 {
@@ -56,7 +57,7 @@ print_new (FpDevice *dev, guint32 finger)
   fpi_print_set_type (print, FPI_PRINT_RAW);
   fpi_print_set_device_stored (print, TRUE);
   g_object_set (print, "fpi-data", g_variant_new_uint32 (finger), NULL);
-  return g_object_ref_sink (print);
+  return print;
 }
 
 static gboolean
@@ -138,7 +139,7 @@ compared (FpiDeviceTb371fcFp *self, const struct tbfp_event *ev)
 {
   FpDevice *dev = FP_DEVICE (self);
   gboolean verify = fpi_device_get_current_action (dev) == FPI_DEVICE_ACTION_VERIFY;
-  g_autoptr(FpPrint) scan = ev->finger ? print_new (dev, ev->finger) : NULL;
+  FpPrint *scan = ev->finger ? print_new (dev, ev->finger) : NULL;
   GError *retry = NULL;
 
   if (!ev->finger && ev->error != TBFP_NOT_MATCH && ev->error != TBFP_MATCH_RETRY)
@@ -156,7 +157,7 @@ compared (FpiDeviceTb371fcFp *self, const struct tbfp_event *ev)
       fpi_device_get_verify_data (dev, &wanted);
       same = ev->finger && print_finger (wanted, &finger) && finger == ev->finger;
       fpi_device_verify_report (dev, retry ? FPI_MATCH_ERROR : same ? FPI_MATCH_SUCCESS : FPI_MATCH_FAIL,
-                                g_steal_pointer (&scan), retry);
+                                scan, retry);
       fpi_device_verify_complete (dev, NULL);
     }
   else
@@ -173,7 +174,7 @@ compared (FpiDeviceTb371fcFp *self, const struct tbfp_event *ev)
           if (print_finger (g_ptr_array_index (prints, i), &finger) && finger == ev->finger)
             match = g_ptr_array_index (prints, i);
         }
-      fpi_device_identify_report (dev, match, g_steal_pointer (&scan), retry);
+      fpi_device_identify_report (dev, match, scan, retry);
       fpi_device_identify_complete (dev, NULL);
     }
 }
@@ -250,7 +251,7 @@ list (FpDevice *dev)
       return;
     }
   for (i = 0; i < n; i++)
-    g_ptr_array_add (prints, print_new (dev, fingers[i]));
+    g_ptr_array_add (prints, g_object_ref_sink (print_new (dev, fingers[i])));
   fpi_device_list_complete (dev, g_steal_pointer (&prints), NULL);
 }
 
