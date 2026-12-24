@@ -1,6 +1,6 @@
 # UEFI, Secure Boot and a TPM: plan
 
-Idea of the user, 2026-12-24. Nothing here has been built or run on the tablet yet.
+Idea of the user, 2026-12-24. Nothing here has been built or run on the tablet yet. **Do not start the target as it is: its memory map does not fit this tablet, see below.**
 
 ## What exists
 
@@ -23,7 +23,21 @@ fwupd may show a higher level with these. That would say that the parts exist, n
 
 ## Before a first start on the tablet
 
-1. Find out where the UEFI keeps its variables. It must not write to RPMB, or to a partition outside `recovery_a`.
-2. Compare the memory map with the one of our tablet and our kernel.
+1. **Variables: answered, from the source.** They live in memory only (`PcdEmuVariableNvModeEnable|TRUE` in `QcomCommonDsc.inc`), so this part writes to no partition and not to RPMB. The price: every variable is gone after a restart. Keys for Secure Boot have to be built into the image (`SecureBootDefaultKeysDxe` is there for that), and the boot order cannot be saved. What the binary drivers `TzDxe`, `ScmDxe` and `UFSDxe` write by themselves is not known.
+2. **Memory map: correct it,** see the table.
 3. Run the open parts in QEMU.
 4. Start it once from the boot menu, with `recovery_a` as the way back. Our kernel takes over a lit panel from the boot loader; whether it still can after the UEFI is open.
+
+## Memory map against the tablet
+
+`PlatformMemoryMapLib.c` of the target, against `/proc/iomem` of our kernel (2026-12-24, 8 GB model):
+
+| Range | The target | Our kernel |
+|---|---|---|
+| `0x8bf00000` to `0x904fffff` | free memory | reserved |
+| `0xb0400000` to `0xb04fffff` | twice: end of `PSTORE` and start of `HLOS 7` | normal memory |
+| `0xbbb00000` to `0xbcbfffff` | free memory (end of `HLOS 7`) | not in the memory the boot loader hands over |
+| `0xff800000` to `0xffffffff` | free memory | reserved |
+| `0x200000000` to `0x27fffffff` | missing: the map ends at 6 GB | normal memory |
+
+A UEFI that uses memory which the secure world or the hypervisor has locked stops with an abort, at a place that depends on what it puts there. Since the comment in the source speaks of the OnePlus 8 Pro, the map may come from there; we have not checked.
