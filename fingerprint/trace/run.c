@@ -23,6 +23,10 @@ int main(int argc, char **argv, char **envp)
 	dprintf(2, "open = %d dev %p version %x\n", r, d, d ? d->version : 0);
 	if (r || !d) return 1;
 	dprintf(2, "set_notify = %d\n", d->set_notify(d, notify));
+	if (argc > 3 && !strcmp(argv[3], "auth")) {
+		dprintf(2, "set_group = %d\n", d->set_group(d, 0, "/data"));
+		dprintf(2, "authenticate = %d\n", d->authenticate(d, 1, 0));
+	}
 	sleep(argc > 2 ? atoi(argv[2]) : 2);
 	dprintf(2, "close = %d\n", d->close(d));
 	return 0;
