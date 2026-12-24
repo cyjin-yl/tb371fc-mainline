@@ -5,7 +5,7 @@
 #
 #   run.sh LINUX DIR     LINUX: the source tree with our patches, DIR: output
 #
-# Good: "ALL-DONE, passed" and "pass:5 fail:0", no "BAD", no "BUG:", no "WARNING:".
+# Good: "ALL-DONE, passed" and "ok 1 qcom-ssc-lid", no "BAD", no "BUG:", no "WARNING:".
 # Needs aarch64-linux-gnu-gcc, qemu-system-aarch64, cpio and what a kernel build needs.
 set -eu
 here=$(realpath "$(dirname "$0")"); linux=$(realpath "$1"); mkdir -p "$2"; cd "$2"; dir=$PWD
@@ -15,7 +15,8 @@ mk() { nice -n 19 make -s -C "$linux" O="$dir/obj" "$@"; }
 mk allnoconfig
 mk -j"$(nproc)" Image headers
 mkdir -p rd
-${CROSS_COMPILE}gcc -O1 -static -nostdlib -fno-stack-protector -include "$linux/tools/include/nolibc/nolibc.h" \
+${CROSS_COMPILE}gcc -O1 -static -nostdlib -fno-stack-protector -I"$linux/tools/include/nolibc" \
+	-include "$linux/tools/include/nolibc/nolibc.h" \
 	-Iobj/usr/include -o rd/init "$here/init.c" -lgcc
 (cd rd; echo init | cpio -o -H newc --quiet) > rd.cpio
 
@@ -31,4 +32,4 @@ echo 'cover-switch { compatible = "lenovo,tb371fc-cover-switch"; wakeup-source; 
 $dtc -q -I dts -O dtb -o t.dtb t.dts
 qemu "" -dtb t.dtb -kernel obj/arch/arm64/boot/Image -initrd rd.cpio \
 	-append "console=ttyAMA0" > log 2>&1 || echo "QEMU stopped with $?"
-grep -aE "ALL-DONE|^good|^BAD|cannot |# qcom-ssc-lid|not ok|BUG:|WARNING:|Oops|malformed" log
+grep -aE "ALL-DONE|^good|^BAD|cannot |ok [0-9]|BUG:|WARNING:|Oops|malformed" log

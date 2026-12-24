@@ -70,12 +70,12 @@ On 2026-12-24 every driver and the device tree were compared with the stock sour
 |---|---|
 | `tb-bt-address` | Dead: the boot image puts the address into the device tree. Removed on 2026-12-24 |
 | `tb-powerkey` | Not running; from 6.12. To be removed |
-| `tb-cover`, `tb-cover-screen` | Move into a kernel driver that talks to the sensor DSP over QRTR and reports `SW_LID`; logind and GNOME then do the rest |
-| Touch calibration matrix (udev) | Belongs in the touch driver or the device tree |
+| `tb-cover`, `tb-cover-screen` | Replaced by the driver `qcom-ssc-lid` (0080 to 0082) and `HandleLidSwitch=lock`; passes in QEMU, not run on the tablet yet |
+| Touch calibration matrix (udev) | Replaced by standard properties in the device tree (0078, 0079); not run on the tablet yet. The [new rule](../settings/touch/90-tb371fc-touch.rules) acts on older kernels only. The boot menu needs [its patch](../patches/tb-bootmenu/) in the same image |
 | `tb-zram` | Replace by Fedora's `zram-generator` |
 | `tb-rtc-offset` | The kernel can do it with an nvmem cell, but that writes to the PMIC's memory; stays until a safe cell is known |
 | `70-tb371fc-dma-heap.rules` | Needed: libcamera's own rule gives the `video` group, not the logged-in user |
-| `hexagonrpcd`, `iio-sensor-proxy` | Stay: this is the standard way for sensors behind a Qualcomm DSP |
+| `hexagonrpcd`, `iio-sensor-proxy` | Stay: this is the standard way for sensors behind a Qualcomm DSP. Our `hexagonrpcd` becomes [a package](../userspace/hexagonrpc-tb371fc/build.sh) |
 | `tb-wdtd`, `tb-netlog`, `tb-bootreport`, `tb-debug-*` | From the hang tests; see below |
 
 ## Questions that came up
