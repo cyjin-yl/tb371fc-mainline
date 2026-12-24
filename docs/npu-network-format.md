@@ -45,7 +45,8 @@ What this test does **not** show:
   layers. The rule by which the stock compiler decides is not known, and a compiler does not need it.
   With its own decisions the encoder gives the same file for about half of the samples.
 * A file with other decisions uses the same formulas, but no sample proves that one file.
-* Nothing made by `ntformat.py` has run on the NPU yet.
+* Nothing made by `ntformat.py` has run on the NPU yet. Ten networks of `npuc`, which are equal to
+  samples, have (see [npu.md](npu.md), "The open compiler on the tablet").
 
 Words used for how sure a field is: **tested** = predicted exactly in the rounds above;
 **constant** = always this value in the samples, meaning unknown; **guess** = our reading only.
@@ -126,7 +127,8 @@ the driver. Whether the firmware reads this table is unknown.
 
 Seen in every sample (`ntcheck.py` checks it):
 
-* Flags 0x2c, priority 0, performance level 0. First block size = 0x40 + chunk size. Number of
+* Flags 0x2c, priority 0, performance level 0. The flags matter: with 0 the firmware loads the network
+  but refuses to run it. Our driver sends them. First block size = 0x40 + chunk size. Number of
   layers = number of layers in the file.
 * The network buffer is a whole number of 4096 byte pages, twice the load size. The second half
   often is a copy of the first.

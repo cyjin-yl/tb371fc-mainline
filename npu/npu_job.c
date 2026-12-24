@@ -25,6 +25,12 @@
 #define LOAD_ARGS	5	/* words before the patch table */
 #define EXEC_ARGS	2
 
+/*
+ * The stock user space loads every network with these flags. Their meaning is
+ * not known. Without them the firmware loads a network and then refuses to run it.
+ */
+#define NPU_LOAD_FLAGS	0x2c
+
 /* user space fills this part of the packet */
 static_assert(sizeof(struct drm_qcom_npu_load_patch) == 6 * sizeof(u32));
 
@@ -172,10 +178,7 @@ int npu_ioctl_load(struct drm_device *drm, void *data, struct drm_file *file)
 	size_t patch_size;
 	int idx, ret;
 
-	/*
-	 * The firmware has flags too, but their meaning is not known. The same is
-	 * true for networks that do not start at the start of the buffer.
-	 */
+	/* Networks that do not start at the start of the buffer are not understood */
 	if (args->pad || args->offset || !args->num_layers ||
 	    !args->num_patches || args->num_patches > NPU_MAX_PATCHES)
 		return -EINVAL;
@@ -189,7 +192,7 @@ int npu_ioctl_load(struct drm_device *drm, void *data, struct drm_file *file)
 	if (!cmd)
 		return -ENOMEM;
 	npu_cmd_init(cmd, IPC_CMD_LOAD_V2, LOAD_ARGS + patch_size / sizeof(u32));
-	cmd->flags = args->flags;
+	cmd->flags = args->flags ?: NPU_LOAD_FLAGS;
 	if (copy_from_user(&cmd->arg[LOAD_ARGS], u64_to_user_ptr(args->patches),
 			   patch_size)) {
 		ret = -EFAULT;
@@ -312,8 +315,9 @@ static int npu_job_run(struct npu_job *job)
 	if (ret < 0)
 		return ret;
 	if (npu->reply[MSG_STATUS]) {
-		dev_dbg(npu->dev, "network %#x failed: status %#x\n", net->hdl,
-			npu->reply[MSG_STATUS]);
+		/* the fence has no room for it */
+		dev_warn_ratelimited(npu->dev, "network %#x failed: status %#x\n",
+				     net->hdl, npu->reply[MSG_STATUS]);
 		return -EREMOTEIO;
 	}
 	return 0;

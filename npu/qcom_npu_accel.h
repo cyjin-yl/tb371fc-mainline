@@ -2,8 +2,7 @@
 /*
  * User interface of the Qualcomm SM8250 NPU driver (/dev/accel/accelN).
  *
- * UNSTABLE: the driver is out of tree and no network has run through it yet, so
- * the interface can still change.
+ * UNSTABLE: the driver is out of tree, so the interface can still change.
  *
  * Buffers are GEM handles. Share them as dma-bufs with DRM_IOCTL_PRIME_*, wait
  * for jobs with DRM_IOCTL_SYNCOBJ_*.
@@ -125,7 +124,7 @@ struct drm_qcom_npu_load_patch {
 struct drm_qcom_npu_load {
 	/** @handle: in, buffer with the network */
 	__u32 handle;
-	/** @flags: in, must be zero */
+	/** @flags: in, must be zero; the driver sends the flags that networks need */
 	__u32 flags;
 	/** @offset: in, start of the network in the buffer, must be zero for now */
 	__u64 offset;

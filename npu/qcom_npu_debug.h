@@ -14,6 +14,7 @@
  *
  * The parameter and the capability also allow flags other than zero in
  * drm_qcom_npu_load and drm_qcom_npu_submit. They go to the firmware as they are.
+ * Zero in drm_qcom_npu_load stands for the usual flags, so it cannot be sent.
  */
 #ifndef __QCOM_NPU_DEBUG_H__
 #define __QCOM_NPU_DEBUG_H__
