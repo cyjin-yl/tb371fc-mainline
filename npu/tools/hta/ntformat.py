@@ -6,7 +6,7 @@ network(spec, choices) returns (network file, constants, info) for one operation
 operations: conv, dwconv and maxpool. A spec looks like the ones of htasample.py. choices holds
 one dictionary per layer and overrides the free decisions of a compiler (see choose_conv).
 This file was derived only by comparing inputs and outputs of the stock compiler. It has never
-been run on the NPU. Splitting an image into parts next to each other (in x) is not covered."""
+been run on the NPU."""
 import math, struct
 
 class Unsupported(Exception): pass
@@ -18,12 +18,12 @@ def rnd(x): return math.floor(x + .5)
 def scale(r): return f32(f32(f32(r[1]) - f32(r[0])) / 255.0)
 def zero(r): return rnd(f32(-f32(r[0]) / scale(r)))
 
-def requant(si, sw, out):
+def requant(si, sw, out, so=None):
     """Shifts e1, e2 and multiplier m. The output factor si*sw/so is about m / 2**(e1+e2)."""
     big = max(abs(f32(out[0])), abs(f32(out[1]))) / (si * sw)
-    m = si * sw / scale(out)
+    m = si * sw / (so or scale(out))
     e1, e2 = 0, 15
-    while big / 2 ** e1 > 32767: e1 += 1
+    while math.floor(big / 2 ** e1) > 32767: e1 += 1
     while m * 2 ** (e1 + e2) >= 32767.5: e2 -= 1
     m = rnd(m * 2 ** (e1 + e2))
     while m and m % 2 == 0 and e2 > 0: m //= 2; e2 -= 1
@@ -53,8 +53,9 @@ END = [(0xd, 0, 0, 0x40000000)]
 NONE = 0xffffffff
 
 # ---- transfer blocks --------------------------------------------------------------------------
-def load_input(kind, w, D, H, W, pads, nbuf, zp, groups=None):
-    """groups: depth groups in one transfer; the rest is done by repeating it"""
+def load_input(kind, w, D, H, W, pads, nbuf, zp, groups=None, nx=1, step=0):
+    """groups: depth groups in one transfer; the rest is done by repeating it. nx parts next to
+    each other, each starts step columns after the one before"""
     top, bottom, left, right = pads
     b = [0] * (37 if left or right else 35)
     b[0] = 4 * len(b); b[2] = kind; b[7] = NONE
@@ -62,6 +63,7 @@ def load_input(kind, w, D, H, W, pads, nbuf, zp, groups=None):
     b[15] = w * D; b[17] = 1; b[18] = D - 1
     b[19] = pair(W - 1); b[21] = pair(H - 1)
     b[26] = right | left << 6 | bottom << 12 | top << 20
+    if nx > 1: b[11] = step; b[12] = step - left; b[20] = nx - 1
     b[29] = nbuf - 1; b[31] = (zp | zp << 8) & 0xffff
     b[32] = b[33] = w * (D if groups is None else groups); b[34] = pair(W - 1)
     if left or right: b[35] = pair(max(left - 1, 0)); b[36] = pair(max(right - 1, 0))
@@ -72,10 +74,10 @@ def load_const(kind, slots, nbuf=1):
     b[0] = 0x78; b[2] = kind; b[7] = NONE; b[9] = b[10] = slots; b[16] = pair(slots - 1); b[29] = nbuf - 1
     return b
 
-def store(kind, ow, oh, O, T, line, last, nbuf):
-    b = [0] * 22
+def store(kind, ow, oh, O, T, line, last, nbuf, nx=1):
+    b = [0] * 22; all_ = ow * nx
     b[0] = 0x58; b[2] = kind; b[5] = NONE
-    b[7] = b[9 + 2] = ow; b[8] = ow * oh * O; b[9] = ow * O; b[6] = ow * T
+    b[7] = ow; b[11] = all_; b[8] = all_ * oh * O; b[9] = all_ * O; b[6] = all_ * T; b[14] = nx - 1
     b[10] = pair(ow - 1); b[15] = pair(oh - 1); b[17] = pair(line - 1); b[18] = last; b[19] = nbuf - 1
     return b
 
@@ -88,6 +90,7 @@ class Layer:
 
 # ---- operations -------------------------------------------------------------------------------
 def head(l, shape, ch):
+    """ow, W: columns of one part (output and input window); ch['ow']: columns of all nx parts"""
     h, w, d = shape[:3]; pool = l['op'] == 'maxpool'
     kh, kw = l.get('k', [2, 2] if pool else [3, 3]); sh, sw = l.get('stride', [2, 2] if pool else [1, 1])
     pad = l.get('pad', 'same')
@@ -95,13 +98,28 @@ def head(l, shape, ch):
     oh, H, pt, pb = window(h, kh, sh, pad == 'same'); ow, W, pl, pr = window(w, kw, sw, pad == 'same')
     if ch.get('ow', ow) > ow:       # more columns than needed, made from padding
         ow = ch['ow']; W = (ow - 1) * sw + kw; pr = max(W - pl - w, 0)
+    nx = ch.get('nx') or 1
+    if ow % nx: raise Unsupported('parts of different width')
+    ow //= nx
+    if nx > 1: W = (ow - 1) * sw + kw
     pitch = shape[3] if len(shape) > 3 else w
-    return h, pitch, d, kh, kw, sh, sw, oh, H, ow, W, (pt, pb, pl, pr)
+    return h, pitch, d, kh, kw, sh, sw, oh, H, ow, W, (pt, pb, pl, pr), nx
 
 def again(I, count):
     """14 bits of the count are in instruction 3, the rest runs over into the next instruction"""
     I[3] = I[3][:3] + (I[3][3] | (count & 0x3fff) << 4,)
     I[4] = (I[4][0] | count >> 14,) + I[4][1:]
+
+def columns(l, shape, ch):
+    """fewest parts in x, so that the input ring holds two windows of one output row (own choice)"""
+    if ch.get('yt') or ch.get('nx'): return ch
+    ow = need(l, shape)
+    for nx in range(1, ow + 1):
+        c = {**ch, 'nx': nx, 'ow': up(ch.get('ow', ow), nx) * nx}
+        _, _, _, kh, _, sh, sw, _, _, xt, W, _, _ = head(l, shape, c)
+        e = 2 if l['op'] == 'dwconv' and xt % 2 == 0 and sw == 1 else 1
+        if xt <= 504 and up(kh, sh) * sh * W * e <= 1024: return c
+    return ch
 
 def rows(ch, h, H, W, kh, sh, oh, ow, pads, e):
     """Split the work into output parts of yt rows and input parts of Y rows (depthwise and pooling)"""
@@ -131,101 +149,115 @@ def bias_ints(l, si, sw, values, n, O):
     v = [rnd(x * f) for x in values(l.get('bias', 'random:6'), n, 32)]
     return struct.pack('<%di' % (up(O * 128, 256) * 64), *v + [0] * (up(O * 128, 256) * 64 - n))
 
-def choose_conv(K, D, O, oh, ow, H, W, kh, sh):
+def choose_conv(K, D, O, oh, ow, kh, kw, sh, sw, only=None):
     """A choice that keeps inside the limits seen in samples. It is often not the one of the stock
-    compiler. Largest window first, fewest output parts first."""
-    g = 2 if D == 2 else 1; Dn = D // g
-    for yt in range(oh, 0, -1):
-        if yt < oh and up(oh, yt) == up(oh, yt + 1): continue
-        P = ((yt - 1) * sh + kh) * W; n = yt * ow
-        for nt in range(1, O + 1):
-            if O % nt: continue
-            T = O // nt; w = 32 * K * D * T
-            if K * Dn == 1 and P * D <= 512 and n * T + O <= 982: return dict(schedule='C', g=g, nt=nt, q=1, r=1, yt=yt)
-            if n * T + O > 400: continue
-            if K * Dn > 1 and P * D <= 512 and w <= 1024: return dict(schedule='A', g=g, nt=nt, q=Dn, r=kh, yt=yt)
-            if K * D > 1 and P <= 512 and 32 * T * K // kh <= 512: return dict(schedule='B', g=1, nt=nt, q=1, r=1, yt=yt)
-    raise Unsupported('needs parts in x')
+    compiler. The fewest input slots read, then the fewest output parts."""
+    g = 2 if D == 2 else 1; Dn = D // g; best = None
+    for nx in [only] if only else range(1, ow + 1):
+        xt = up(ow, nx)
+        if nx > 1 and not only and xt == up(ow, nx - 1): continue
+        W = (xt - 1) * sw + kw
+        for yt in range(oh, 0, -1):
+            ny = up(oh, yt)
+            if yt < oh and ny == up(oh, yt + 1): continue
+            P = ((yt - 1) * sh + kh) * W; n = yt * xt; cost = nx * ny * P
+            if best and cost >= best[0]: continue
+            for nt in range(1, O + 1):
+                if O % nt: continue
+                T = O // nt; w = 32 * K * D * T; c = dict(nt=nt, yt=yt, nx=nx, ow=xt * nx)
+                if K * Dn == 1 and P * D <= 512 and n * T + O <= 1024: c.update(schedule='C', g=g, q=1, r=1)
+                elif 5 * n * T + 4 * O <= 1024 and K * Dn > 1 and P * D <= 512 and w <= 1024: c.update(schedule='A', g=g, q=Dn, r=kh)
+                elif 5 * n * T + 4 * O <= 2048 and K * D > 1 and P <= 512 and 32 * T * K // kh <= 512: c.update(schedule='B', g=1, q=1, r=1)
+                else: continue
+                best = cost, c; break
+    if not best: raise Unsupported('no schedule fits')
+    return best[1]
 
 def conv(l, shape, rng, ch, values):
-    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads = head(l, shape, ch)
-    o = l['out']; D, O = up(d, 32), up(o, 32); K = kh * kw
-    c = ch if ch.get('schedule') else {**choose_conv(K, D, O, oh, ow, H, W, kh, sh), **ch}
+    if ch.get('schedule') == 'planar': return planar(l, shape, {k: v for k, v in ch.items() if k != 'schedule'}, values, rng)
+    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
+    o = l['out']; D, O = up(d, 32), up(o, 32); K = kh * kw; c = ch
+    if not ch.get('schedule'):
+        c = {**choose_conv(K, D, O, oh, ow * nx, kh, kw, sh, sw, ch.get('nx')), **ch}
+        h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, c)
     # several windows: each makes yt output rows and has its own copy of the shared input rows
     yt = c.get('yt') or oh; ny = up(oh, yt); n = yt * ow; full, H = H, (yt - 1) * sh + kh
     if ny > 1: pads = (pads[0], max((ny * yt - 1) * sh + kh - pads[0] - h, 0)) + tuple(pads[2:])
     S, g, nt, q, r = c['schedule'], c['g'], c['nt'], c['q'], c['r']
-    T, Dn, P = O // nt, D // g, H * W
-    insize = P * D; wsize = K * D * T * 32; chunk = 32 * g * T * kw * r * q if S == 'B' else wsize
-    nin = min(8, 1024 // (P * g * q if S == 'B' else insize)); nw = min(8, (1024 if S == 'B' else 2048) // chunk)
+    T, Dn, P = O // nt, D // g, H * W; small = S in 'BD'     # weights in small pieces, half of the ring
+    if S in 'CD' and K * Dn != 1: raise Unsupported('schedule needs a 1x1 kernel and one depth step')
+    insize = P * D; wsize = K * D * T * 32; chunk = 32 * g * T * kw * r * q if small else wsize
+    nin = min(8, 1024 // (P * g * q if small else insize)); nw = min(8, (1024 if small else 2048) // chunk)
     nin, nw = c.get('nin') or nin, c.get('nw') or nw
-    few = n * T < 64; m = n * T - 1 if few else 0; z = 0x100 if few else 0
-    nout = (c.get('nout') or min(4, 1024 // (n * T + O))) if S == 'C' else 1
+    few = n * T < 64 and S != 'D'; m = n * T - 1 if few else 0; z = 0x100 if few else 0
+    nout = (c.get('nout') or min(4, 1024 // (n * T + O))) if S == 'C' else c.get('nout') or 1
     I = []; X = 0x80000000; line = 32 * g * T
     if S in 'AC':
-        I += level(0, 0, nt, 1, 1, 1, 2, s0=insize * ny % 1024, s1=1)
-        I += level(0, 1, 1, 1, 1, ny, 11, s0=W * kh * g, s1=1, p0=hl(insize % 1024, insize % 1024), p1=insize % 1024 << 4)
+        I += level(0, 0, nt, 1, 1, 1, 2, s0=insize * nx * ny % 1024, s1=1)
+        I += level(0, 1, 1, 1, nx, ny, 11, s0=W * kh * g, s1=1, p0=hl(insize % 1024, insize % 1024), p1=insize * nx % 1024 << 4)
         I += level(0, 2, kh, 1, 1, Dn, 11, s0=W * g, s1=1, p0=hl(g, g), p1=P * g << 4)
         I += level(0, 3, ow, yt, T, kw, 9, tot=n * K * Dn * T - 1, ctl=0x40c00000 | nin - 1 << 24, s0=sw * g, s1=1, p0=sh * W * g << 4, p1=g << 4, p2=0x80)
-        I += level(1, 0, 1, ny, nt, 1, 2, ctl=X, p0=wsize << 20 & NONE)
-        I += level(1, 1, T, kw, kh, Dn, 9, tot=T * K * Dn * ny - 1, ctl=0xc0800000 | nw - 1 << 24, s0=32 * g, p0=hl(line * kw, line), p1=line * K << 4, p2=0x80)
-        I += level(2, 0, n, T, ny, nt, 0, p0=0x40, p1=4 * T << 4)
+        I += level(1, 0, nx, ny, nt, 1, 2, ctl=X, p0=wsize % 2048 << 20)
+        I += level(1, 1, T, kw, kh, Dn, 9, tot=T * K * Dn * ny * nx - 1, ctl=0xc0800000 | nw - 1 << 24, s0=32 * g, p0=hl(line * kw, line), p1=line * K % 2048 << 4, p2=0x80)
+        I += level(2, 0, n, T, ny * nx, nt, 0, p0=0x40, p1=4 * T << 4)
         if S == 'A':
             hold = (X >> 1 | m << 24) & NONE if few else 0
             I += level(2, 1, 1, 1, 1, 1, 10, tag=O)
-            I += level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+            I += level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
             I += level(3, 0, 1, 1, 1, 1, 10, tag=O)
-            I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
-            I += level(3, 2, nt * ny, 1, 1, 1, 10, tag=n * T + O)
+            I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+            I += level(3, 2, nt * ny * nx, 1, 1, 1, 10, tag=n * T + O)
             I += level(3, 3, ow, yt, T, 1, 25, tag=n * T + O, tot=n * T - 1, ctl=0x40000000, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
         else:
-            I += level(3, 0, up(ny, nout), 1, 1, 1, 10, tag=O)
+            I += level(3, 0, up(nt * ny * nx, nout), 1, 1, 1, 10, tag=O)
             I += level(3, 1, ow, yt, T, nout, 25, tag=O, tot=n * T - 1, ctl=0x40000000 | nout - 1 << 24, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
     else:                       # strides in the rings of 1024 slots are taken modulo 1024
         hold = 0xc0000000 | m << 24 if few else X
         R = lambda x: x % 1024
-        I += level(0, 0, nt, 1, 1, 1, 2, s0=R(insize * ny), s1=1)
-        I += level(0, 1, kh // r, Dn // q, 1, ny, 11, s0=W * g * r, s1=1, p0=hl(R(insize), R(P * g * q)), p1=R(insize) << 4)
+        I += level(0, 0, nt, 1, 1, 1, 2, s0=R(insize * nx * ny), s1=1)
+        I += level(0, 1, kh // r, Dn // q, nx, ny, 11, s0=W * g * r, s1=1, p0=hl(R(insize), R(P * g * q)), p1=R(insize * nx) << 4)
         I += level(0, 2, r, 1, q, 1, 11, s0=W * g, s1=1, p0=hl(P * g, g), p1=kw * g << 4)
         I += level(0, 3, ow, yt, T, kw, 9, tot=n * K * q * T - 1, ctl=0x40c00000 | nin - 1 << 24, s0=sw * g, s1=1, p0=sh * W * g << 4, p1=g << 4, p2=0x80)
-        I += level(1, 0, ny, nt, 1, 1, 2, s0=R(wsize), p0=R(wsize * ny) << 4)
-        I += level(1, 1, 1, kh // r, Dn // q, 1, 11, s0=R(chunk), p0=hl(R(chunk * (kh // r)), R(chunk)), p1=R(wsize) << 4)
+        I += level(1, 0, ny, nt, 1, 1, 2, s0=R(wsize * nx), p0=R(wsize * nx * ny) << 4)
+        I += level(1, 1, 1, kh // r, Dn // q, nx, 11, s0=R(chunk), p0=hl(R(chunk * (kh // r)), R(chunk)), p1=R(wsize) << 4)
         I += level(1, 2, T, kw, r, q, 9, tot=T * kw * r * q - 1, ctl=0x40400000 | nw - 1 << 24, s0=32 * g, p0=hl(line * kw, line), p1=line * kw * r << 4, p2=0x80)
-        I += level(2, 0, n, T, ny, nt, 0, ctl=X, p0=0x40, p1=4 * T << 4)
-        I += level(2, 1, 1, 1, 1, 1, 2, tag=O, ctl=X)
-        I += level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
-        I += level(3, 0, 1, 1, 1, 1, 2, tag=O, ctl=X)
-        I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
-        I += level(3, 2, nt * ny, 1, 1, 1, 10, tag=n * T + O, ctl=X)
-        I += level(3, 3, ow, yt, T, 1, 25, tag=n * T + O, tot=n * T - 1, ctl=0xc0000000, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
+        I += level(2, 0, n, T, ny * nx, nt, 0, ctl=X, p0=0x40, p1=4 * T << 4)
+        if S == 'B': I += level(2, 1, 1, 1, 1, 1, 2, tag=O, ctl=X) + \
+             level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+        if S == 'B':
+            I += level(3, 0, 1, 1, 1, 1, 2, tag=O, ctl=X)
+            I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+        at, lv = (n * T + O, 2) if S == 'B' else (O, 0)
+        I += level(3, lv, up(nt * ny * nx, nout), 1, 1, 1, 10, tag=at, ctl=X)
+        I += level(3, lv + 1, ow, yt, T, nout, 25, tag=at, tot=n * T - 1, ctl=0xc0000000 | nout - 1 << 24, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
     wr, outr = l.get('w_range', [-1, 1]), l.get('out_range', [-4, 4])
     zi, zw, zo = zero(rng), zero(wr), zero(outr); e1, e2, mul = requant(scale(rng), scale(wr), outr)
     f = 0xc000 if g == 2 else 0; mm = 0x3cc00000 if g == 2 else 0x2d400000
     shift = (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0)
-    I += [(0x7a1, 0xffffff80, 0x101cff | f, 0x24000000), (0x7a1, 0xffffff80, (0x1008ff if S == 'B' else 0x1004ff) | f, 0x25000000), (0x2a828021, 0xd57d7fa0, 0xa0df, 0x26000000)]
-    if S != 'C': I += [(0x2a828061, 0xd57d7fa0, 0x10a8df if few else 0xa8df, 0x26040000)]
+    I += [(0x7a1, 0xffffff80, 0x101cff | f, 0x24000000), (0x7a1, 0xffffff80, (0x1008ff if small else 0x1004ff) | f, 0x25000000), (0x2a828021, 0xd57d7fa0, 0xa0df, 0x26000000)]
+    if S in 'AB': I += [(0x2a828061, 0xd57d7fa0, 0x10a8df if few else 0xa8df, 0x26040000)]
     I += [(0x80000029, 0x7fffff82, mm | 0x618fd, 0x27000028), (0x80000069, 0x7fffff82, mm | 0x458fd, 0x27040018)]
-    if S != 'C':
+    if S in 'AB':
         I += [(0x55050061, 0xaafaffc0, 0x1011bf, 0x28000000), (0x08000000, 0x10000, 0, 0x28200000), (0x55050029, 0xaafaffc0, 0x1490bf, 0x28040000), shift + (0x28240000,),
               (0x01541401, 0xfeabebff, 0x4012 if few else 0x12, 0x29000000), (0x01541400, 0xfeabebff, 0x5036, 0x29040000)]
     else:
         I += [(0x55050021, 0xaafaffc0, 0x1090bf, 0x28000000), shift + (0x28200000,), (0x01541400, 0xfeabebff, 0x4012, 0x29000000), (0x55050069, 0xaafaffc0, 0xbf, 0x2a000000)]
     I += [((-zi & 0xffff) << 16 | (0x1311 if S == 'B' else 0x111), (zo << 18 | -2 * zw & 0x3ffff | (zi > 0)) & NONE, 0x80000 | mul << 3, 0x2b000000), (NONE, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
-    groups = q * g if S == 'B' else D
-    bi = load_input(0x08008a41 | 2 * groups - 1 << 20 | (0x20000000 if g == 2 else 0), w, D, H, W, pads, nin, zi, groups)
+    groups = q * g if small else D
+    bi = load_input((0x08008641 if nx > 1 else 0x08008a41) | 2 * groups - 1 << 20 | (0x20000000 if g == 2 else 0), w, D, H, W, pads, nin, zi, groups, nx, ow * sw)
     if nt > 1: bi[3] = nt - 1
     if ny > 1: bi[13] = yt * sh * w * D; bi[14] = (yt * sh - pads[0]) * w * D; bi[22] = ny - 1
     bw = load_const(0x8601, chunk, nw); bw[18] = wsize // chunk - 1; bw[22] = nt - 1
-    if S == 'B': bw[20] = ny - 1    # the weights are read again for every window
+    if small: bw[20] = ny * nx - 1    # the weights are read again for every window
     if nt > 1: bw[13] = bw[14] = wsize
     bb = load_const(0x38401, 4 * O)
-    bo = store(0xa209, ow, yt, O, T, n * T, (O if S == 'C' else n * T + O) << 7 | (0x10000000 if S == 'B' else 0), nout)
+    bo = store(0x9a09 if nx > 1 else 0xa209, ow, yt, O, T, n * T, (O if S in 'CD' else n * T + O) << 7 | (0x10000000 if small else 0), nout, nx)
     bo[12] = nt - 1; bo[13] = pair(T - 1); bo[16] = ny - 1
-    wc, bc = (0, 1) if S == 'B' else (1, 0)
+    wc, bc = (0, 1) if small else (1, 0)
     x.blocks = [(2, bi, 'in'), (wc, bw, 'weights'), (bc, bb, 'bias'), (5, bo, 'out')]
     x.cmds = START + [BLK(2), BLK(wc), BLK(bc), BLK(5), 0x70409, CAL, 0x10404] + \
-        ([0x10408, 0x80404, 0x20408, 0x408, 0x50408, 0x402, 0x100404, 0x40404] if S == 'B' else [0x408, 0x40404, 0x20408, 0x10408, 0x50408, 0x402, 0x100404, 0x80404]) + TAIL
+        ([0x10408, 0x80404, 0x20408, 0x408, 0x50408, 0x402, 0x100404, 0x40404] if small else [0x408, 0x40404, 0x20408, 0x10408, 0x50408, 0x402, 0x100404, 0x80404]) + TAIL
     # weights: [nt][Dn/q][kh/r][q][r][kw][T][32 outputs][32*g inputs]
     raw = values(l.get('weights', 'random:5'), K * d * o); G = 32 * g; out = bytearray([zw & 255]) * (K * D * O * 1024); p = 0
     for t in range(nt):
@@ -240,27 +272,109 @@ def conv(l, shape, rng, ch, values):
                                     for i in range(min(G, d - b * G)): out[p + i] = raw[base + i * o]
                                 p += G
     x.consts = bias_ints(l, scale(rng), scale(wr), values, o, O), bytes(out)
-    x.shape, x.range, x.choice = (oh, need(l, shape), o, ow), outr, c
+    x.shape, x.range, x.choice = (oh, need(l, shape), o, ow * nx), outr, c
     return x
 
+# Padding in x that the input unit makes itself. It makes 2, 4, 5 or 6 columns on the left (word 24 of the
+# block: that number, word 25: its code); unit 0 then starts later by the columns that are too many.
+SHIFT = {0: 0x308, 2: 0x10f, 4: 0x10e, 5: 0x209, 6: 0x10d}
+def left_columns(pl, sw):
+    n = {(1, 1): 5, (1, 2): 5, (1, 3): 4, (3, 1): 4, (3, 2): 5, (3, 3): 6}.get((pl, sw), pl)
+    if n not in SHIFT: raise Unsupported('left padding')
+    return n
+
+def planar(l, shape, ch, values, rng):
+    """Convolution of 1 to 15 channels, the form of the stock compiler. Two layers: a convolution of planes
+    [d][h][columns] with 16 bit results, then a pass that makes 8 bit and the usual order."""
+    c = dict(ch); h, w, d = shape[:3]; o = l['out']; T = up(o, 32); G = 2 * T
+    kh, kw = l.get('k', [3, 3]); sh, sw = l.get('stride', [1, 1]); same = l.get('pad', 'same') == 'same'; K = kh * kw
+    oh, H, pt, pb = window(h, kh, sh, same); ow, W, pl, pr = window(w, kw, sw, same); shift = c.get('shift', False)
+    nx = c.get('nx') or up(ow, 32); ox = c.get('ox') or 32 * nx; xt = ox // nx; yt = c.get('yt') or min(oh, 14)
+    if ch == {}:        # as many rows as fit: input 2048 slots, output 30
+        while yt > 1 and (2 * (up((ox - 1) * sw + kw, 32) + 1) * ((yt - 1) * sh + kh) * d > 2048 or yt > 15): yt -= 1
+    ny = up(oh, yt); xs = up(xt, 32); Y = (yt - 1) * sh + kh
+    if pt > yt * sh: h, pt, pb = h + pt + pb, 0, 0      # then the rows of the padding are in memory too
+    # columns in memory: with the padding, or without it when the input unit makes it
+    wm = up(w, 32) if shift else up((ox - 1) * sw + kw, 32)
+    part = wm if shift else up((xt - 1) * sw + kw, 32); f = 2 * (part + shift); step = wm if xt % 32 else xs * sw
+    size = f * Y * d; nin = c.get('nin') or min(8, 2048 // size); nout = c.get('nout') or min(4, 30 // (yt * xs))
+    if ch == {} and (not nin or not nout or 2 * K * d * T > 1024 or ow > 512): raise Unsupported('planar form: too large')
+    s1 = left_columns(pl, sw) if shift else 0; s2 = SHIFT[s1] if shift else 0; lo = s1 - pl << 8 if shift else 0
+    tag = 8 * yt * nout * xs
+    I = level(0, 0, xs, G, nx, ny, 2, ctl=0x80000000, s0=2 * sw, p0=hl(size, 0), p1=size * nx << 4)
+    I += level(0, 1, kw, kh, d, yt, 9, tot=K * d * yt * xs * G - 1, ctl=0xc0800000 | nin - 1 << 24, s1=4, p0=hl(f * Y, f), p1=f * sh << 4, p2=0x80)
+    for k in (0, 3): I[k] = (I[k][0] | lo,) + I[k][1:]
+    I += level(1, 0, xs, G, nx, ny, 2, s1=1, p0=hl(0, K * d))
+    I += level(1, 1, kw, kh, d, yt, 9, s0=1, s1=1, p0=hl(K, kw))
+    I += level(2, 0, ny, 1, 1, 1, 2, tag=tag)
+    I += level(2, 1, yt, xs, G, nx, 9, tag=tag, p0=hl(2, 0))
+    I += level(3, 0, yt, xs, nout, up(G * nx * ny, nout), 24, tot=yt * xs - 1, ctl=0x40000000 | nout - 1 << 24, s0=32 * xs, p0=hl(32 * yt * xs, 32), p2=0x80)
+    wr, outr = l.get('w_range', [-1, 1]), l.get('out_range', [-4, 4])
+    s16 = f32(f32(f32(outr[1]) - f32(outr[0])) / 65535); z16 = rnd(f32(-f32(outr[0]) / s16))     # the results between the layers
+    zi, zw, zo = zero(rng), zero(wr), zero(outr); e1, e2, mul = requant(scale(rng), scale(wr), outr, s16)
+    I += [(0x7a1, 0xffffff80, 0x1074ff + (sw - 1 << 8), 0x24000000), (0x7a1, 0xffffff80, 0x14ff, 0x25000000), (0xa8021, 0xfff57f80, 0xd4ff, 0x26000000),
+          (0xa8021, 0xfff57f80, 0x14618ff, 0x27000008), (0xa8061, 0xfff57f80, 0xc610ff, 0x27040008), (0x150021, 0xffeaff80, 0x1f080ff, 0x28000000),
+          (0x11000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000), (0x5400, 0xffffabfe, 0x4003, 0x29000000), (0x150061, 0xffeaff80, 0xff, 0x2a000000),
+          ((-zi & 0xffff) << 16 | 0x111, z16 << 18 & NONE | -2 * zw & 0x3ffff | (zi > 0), 0x80000 | mul << 3 | (z16 & 0xffff) >> 14, 0x2b000000), (NONE, 0, 0, 0x2b080000)] + END
+    x = Layer(); x.code = I
+    bi = [0] * 32; bi[0] = 0x80; bi[2] = 0x886c1; bi[7] = NONE; bi[9] = bi[10] = step; bi[17] = wm; bi[11] = yt * sh * wm; bi[12] = (yt * sh - pt) * wm
+    bi[13] = bi[14] = h * wm * d; bi[15] = h * wm; bi[16] = pair(part - 1); bi[18] = nx - 1; bi[19] = pair(Y - 1); bi[20] = ny - 1; bi[21] = pair(d - 1)
+    bi[24], bi[25] = s1, s2; bi[26] = pt << 6 | max((ny * yt - 1) * sh + kh - pt - h, 0); bi[29] = size - 1 << 16 | nin - 1; bi[31] = (zi | zi << 8) & 0xffff
+    bw = load_const(0x88401, K * d * T); bb = load_const(0x38401, 4 * T); bb[9] = bb[10] = 0; bb[28] = tag * 128
+    bo = [0] * 22; bo[0] = 0x58; bo[2] = 0x38609; bo[5] = NONE; bo[6] = 1; bo[7] = 64 * xs * T; bo[8] = ox * G * yt; bo[9] = ox * G; bo[11] = G; bo[12] = G - 1
+    bo[13] = pair(32 * xs - 1); bo[14] = nx - 1; bo[15] = pair(yt - 1); bo[16] = ny - 1; bo[17] = pair(32 * xs * yt - 1); bo[19] = nout - 1
+    x.blocks = [(1, bi, 'in'), (2, bw, 'weights'), (0, bb, 'bias'), (5, bo, 'out')]
+    x.cmds = START + [BLK(1), BLK(2), BLK(0), BLK(5), 0x70409, CAL, 0x10404, 0x20408, 0x100404, 0x408, 0x40404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
+    raw = values(l.get('weights', 'random:5'), K * d * o)       # [2T][d][kh][kw][16 outputs]
+    wb = bytes(raw[(k * d + i) * o + j] if j < o else zw & 255 for a in range(G) for i in range(d) for k in range(K) for j in range(16 * a, 16 * a + 16))
+    x.consts = bias_ints(l, scale(rng), scale(wr), values, o, T), wb
+    x.shape, x.range, x.choice, x.bytes = (oh, ow, o, ow), outr, c, ny * yt * ox * G * 32
+    # second layer; xo: columns of its result in memory
+    xo = c.get('ow') or ow
+    y2 = c.get('yt2') or min(oh, 1024 // (2 * xo)); n2 = up(oh, y2); h2 = n2 * y2; part = 2 * xo * y2
+    nin = c.get('nin2') or min(16, 2048 // part); nout = c.get('nout2') or min(16, 1024 // (xo * y2))
+    e1, e2, mul = requant(s16, 1, outr)
+    J = level(0, 0, h2, 1, T, 1, 2, ctl=0x80040000, s0=2 * xo, p0=hl(2 * xo * h2 % 2048, 2 * xo * h2 % 2048))
+    J += level(0, 1, 1, 1, 2, xo, 9, tot=(2 if oh == 1 else 1) * part - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2, p0=hl(1, 2 * xo), p1=2 << 4, p2=0x80)
+    if oh == 1: again(J, part)
+    J += level(3, 0, T, 1, 1, 1, 2, s0=xo * h2 % 1024, s1=1)
+    J += level(3, 1, 2, xo, h2, 1, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s1=33, p0=hl(xo, 1), p1=xo * h2 % 1024 << 4, p2=0x80)
+    J += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x10c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x104420ff, 0x27040008),
+          (0x50021, 0xfffaff80, 0x80ff, 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000), (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
+          ((-z16 & 0xffff) << 16 | 0x1001, zo << 18 & NONE | (z16 > 0), 0x80000 | mul << 3, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
+    b = [0] * (35 if T == 1 else 32); b[0] = 4 * len(b); b[2] = 0x813a601 if T == 1 else 0x3a601; b[7] = NONE; b[15] = ox * G; b[16] = pair(1); b[17] = G; b[18] = T - 1
+    b[19] = pair(xo - 1); b[21] = pair(y2 - 1); b[22] = n2 - 1; b[26] = h2 - oh << 12 | xo - ow; b[29] = nin - 1
+    if n2 > 1: b[13] = b[14] = y2 * ox * G
+    if T > 1: b[9] = b[10] = 2
+    else: b[32] = b[33] = 2 * ox; b[34] = pair(2 * xo - 1)
+    if T == 1 and xo > ow: b += [0, pair(2 * (xo - ow) - 1)]; b[0] += 8
+    bo = store(0xa601, xo, y2, T, 1, xo * y2, 0x20000000, nout); bo[12] = T - 1; bo[16] = n2 - 1
+    y = Layer(); y.code = J; y.blocks = [(1, b, 'in'), (5, bo, 'out')]; y.cmds = START + [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
+    y.consts, y.shape, y.range, y.choice = None, (oh, ow, o, xo), outr, c
+    return [x, y]
+
 def dwconv(l, shape, rng, ch, values):
-    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads = head(l, shape, ch)
+    ch = columns(l, shape, ch)
+    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
     if l.get('mult', 1) != 1: raise Unsupported('depth multiplier')
     D = up(d, 32); K, n = kh * kw, oh * ow
     e = 2 if ow % 2 == 0 and sw == 1 else 1     # output columns made together
-    X = ow // e; 
+    if ch.get('yt') and e == 2:                 # two only if the window fits then
+        yt = ch['yt']; Y = (yt - 1) * sh + kh
+        if (up(Y, sh) * sh if yt < oh or kh < sh and up(Y, sh) * sh < h else Y) * W * 2 > 1024: e = 1
+    X = ow // e
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, e)
     P, oh2, part = my * Y * W * e, ny * yt, ow * yt
     nin = min(16, 2048 // (Y * W * e)); nw = min(8, 2048 // (K * e)); first = yt <= kh if ny == 1 else sh < kh
     late = kh if ny == 1 else (kh - 1) // sh
-    nout = ch.get('nout') or next(x for x in (8, 4, 2, 1) if D * ny % x == 0 and x * part <= 1024)
-    I = level(0, 0, oh2, 1, D, 1, 2, ctl=0x80040000, s0=sh * W * e, p0=hl(P % 2048, P % 2048))
+    nout = ch.get('nout') or next(x for x in (8, 4, 2, 1) if D * ny * nx % x == 0 and x * part <= 1024)
+    I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W * e, p0=hl(P * nx % 2048, P % 2048))
     I += level(0, 1, kw, kh, 1, X, 9, tot=X * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=e, p0=hl(e, W * e), p1=sw * e * e << 4, p2=0x80)
     if first: again(I, X * yt * K)
-    I += level(1, 0, oh2, 1, D, 1, 2, p0=K * e << 20)
-    I += level(1, 1, kw, kh, 1, X, 9, tot=X * oh2 * K - 1, ctl=0x40400000 | nw - 1 << 24, s0=e, p0=hl(e, kw * e), p2=0x80)
-    I += level(2, 0, 1, X, oh2, D, 0, s0=4, s1=1, p1=4 << 4)
-    I += level(3, 0, D * ny // nout, 1, 1, 1, 2, tag=D, s1=1)
+    I += level(1, 0, oh2, nx, D, 1, 2, p0=K * e << 20)
+    I += level(1, 1, kw, kh, 1, X, 9, tot=X * oh2 * nx * K - 1, ctl=0x40400000 | nw - 1 << 24, s0=e, p0=hl(e, kw * e), p2=0x80)
+    I += level(2, 0, 1, X * nx, oh2, D, 0, s0=4, s1=1, p1=4 << 4)
+    I += level(3, 0, D * ny * nx // nout, 1, 1, 1, 2, tag=D, s1=1)
     I += level(3, 1, 1, X, yt, nout, 25, tag=D, tot=X * yt - 1, ctl=0x40000000 | nout - 1 << 24, s0=1, s1=1, p0=hl(ow, e), p1=part << 4, p2=0x80)
     wr, outr = l.get('w_range', [-1, 1]), l.get('out_range', [-4, 4])
     zi, zw, zo = zero(rng), zero(wr), zero(outr); e1, e2, mul = requant(scale(rng), scale(wr), outr)
@@ -272,43 +386,46 @@ def dwconv(l, shape, rng, ch, values):
           ((-zi & 0xffff) << 16 | 0x1111, (zo << 18 | -2 * zw & 0x3ffff | (zi > 0)) & NONE, 0x80000 | mul << 3, 0x2b000000), (0xf if two else NONE, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     bw = load_const(0x8a601 if two else 0xa601, K, nw); bw[15] = bw[17] = K * D; bw[18] = D - 1
-    bo = store(0xa609, ow, yt, D, 1, part, 0x20000000 | D << 7, nout); bo[12] = D - 1
-    x.blocks = [(1, load_input(0x0818a641 if two else 0x0810a641, w, D, Y, W, pads, nin, zi, 1), 'in'), (0, bw, 'weights'), (2, load_const(0x38401, 4 * D), 'bias'), (5, bo, 'out')]
+    bo = store(0xa609, ow, yt, D, 1, part, 0x20000000 | D << 7, nout, nx); bo[12] = D - 1
+    x.blocks = [(1, load_input(0x0818a641 if two else 0x0810a641, w, D, Y, W, pads, nin, zi, 1, nx, ow * sw), 'in'), (0, bw, 'weights'), (2, load_const(0x38401, 4 * D), 'bias'), (5, bo, 'out')]
     split(x.blocks[0][1], bo, w, D, Y, my, ny, pads[0])
     x.cmds = START + [BLK(1), BLK(0), BLK(2), BLK(5), 0x70409, CAL, 0x10404, 0x20408, 0x100404, 0x10408, 0x408, 0x50408, 0x402, 0x80404, 0x40404] + TAIL
     raw = values(l.get('weights', 'random:5'), K * d)       # [D][kh][kw][32]
     out = bytes(raw[k * d + c] if c < d else zw & 255 for a in range(D) for k in range(K) for c in range(32 * a, 32 * a + 32))
     x.consts = bias_ints(l, scale(rng), scale(wr), values, d, D), out
-    x.shape, x.range, x.choice = (oh, need(l, shape), d, ow), outr, dict(nout=nout, yt=yt)
+    x.shape, x.range, x.choice = (oh, need(l, shape), d, ow * nx), outr, dict(nout=nout, yt=yt, nx=nx)
     return x
 
 def maxpool(l, shape, rng, ch, values):
-    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads = head(l, shape, ch)
+    ch = columns(l, shape, ch)
+    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
     D = up(d, 32); K, n = kh * kw, oh * ow
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1)
     P, oh2, part = my * Y * W, ny * yt, ow * yt
     nin, nout = min(16, 2048 // (Y * W)), min(16, 1024 // part)
     first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); z = zero(rng)
-    I = level(0, 0, oh2, 1, D, 1, 2, ctl=0x80040000, s0=sh * W, p0=hl(P % 2048, P % 2048))
+    I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W, p0=hl(P * nx % 2048, P % 2048))
     I += level(0, 1, kw, kh, 1, ow, 9, tot=ow * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=1, p0=hl(1, W), p1=sw << 4, p2=0x80)
     if first: again(I, part * K)
-    I += level(3, 0, D, 1, 1, 1, 2, s0=ow * oh2 % 1024, s1=1)
-    I += level(3, 1, 1, ow, oh2, 1, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s0=1, s1=1, p0=hl(ow, 1), p1=ow * oh2 % 1024 << 4, p2=0x80)
+    I += level(3, 0, D, 1, 1, 1, 2, s0=ow * oh2 * nx % 1024, s1=1)
+    I += level(3, 1, 1, ow, oh2, nx, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s0=1, s1=1, p0=hl(ow, 1), p1=ow * oh2 % 1024 << 4, p2=0x80)
     I += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x14c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x144420ff, 0x27040008),
           (0x50021, 0xfffaff80, 0xc0ff, 0x28000000), (0x11000000, 0x70020, 0, 0x28200000), (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
           ((-z & 0xffff) << 16 | 0x1001, (z << 18 | (z > 0)) & NONE, 0x80010, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
-    bo = store(0xa601, ow, yt, D, 1, part, 0x20000000, nout); bo[12] = D - 1
-    x.blocks = [(1, load_input(0x0810a601, w, D, Y, W, pads, nin, 0, 1), 'in'), (5, bo, 'out')]
+    bo = store(0xa601, ow, yt, D, 1, part, 0x20000000, nout, nx); bo[12] = D - 1
+    x.blocks = [(1, load_input(0x0810a601, w, D, Y, W, pads, nin, 0, 1, nx, ow * sw), 'in'), (5, bo, 'out')]
     split(x.blocks[0][1], bo, w, D, Y, my, ny, pads[0])
     x.cmds = START + [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
-    x.consts, x.shape, x.range, x.choice = None, (oh, need(l, shape), d, ow), rng, dict(yt=yt)
+    x.consts, x.shape, x.range, x.choice = None, (oh, need(l, shape), d, ow * nx), rng, dict(yt=yt, nx=nx)
     return x
 
 OPS = {'conv': conv, 'dwconv': dwconv, 'maxpool': maxpool}
 
 # ---- container --------------------------------------------------------------------------------
-def tensor_bytes(shape): return shape[0] * shape[3] * up(shape[2], 32) * 32
+def tensor_bytes(x):
+    if getattr(x, 'bytes', 0): return x.bytes
+    shape = x.shape; return shape[0] * shape[3] * up(shape[2], 32) * 32
 
 def network(spec, choices=None, values=None, order=None, inter=None):
     """order: order of the relocation records after the input; inter: offsets of the tensors
@@ -318,10 +435,11 @@ def network(spec, choices=None, values=None, order=None, inter=None):
     shape, rng = spec['inputs'][0], spec.get('in_range', [0, 1]); L = []
     for i, l in enumerate(spec['layers']):
         if l['op'] not in OPS: raise Unsupported(l['op'])
-        L.append(OPS[l['op']](l, shape, rng, (choices or [{}] * 99)[i] or {}, values)); shape, rng = L[-1].shape, L[-1].range
+        x = OPS[l['op']](l, shape, rng, (choices or [{}] * 99)[i] or {}, values)
+        L += x if isinstance(x, list) else [x]; shape, rng = L[-1].shape, L[-1].range
     code, dma, cmds, ncmd, nblk, consts, use = b'', [], [], 0, 0, b'', {'in': [], 'out': [], 'inter': [], 'const': []}
     top = 0; mids = []
-    for x in L[:-1]: mids.append(top); top += up(tensor_bytes(x.shape), 1024) * 1024
+    for x in L[:-1]: mids.append(top); top += up(tensor_bytes(x), 1024) * 1024
     mids = inter or mids
     for i, x in enumerate(L):
         consts = consts.ljust(up(len(consts), 256) * 256, b'\0')
