@@ -5,7 +5,7 @@
 # Hugging Face 连不上时: HF_MIRROR=https://hf-mirror.com ./install.sh（所有文件都校验 SHA-256）
 set -euo pipefail
 DEST="$HOME/asr"; HERE="$(cd "$(dirname "$0")" && pwd)"
-YES=0; SENSE=1; COHERE=0
+YES=0; SENSE=1; COHERE=0; once=0  # once: MB，不用解压的下载
 for a in "$@"; do case "$a" in
   -y) YES=1;; --no-sensevoice) SENSE=0;; --cohere) COHERE=1;;
   *) echo "用法: $0 [-y] [--no-sensevoice] [--cohere]"; exit 2;; esac; done
@@ -53,14 +53,14 @@ if ! "$DEST/venv/bin/python" -I -c 'import sherpa_onnx,numpy' 2>/dev/null; then
   if [ -z "$PY" ]; then add 50000000; echo "  系统 Python（$(python3 -V)）没有合适的轮子，另下载独立 Python 3.14，约 50 MB，也只放在 $DEST"; fi
 fi
 if [ $COHERE = 1 ]; then
-  [ -f "$COF" ] || { add "${CO%% *}"; echo "  模型  1405 MB  $(basename "$COF")"; }
+  [ -f "$COF" ] || { add "${CO%% *}"; once=1405; echo "  模型  1405 MB  $(basename "$COF")"; }
   "$DEST/venv/bin/python" -I -c 'import transcribe_cpp' 2>/dev/null || { add 19000000; echo "  运行库 约 19 MB  transcribe-cpp 0.6.0"; }
 fi
 echo "总下载量: 约 $((total/1000000)) MB（不算 Cohere，装好约占 700 MB）"
 if [ $YES = 0 ] && [ $total -gt 0 ]; then read -r -p "继续？[y/N] " a; [[ "$a" = [yY]* ]] || exit 0; fi
 mkdir -p "$DEST"/{dl,models,samples,npu}
 free=$(( $(df -Pk "$DEST" | awk 'NR==2{print $4}') / 1024 ))
-[ $total = 0 ] || [ "$free" -gt $((total/1000000*2+400)) ] || die "磁盘空间不够，只剩 ${free} MB"
+[ $total = 0 ] || [ "$free" -gt $((total/1000000*2-once+400)) ] || die "磁盘空间不够，只剩 ${free} MB"
 
 good(){ [ -f "$1" ] && [ "$(stat -c %s "$1")" = "$2" ] && echo "$3  $1" | sha256sum -c --status; }
 # get 文件 字节 sha256 URL: 未完成的留在 .part，下次续传；校验不过就删掉重下一次
