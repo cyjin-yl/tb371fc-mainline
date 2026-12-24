@@ -5,7 +5,7 @@ Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: corrections after a
  comparison with stock
 
 - the lens of the rear camera was missing, and its supply is 2.8 V
-- the board allows 1.8 A out of the USB port, not 3 A
+- the board allows 1.5 A out of the USB port, not 3 A
 - USB 2 PHY tuning of the board
 - L18A is a fixed 0.912 V rail
 - temperature of the case and of the USB connector; charge slower when the

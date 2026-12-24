@@ -45,7 +45,7 @@ Set up as in the stock `mixer_paths_qrd.xml` on 2026-12-24 (patches 0065 and 006
 
 On 2026-12-24 every driver and the device tree were compared with the stock source and the stock device tree.
 
-**Fixed** (0067 to 0072): damaged touch reports are dropped; the touch firmware learns about the charger; only bit 0 says that the cover is attached; the lens and its supplies; at most 1.8 A out of the USB port; USB 2 PHY tuning; the charger takes its input away when a full battery's voltage creeps up; it charges slower when the case is above 42 °C. Of these, only the lens, the temperature readings and normal charging were seen to work; the others have no test that would show them.
+**Fixed** (0067 to 0072): damaged touch reports are dropped; the touch firmware learns about the charger; only bit 0 says that the cover is attached; the lens and its supplies; at most 1.5 A out of the USB port; USB 2 PHY tuning; the charger takes its input away when a full battery's voltage creeps up; it charges slower when the case is above 42 °C. Of these, only the lens, the temperature readings and normal charging were seen to work; the others have no test that would show them.
 
 **Different, and still open:**
 
