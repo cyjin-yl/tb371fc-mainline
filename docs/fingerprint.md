@@ -169,17 +169,11 @@ To switch it off: `sudo authselect disable-feature with-fingerprint`, remove the
 
 The login keyring (`oo7-daemon` in Fedora 45) is encrypted with the login password. A finger gives a yes or no, not a password, so after a login by finger the keyring stays locked.
 
-A phone has the same limit and hides it: after a boot it always wants the PIN or password, and again after some time (72 hours in Android). [`settings/fingerprint/`](../settings/fingerprint/) does the same for GDM:
+A phone has the same limit and hides it: after a boot it always wants the PIN or password, and again after some time (72 hours in Android).
 
-| When | What works |
-|---|---|
-| First login after a boot | password only; it also opens the keyring |
-| Lock screen after that | finger or password; the keyring is still open |
-| 72 hours after the last password | password only, once |
+**We keep GNOME's own behaviour** (the user's decision, 2026-12-24): no changed PAM files for GDM, only GNOME's setting and the `authselect` feature. Advice for daily use: type the password at the first login after a boot, which opens the keyring, and use the finger on the lock screen after that.
 
-`sudo settings/fingerprint/install.sh` copies the two PAM files of the `gdm` package to `/etc/pam.d` and adds a step to each. `gdm-password` notes the time since boot in `/run`, `gdm-fingerprint` looks at it and otherwise answers "not available". `install.sh --remove` takes it back. After an update of `gdm` that changes its PAM files, run it again. `sudo` and other prompts are not covered by the 72 hours.
-
-Tested on the tablet on 2026-12-24 with stand-ins for the password and the finger: refused before the first password, accepted after it, refused after 72 hours and with a damaged note. **Not installed yet, and not tried with GDM itself.**
+A rule like the phone's was written and tested with stand-ins, but never installed. It is in the history, commit `9887bd9`, `settings/fingerprint/`.
 
 **Could the secure world keep the key instead,** so that a finger alone opens the keyring? Studied on paper only:
 
@@ -187,7 +181,7 @@ Tested on the tablet on 2026-12-24 with stand-ins for the password and the finge
 - It would need a clean-room driver for `keymaster64`, a `keymaster64` that accepts this system with an unlocked boot loader, and a user service that hands the key to the keyring. Whether it writes to RPMB on the way is unknown, and RPMB must not be written in a test.
 - The gain is small. Only the first login after a boot would change, and there a password is safer: a finger can be pressed on the reader while its owner sleeps.
 
-So the rule above comes first. A keyring with an empty password is no alternative: everything in it could be read from the SD card.
+So this is not planned. A keyring with an empty password is no alternative: everything in it could be read from the SD card.
 
 ### The program loses memory
 
