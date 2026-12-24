@@ -11,7 +11,7 @@ static int store_path(const unsigned char *p, char *out, int n)
 	int len = strlen(FP_DIR), i;
 	if (memcmp(p, FP_DIR, len)) return 0;
 	for (i = len; i < 256 && p[i]; i++)
-		if (!((p[i] | 32) >= 'a' && (p[i] | 32) <= 'z') && !(p[i] >= '0' && p[i] <= '9') && p[i] != '_' && p[i] != '.') return 0;
+		if (!((p[i] | 32) >= 'a' && (p[i] | 32) <= 'z') && !(p[i] >= '0' && p[i] <= '9') && p[i] != '_' && p[i] != '-' && p[i] != '.') return 0;
 	if (i == 256 || i == len || p[len] == '.') return 0;
 	snprintf(out, n, "/store/%s", (const char *)p + len);
 	return 1;
