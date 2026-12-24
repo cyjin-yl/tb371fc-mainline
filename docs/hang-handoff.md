@@ -282,3 +282,7 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - Not reproduced: 20 starts of the back camera with the flash LED at 40 of 255 (10 RAW, 10 through the software ISP) all have the right Bayer order (green at 00 and 11) and neutral colours. 20 starts of the front camera all deliver frames, but its lens was in the dark, so they say nothing about its picture.
   - Ideas, not tested: white balance swinging on a single-coloured, clipped or pulsed light; slow exposure control at the start.
   - Next time: note which camera, the light and the time, and leave the app open while somebody looks at the log.
+- **08:40 (12-24) Front camera fixed (patch 0046), not in an image yet.** Reproduced on `pen1`: started with an odd gain value, the front camera sends one constant frame and stops. With the new module 14 gain values from 16 to 256, odd ones too, all gave 15 of 15 frames, and the brightness follows the gain. Details: [debugging.md](debugging.md), front camera.
+  - The three new camera modules (tables from files, 0046) run on the tablet since 08:37 on a clean boot, both cameras stream, no Oops. They were loaded by hand: **after a restart the old ones of `pen1` are back**, until the next image.
+  - The next image needs 0046, and the table files in the ramdisk.
+  - The user says the back camera is right now, with the blue light and with other things. The green and purple picture is not explained.

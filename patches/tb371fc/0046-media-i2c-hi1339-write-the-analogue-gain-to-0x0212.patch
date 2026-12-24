@@ -1,0 +1,41 @@
+From: tb371fc <tb371fc@localhost>
+Date: Thu, 24 Dec 2026 08:40:00 +0800
+Subject: [PATCH] media: i2c: hi1339: write the analogue gain to 0x0212
+
+The driver wrote the gain to 0x0204, which is something else. Two faults
+followed:
+- When streaming starts with an odd value there, the sensor sends one frame
+  of a constant value and then nothing. The auto exposure leaves any value
+  behind, so the camera worked or not by chance.
+- Only bit 7 of the value changed the picture (by a factor of 1.5), so there
+  was no gain and indoor pictures stayed dark.
+
+The register address block of the stock camera module data has 0x0212 as the
+gain register. With the exposure fixed, codes 0, 0x10, 0x30, 0x70 and 0xf0
+there give 5, 10, 20, 39 and 79 counts above black: 1 + code / 16.
+
+0x0204 now keeps the 0x00c0 of the mode tables.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+--- a/drivers/media/i2c/hi1339.c
++++ b/drivers/media/i2c/hi1339.c
+@@ -59,13 +59,11 @@
+ #define HI1339_EXPOSURE_MARGIN		4
+ #define HI1339_EXPOSURE_DEFAULT		0x0d00
+ /*
+- * Analogue gain is the low byte of 0x0204 (the mode tables write 0x00c0
+- * there; 0x0212 has no effect, measured on the TB371FC 2026-12-17).
+- * Hynix sensors use gain = 1 + code / 16, up to 16x at code 0xf0. The
+- * control is exposed as 16 * gain (16..256) so that it is linear in the
+- * gain, which is what libcamera assumes for a sensor without a helper.
++ * Analogue gain is 1 + code / 16, up to 16x at code 0xf0. The control is
++ * exposed as 16 * gain (16..256) so that it is linear in the gain, which is
++ * what libcamera assumes for a sensor without a helper.
+  */
+-#define HI1339_REG_ANALOG_GAIN		CCI_REG16(0x0204)
++#define HI1339_REG_ANALOG_GAIN		CCI_REG16(0x0212)
+ #define HI1339_ANALOG_GAIN_MIN		16
+ #define HI1339_ANALOG_GAIN_MAX		256
+ #define HI1339_ANALOG_GAIN_DEFAULT	16
