@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# Remembers when a user last gave the password. For pam_exec, runs as root.
+#   mark    after a correct password
+#   check   0 if that was in this boot and less than 72 hours ago
+# /run is empty after a boot. Time since boot, with suspend, not the clock.
+set -eu
+limit=259200
+dir=${TB_STRONG_AUTH_DIR:-/run/tb371fc-strong-auth}
+uid=$(id -u -- "$PAM_USER")
+read -r now _ < /proc/uptime
+now=${now%.*}
+case ${1-} in
+mark)
+    umask 077
+    mkdir -p "$dir"
+    echo "$now" > "$dir/$uid.new"
+    mv -f "$dir/$uid.new" "$dir/$uid" ;;
+check)
+    [ -r "$dir/$uid" ] || exit 1
+    read -r then < "$dir/$uid"
+    [ "$now" -ge "$then" ] && [ $((now - then)) -lt "$limit" ] ;;
+*) exit 2 ;;
+esac
