@@ -83,7 +83,7 @@ Between layers a tensor can have a few extra columns, if the width is not a mult
 
 `reference` computes the layers of the file, with the copies and the ranges that the compiler adds. So it shows the rounding of these, but a mistake in `src/lower.rs` would be in both. The tests check small examples by hand.
 
-Not supported: an add of a tensor with itself, groups, dilation, depth multiplier, batches, 16 bit inputs and outputs, compressed weights, and what the format page lists under "Not covered".
+Not supported: an add of the result of a layer with itself (of an input of the network it works), groups, dilation, depth multiplier, batches, 16 bit inputs and outputs, compressed weights, and what the format page lists under "Not covered".
 
 ## Results
 
