@@ -21,7 +21,7 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 | Microphone | As stock since `audit2`: two microphones, stock gains. Not listened to yet: [microphone](#microphone) |
 | Vibration | Driver since `hap2`; feedbackd drives it with the right pattern, seen at the supply switch ([haptics.md](haptics.md)) |
 | Wi-Fi, Bluetooth, SD card, UFS, 3 A charging, suspend | Work |
-| NPU | Runs networks; 25 networks of the open compiler give the reference bytes on the NPU ([npu.md](npu.md)): conv, depthwise, max and average pooling, add, concat, branches, up to 224 columns. 722 of 723 samples are equal to the stock compiler's. Next: a complete small image network, and 16 bit values between layers |
+| NPU | Runs networks; **A complete MobileNet v1 (0.25, 128x128, 29 layers in one file) with its real weights runs on the NPU: 1.7 ms, every output byte equal to the software reference** (four test images, [npu.md](npu.md)). Next: Cohere Transcribe with parts on the NPU and the rest on the GPU, compare the older samples again |
 | Sensors | Values arrive; the cover works as a lid switch; with the keyboard off the picture turns (user, `mode1`), without an animation ([sensors.md](sensors.md)) |
 
 ## Open, in this order
