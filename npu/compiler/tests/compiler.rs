@@ -2,9 +2,15 @@
 //! Files that are equal to the stock compiler's are tested by examples/compare.rs.
 //! Here: the parts that need no samples.
 
+use std::path::Path;
+
+use npuc::check::{Use, check};
 use npuc::graph::Weights;
+use npuc::network::Buffer;
 use npuc::reference::{Rounding, run, run_plans};
 use npuc::tensor::Form;
+use npuc::text::parse;
+use npuc::tflite::import;
 use npuc::{Bias, Graph, Input, Layer, Op, Padding, Range, Schedule};
 use npuc::{compile, compile_with, lower, tensor};
 
@@ -253,4 +259,200 @@ fn branches() {
     assert!(compile(&g).unwrap_err().0.contains("made later"));
     g.layers[2].from = vec![1, 0];
     assert!(compile(&g).unwrap_err().0.contains("nobody reads"));
+}
+
+/// Just enough of a flatbuffer writer: each part is written after the one that points to it.
+enum Value<'a> {
+    Byte(u8),
+    Int(i32),
+    /// raw elements of `.0` bytes
+    List(usize, Vec<u8>),
+    Table(&'a [(usize, Value<'a>)]),
+    Tables(Vec<&'a [(usize, Value<'a>)]>),
+}
+
+fn point(b: &mut [u8], at: usize, to: usize) {
+    b[at..at + 4].copy_from_slice(&((to - at) as u32).to_le_bytes());
+}
+
+fn table(b: &mut Vec<u8>, fields: &[(usize, Value)]) -> usize {
+    let slots = fields.iter().map(|f| f.0 + 1).max().unwrap_or(0);
+    let start = b.len();
+    b.resize(start + (4 + 2 * slots).next_multiple_of(4), 0);
+    b[start..start + 2].copy_from_slice(&(4 + 2 * slots as u16).to_le_bytes());
+    let at = b.len();
+    b.extend(((at - start) as i32).to_le_bytes());
+    b.resize(at + 4 + 4 * fields.len(), 0);
+    for (i, (slot, value)) in fields.iter().enumerate() {
+        let here = 4 + 4 * i;
+        b[start + 4 + 2 * slot..][..2].copy_from_slice(&(here as u16).to_le_bytes());
+        let here = at + here;
+        let end = b.len();
+        match value {
+            Value::Byte(x) => b[here] = *x,
+            Value::Int(x) => b[here..here + 4].copy_from_slice(&x.to_le_bytes()),
+            Value::List(size, data) => {
+                point(b, here, end);
+                b.extend(((data.len() / size) as u32).to_le_bytes());
+                b.extend(data);
+                b.resize(b.len().next_multiple_of(4), 0);
+            }
+            Value::Table(t) => {
+                let to = table(b, t);
+                point(b, here, to);
+            }
+            Value::Tables(all) => {
+                point(b, here, end);
+                b.extend((all.len() as u32).to_le_bytes());
+                b.resize(end + 4 + 4 * all.len(), 0);
+                for (k, t) in all.iter().enumerate() {
+                    let to = table(b, t);
+                    point(b, end + 4 + 4 * k, to);
+                }
+            }
+        }
+    }
+    at
+}
+
+fn ints(v: &[i32]) -> Value<'static> {
+    Value::List(4, v.iter().flat_map(|x| x.to_le_bytes()).collect())
+}
+
+/// A convolution 1x1 from 2 to 2 channels with relu, and a softmax. `scales`: of the weights.
+fn model(signed: bool, scales: &[f32]) -> Vec<u8> {
+    use Value::{Byte, Int, List, Table, Tables};
+    let kind = || Byte(if signed { 9 } else { 3 });
+    let zero = if signed { -128i64 } else { 0 };
+    let quant = |scales: &[f32], zero: i64| {
+        let s = scales.iter().flat_map(|x| x.to_le_bytes()).collect();
+        [(2, List(4, s)), (3, List(8, zero.to_le_bytes().repeat(scales.len())))]
+    };
+    let (qi, qw, qo) = (quant(&[1.0], zero), quant(scales, zero), quant(&[1.0], zero + 10));
+    let flip = if signed { 0x80 } else { 0 };
+    let w = vec![1 ^ flip, 2 ^ flip, 3 ^ flip, flip];
+    let bias = [5i32, -7].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let (shape, flat) = ([1, 1, 2, 2], [1, 4]);
+    let options = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Byte(1))];
+    let mut b = vec![0; 8];
+    let root = table(
+        &mut b,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![&[(0, Byte(3)), (3, Int(3))], &[(0, Byte(25))], &[(0, Byte(22))]])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&shape)), (1, kind()), (4, Table(&qi))],
+                    &[(0, ints(&[2, 1, 1, 2])), (1, kind()), (2, Int(1)), (4, Table(&qw))],
+                    &[(0, ints(&[2])), (1, Byte(2)), (2, Int(2))],
+                    &[(0, ints(&shape)), (1, kind()), (4, Table(&qo))],
+                    &[(0, ints(&flat)), (1, kind()), (4, Table(&qo))],
+                    &[(0, ints(&flat)), (1, kind()), (4, Table(&qo))],
+                ])),
+                (1, ints(&[0])),
+                (2, ints(&[5])),
+                (3, Tables(vec![
+                    &[(1, ints(&[0, 1, 2])), (2, ints(&[3])), (4, Table(&options))],
+                    &[(0, Int(2)), (1, ints(&[3])), (2, ints(&[4]))],
+                    &[(0, Int(1)), (1, ints(&[4])), (2, ints(&[5])), (4, Table(&[(0, Int(0x3f80_0000))]))],
+                ])),
+            ]])),
+            (4, Tables(vec![&[], &[(0, List(1, w))], &[(0, List(1, bias))]])),
+        ],
+    );
+    point(&mut b, 0, root);
+    b[4..8].copy_from_slice(b"TFL3");
+    b
+}
+
+/// Unsigned and signed bytes give the same network, and it computes what the model says.
+/// Different scales for the channels are refused. Damaged files give an error, not a crash.
+#[test]
+fn tflite() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tflite");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut files = Vec::new();
+    for signed in [false, true] {
+        let m = import(&model(signed, &[1.0])).unwrap();
+        m.write(&dir).unwrap();
+        let parsed = parse(&m.text, &dir).unwrap();
+        assert_eq!(parsed.softmax, Some(1.0));
+        // Points (10, 20) and (0, 3): 1a + 2b + 5 and 3a - 7. The relu cuts off
+        // the range below 0, so 255 stands for 245 instead of the 1.0 for each step in the model.
+        let out = run(&parsed.graph, &[vec![10, 20, 0, 3]], Rounding::default()).unwrap();
+        assert_eq!(out, [55, 23, 11, 0].map(|x| (f64::from(x) * 255.0 / 245.0).round() as u8));
+        files.push(parsed.compile().unwrap().file);
+    }
+    assert_eq!(files[0], files[1]);
+    let e = import(&model(true, &[1.0, 2.0])).err().unwrap().0;
+    assert!(e.contains("different scales"), "{e}");
+
+    let good = model(false, &[1.0]);
+    for n in 0..good.len() {
+        let _ = import(&good[..n]);
+        for value in [0, 0x80, 0xff] {
+            let mut bad = good.clone();
+            bad[n] = value;
+            if let Ok(m) = import(&bad) {
+                let _ = m.write(&dir).and_then(|()| parse(&m.text, &dir)?.compile());
+            }
+        }
+    }
+}
+
+/// The parts of a long network give the same result as all of it at once.
+#[test]
+fn long_networks() {
+    let mut text = String::from("input size=8,8,32 range=0,255\n");
+    for _ in 0..12 {
+        text += "avgpool kernel=2,2 stride=1,1 padding=same\n";
+    }
+    let whole = parse(&text, Path::new(".")).unwrap();
+    assert!(whole.compile().is_err());
+    let input: Vec<u8> = (0..8 * 8 * 32u32).map(|i| ((i * i) >> 3) as u8).collect();
+    let expected = run(&whole.graph, std::slice::from_ref(&input), Rounding::default()).unwrap();
+    let parts = whole.parts().unwrap();
+    assert_eq!(parts.iter().map(|p| p.first).collect::<Vec<_>>(), [0, 10]);
+    let data = parts.iter().fold(input, |x, p| {
+        let (l, plans) = p.parsed.steps().unwrap();
+        run_plans(&l, &plans, &[x], Rounding::default()).unwrap()
+    });
+    assert_eq!(data, expected);
+}
+
+/// The check of the finished file notices each address, count and step that is too large.
+#[test]
+fn bounds() {
+    let conv = Op::Conv { channels: 64, weights: weights(9 * 32 * 64, 64, 1), out: UNIT };
+    let layers = vec![
+        layer(conv, (3, 3), (1, 1), Padding::Same),
+        layer(Op::Depthwise { weights: weights(9 * 64, 64, 1), out: UNIT }, (3, 3), (2, 2), Padding::Same),
+        layer(Op::MaxPool, (2, 2), (2, 2), Padding::Valid),
+    ];
+    let c = compile(&Graph::chain((64, 64, 32), UNIT, layers)).unwrap();
+    let blocks = check(&c).unwrap();
+    assert_eq!(blocks.len(), 10);
+    for (r, region) in c.relocations.iter().zip(&c.regions) {
+        let at = |word: usize| 0x40 + r.place as usize - 16 + 4 * word;
+        // Counts, stored twice in a word or less one.
+        let (pairs, counts): (&[usize], &[usize]) = match region.what {
+            // Between layers there can be rows that nobody needs, so only the input of the network.
+            Use::Read if matches!(r.buffer, Buffer::Input(_)) => (&[16, 19, 21], &[18, 20, 22]),
+            Use::Read => (&[], &[]),
+            Use::Constant => (&[16], &[]),
+            Use::Write { .. } => (&[10, 13, 15], &[12, 14, 16]),
+        };
+        let more = pairs.iter().map(|&w| (w, 0x0001_0001)).chain(counts.iter().map(|&w| (w, 1)));
+        for (word, add) in more {
+            let mut bad = c.clone();
+            let old = u32::from_le_bytes(bad.file[at(word)..][..4].try_into().unwrap());
+            bad.file[at(word)..][..4].copy_from_slice(&(old + add).to_le_bytes());
+            assert!(check(&bad).is_err(), "word {word} of {:?}", region.what);
+        }
+        // An address in the table that is one slot too far.
+        let (mut bad, old) = (c.clone(), [r.place.to_le_bytes(), r.value.to_le_bytes()].concat());
+        let entry = bad.file.windows(8).rposition(|w| w == old).unwrap();
+        bad.file[entry + 4..][..4].copy_from_slice(&(r.value + 32).to_le_bytes());
+        assert!(check(&bad).is_err());
+    }
 }

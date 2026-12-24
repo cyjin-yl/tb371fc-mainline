@@ -7,6 +7,7 @@
 //! it through the kernel driver.
 
 pub mod drm;
+pub mod check;
 pub mod emit;
 pub mod few;
 pub mod graph;
@@ -17,6 +18,7 @@ pub mod quant;
 pub mod reference;
 pub mod tensor;
 pub mod text;
+pub mod tflite;
 mod uapi;
 
 pub use graph::{Bias, Graph, Input, Layer, Op, Padding, Range};

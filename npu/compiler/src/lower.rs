@@ -131,7 +131,7 @@ fn gather(from: &[u32], inputs: u32, range: Range) -> Layer {
 }
 
 /// Sizes and ranges of all tensors: the inputs, then the results of the layers.
-fn sizes(graph: &Graph) -> Result<Vec<Input>> {
+pub fn sizes(graph: &Graph) -> Result<Vec<Input>> {
     if graph.inputs.is_empty() || graph.layers.is_empty() {
         fail!("the graph has {} inputs and {} layers", graph.inputs.len(), graph.layers.len());
     }

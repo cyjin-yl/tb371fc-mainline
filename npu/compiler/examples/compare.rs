@@ -17,7 +17,7 @@ use npuc::graph::Kind;
 use npuc::lower::Place;
 use npuc::network::{Buffer, Compiled, Memory, code, compile_order, job, plan_graph};
 use npuc::plan::{Add, all, choose_add};
-use npuc::text::{parse, plan_texts};
+use npuc::text::{form_texts, parse, plan_texts};
 use npuc::{Graph, LayerPlan, Lowered, Op, compile_with};
 
 struct Sample {
@@ -374,7 +374,12 @@ fn main() {
                 strict += u32::from(exact);
                 std::fs::write(
                     dir.join("checked.txt"),
-                    format!("exact {exact}\nhash {:016x}\nplans {}\n", normal.hash(), plans.join(" ")),
+                    format!(
+                        "exact {exact}\nhash {:016x}\nplans {}\nform {}\n",
+                        normal.hash(),
+                        plans.join(" "),
+                        form_texts(l, &c.plans).unwrap().join("\nform ")
+                    ),
                 )
                 .unwrap();
             }

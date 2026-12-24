@@ -20,6 +20,8 @@ pub enum Padding {
 pub enum Bias {
     /// Real numbers.
     Real(Vec<f64>),
+    /// Integers in steps of input scale times weight scale.
+    Raw(Vec<i32>),
     /// 32 bit integers; the full integer range stands for `range`.
     Scaled { values: Vec<i32>, range: Range },
 }
@@ -28,6 +30,7 @@ impl Bias {
     pub fn len(&self) -> usize {
         match self {
             Bias::Real(v) => v.len(),
+            Bias::Raw(v) => v.len(),
             Bias::Scaled { values, .. } => values.len(),
         }
     }
@@ -160,6 +163,25 @@ impl Graph {
             l.from = vec![i];
         }
         Graph { inputs: vec![Input { size, range }], layers }
+    }
+
+    /// Whether the layers from `at` on need nothing but the result of the layer before.
+    pub(crate) fn can_cut(&self, at: usize) -> bool {
+        let last = self.inputs.len() + at - 1;
+        self.layers[at..].iter().flat_map(|l| &l.from).all(|&t| t >= last)
+    }
+
+    /// Layers `from` to `to` (not included) as a graph of its own. `input` is the
+    /// tensor that the first of them reads, if it is not the first layer of all.
+    pub(crate) fn part(&self, from: usize, to: usize, input: Input) -> Graph {
+        let mut layers = self.layers[from..to].to_vec();
+        let mut inputs = self.inputs.clone();
+        if from > 0 {
+            let before = self.inputs.len() + from - 1;
+            layers.iter_mut().flat_map(|l| &mut l.from).for_each(|t| *t -= before);
+            inputs = vec![input];
+        }
+        Graph { inputs, layers }
     }
 }
 

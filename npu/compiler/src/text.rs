@@ -12,6 +12,7 @@ use crate::plan::{Add, LayerPlan, ONE, Schedule};
 use crate::{Error, Result, fail};
 
 /// What a line says about the free choices.
+#[derive(Clone)]
 enum Choice {
     Own,
     /// The form for few channels; the next operation reads the 16 bit values or not.
@@ -24,9 +25,62 @@ enum Choice {
 pub struct Parsed {
     pub graph: Graph,
     choices: Vec<Choice>,
+    /// Factor of a softmax after the network. It runs on the CPU.
+    pub softmax: Option<f32>,
+}
+
+/// One file for the NPU: some layers of the graph.
+pub struct Part {
+    /// number of the first layer in the whole graph
+    pub first: usize,
+    pub parsed: Parsed,
 }
 
 impl Parsed {
+    /// Cut a network that is too long for one file. Each part reads the output of the one
+    /// before, so a cut is only possible where one tensor is enough for the rest.
+    pub fn parts(self) -> Result<Vec<Part>> {
+        let count = self.graph.layers.len();
+        let whole = match self.compile() {
+            Ok(_) => return Ok(vec![Part { first: 0, parsed: self }]),
+            Err(e) => e,
+        };
+        let sizes = crate::lower::sizes(&self.graph)?;
+        let ends: Vec<usize> = (1..count).filter(|&at| self.graph.can_cut(at)).chain([count]).collect();
+        let mut parts: Vec<Part> = Vec::new();
+        let mut first = 0;
+        while first < count {
+            let mut best = None;
+            for &end in ends.iter().filter(|&&e| e > first) {
+                let input = sizes[(self.graph.inputs.len() + first).saturating_sub(1)];
+                let parsed = Parsed {
+                    graph: self.graph.part(first, end, input),
+                    choices: self.choices[first..end].to_vec(),
+                    softmax: None,
+                };
+                match parsed.compile() {
+                    Ok(_) => best = Some((end, parsed)),
+                    Err(e) if best.is_none() => {
+                        if ends.len() == 1 {
+                            return Err(whole);
+                        }
+                        fail!("layers {first} to {}, which cannot be cut: {e}", end - 1);
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some((end, parsed)) = best else { return Err(whole) };
+            parts.push(Part { first, parsed });
+            first = end;
+        }
+        Ok(parts)
+    }
+
+    pub fn compile(&self) -> Result<crate::Compiled> {
+        let (l, plans) = self.steps()?;
+        crate::compile_with(&l, &plans)
+    }
+
     /// The steps of the graph and their plans: those of the text, else our own choice.
     pub fn steps(&self) -> Result<(Lowered<'_>, Vec<LayerPlan>)> {
         crate::network::plan_graph(&self.graph, |l, i, shape| {
@@ -141,6 +195,25 @@ pub fn plan_texts(l: &Lowered, plans: &[LayerPlan]) -> Vec<String> {
     all
 }
 
+/// Everything about each step that its code and blocks depend on, but not its numbers (weights
+/// and factors): the same text means the same instructions apart from factors.
+pub fn form_texts(l: &Lowered, plans: &[LayerPlan]) -> Result<Vec<String>> {
+    let mut memory = crate::network::Memory::new(l);
+    let one = |(i, p): (usize, &LayerPlan)| {
+        let j = crate::network::job(l, &mut memory, i, *p)?;
+        let (s, z) = (&j.shape, &j.geo);
+        // Channels count in groups of 32, but not in the form for few.
+        let (d, o) = if p.few.is_some() { (s.d, s.o) } else { (s.groups_in(), s.groups_out()) };
+        let empty = if z.my > 1 && z.bottom >= z.rows { " padding-part" } else { "" };
+        Ok(format!(
+            "{:?} in={}x{}x{d} out={}x{}x{o} kernel={},{} stride={},{} pad={},{} memory={},{},{} plan={}{empty}",
+            s.kind, s.h, s.w, s.oh, s.ow, s.kh, s.kw, s.sh, s.sw, s.top, s.left, s.stride, s.bytes, j.groups,
+            plan_text(p)
+        ))
+    };
+    plans.iter().enumerate().map(one).collect()
+}
+
 fn plan_text(p: &LayerPlan) -> String {
     let s = match p.schedule {
         Schedule::A => "A",
@@ -174,7 +247,10 @@ fn weights(f: &mut Fields, dir: &Path) -> Result<Weights> {
     if !rest.is_empty() {
         fail!("the bias file is not a list of 32 bit numbers");
     }
-    let bias = if f.0.contains_key("bias_range") {
+    let bias = if f.0.contains_key("bias_raw") {
+        f.list::<u32>("bias_raw", 1)?;
+        Bias::Raw(words.iter().map(|b| i32::from_le_bytes(*b)).collect())
+    } else if f.0.contains_key("bias_range") {
         let values = words.iter().map(|b| i32::from_le_bytes(*b)).collect();
         Bias::Scaled { values, range: f.range("bias_range")? }
     } else {
@@ -215,6 +291,7 @@ fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Lay
 pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
     let mut graph = Graph { inputs: vec![], layers: vec![] };
     let mut choices = Vec::new();
+    let mut softmax = None;
     // Names of the inputs and of the results of the layers.
     let mut names: Vec<Option<&str>> = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -223,6 +300,17 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
         let Some(kind) = words.next() else { continue };
         let mut one = || -> Result<()> {
             let mut f = Fields::new(words.by_ref())?;
+            if softmax.is_some() {
+                fail!("softmax must be the last line");
+            }
+            if kind == "softmax" {
+                let beta = f.list::<f32>("beta", 1)?[0];
+                if !(beta.is_finite() && beta > 0.0) || graph.layers.is_empty() {
+                    fail!("softmax needs a layer before it and a factor above 0");
+                }
+                softmax = Some(beta);
+                return f.done();
+            }
             let name = f.0.remove("name");
             if name.is_some() && names.contains(&name) {
                 fail!("a second tensor with this name");
@@ -260,5 +348,5 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
         };
         one().map_err(|e| Error(format!("line {}: {e}", n + 1)))?;
     }
-    Ok(Parsed { graph, choices })
+    Ok(Parsed { graph, choices, softmax })
 }

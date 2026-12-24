@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Puts the layers together: network file, constants, patch list.
 
+use crate::check::{Region, Use};
 use crate::emit::{self, ADDRESS_WORD, Factors, GAP_WORD, Job, Piece, Role};
 use crate::few;
 use crate::graph::{Graph, Kind, Shape};
@@ -8,7 +9,7 @@ use crate::lower::{Lowered, Place, lower};
 use crate::plan::{self, Geometry, LayerPlan, Schedule};
 use crate::quant::{self, Means, Output};
 use crate::tensor::Form;
-use crate::{Error, Result, fail, up};
+use crate::{Error, Result, check, fail, up};
 
 const HEADER: u32 = 0x40;
 /// Tensors above this size are refused. Keeps the arithmetic in 32 bits.
@@ -61,6 +62,8 @@ pub struct Compiled {
     /// Layers in the file; the form for few channels has two for one operation.
     pub layers: u32,
     pub relocations: Vec<Relocation>,
+    /// What the block of each relocation may touch, from the shapes of the tensors.
+    pub regions: Vec<Region>,
     /// One for each layer that reads an input of the network. Input `i` has the number `1 + i`.
     pub input_patches: Vec<Patch>,
     pub output_patch: Patch,
@@ -574,16 +577,33 @@ pub fn compile_order(
         if !weights.is_empty() {
             data.resize(data.len().next_multiple_of(256), 0);
         }
-        data_at.push((data.len() as u32, (data.len() + bias.len()) as u32));
+        // Start and size, the bias without the filling after it.
+        let used = match (bias.len(), &j.plan.add) {
+            (0, _) => 0,
+            (_, Some(_)) => 128,
+            _ => j.shape.groups_out() * 128,
+        };
+        let at = data.len() as u32;
+        data_at.push([(at, used), (at + bias.len() as u32, weights.len() as u32)]);
         data.extend(bias);
         data.extend(weights);
     }
     data.resize(data.len().next_multiple_of(4096), 0);
 
+    let input_count = l.tensors.iter().filter(|t| matches!(t.place, Place::Input(_))).count();
+    let mut input_forms = vec![Form::Groups; input_count];
+    for (s, j) in l.steps.iter().zip(&jobs) {
+        if let (Place::Input(i), Schedule::Few) = (l.tensors[s.from[0]].place, j.plan.schedule) {
+            input_forms[i] = few::form(j)?;
+        }
+    }
+    let output_size = pieces[count - 1].1.room;
+
     // Chunk: section list, code, blocks, commands.
     let code_size = code.len() as u32 * 4;
     let blocks_at = 0x40 + code_size;
     let mut relocations = Vec::new();
+    let mut regions = Vec::new();
     let mut block_words = Vec::new();
     let mut command_words = Vec::new();
     let (mut n_blocks, mut n_commands) = (0, 0);
@@ -608,11 +628,33 @@ pub fn compile_order(
                     writes = Some((n, slice));
                     (Buffer::Intermediate, places[n] as u32 + slice)
                 }
-                (Role::Bias, _) => (Buffer::Constants, data_at[*step].0),
-                (Role::Weights, _) => (Buffer::Constants, data_at[*step].1),
+                (Role::Bias, _) => (Buffer::Constants, data_at[*step][0].0),
+                (Role::Weights, _) => (Buffer::Constants, data_at[*step][1].0),
             };
             let place = blocks_at + offset + ADDRESS_WORD as u32 * 4;
             relocations.push(Relocation { buffer, place, value, writes });
+            let (what, start, size) = match b.role {
+                // An add reads whole parts; there is room for them after the tensor.
+                Role::Input => match uses[i].0 {
+                    Some(n) if s.shape.kind == Kind::Add => (Use::Read, value, between[n].room as u32),
+                    Some(n) => (Use::Read, value, between[n].written as u32),
+                    None => {
+                        let (h, w, d) = l.tensors[s.from[0]].size;
+                        (Use::Read, 0, input_forms[s.from[0]].size(h, w, d) as u32)
+                    }
+                },
+                Role::Output => {
+                    let n = writes.map(|w| w.0);
+                    let (at, room) = n.map_or((0, output_size), |n| (places[n], between[n].room));
+                    (Use::Write { tensor: n }, at as u32, room as u32)
+                }
+                Role::Bias => (Use::Constant, data_at[*step][0].0, data_at[*step][0].1),
+                Role::Weights => (Use::Constant, data_at[*step][1].0, data_at[*step][1].1),
+            };
+            let second = (b.role == Role::Input && s.shape.kind == Kind::Add)
+                .then(|| s.from.iter().filter_map(|&t| number[t]).map(|n| places[n] as u32).max())
+                .flatten();
+            regions.push(Region { place, what, start, size, second });
             block_words.extend(&b.words);
         }
         n_blocks += piece.blocks.len() as u32;
@@ -696,18 +738,12 @@ pub fn compile_order(
     let [output_patch] = patches(&relocations, Buffer::Output, number)[..] else {
         fail!("the output must be written by one layer");
     };
-    let mut input_forms = vec![Form::Groups; inputs.len()];
-    for (s, j) in l.steps.iter().zip(&jobs) {
-        if let (Place::Input(i), Schedule::Few) = (l.tensors[s.from[0]].place, j.plan.schedule) {
-            input_forms[i] = few::form(j)?;
-        }
-    }
-    Ok(Compiled {
+    let c = Compiled {
         file: bytes(&header).chain(bytes(&chunk)).chain(table).collect(),
         chunk_size,
         constants: data,
         intermediate_size,
-        output_size: pieces[count - 1].1.room,
+        output_size,
         inputs: l.tensors[..inputs.len()].iter().map(|t| t.size).collect(),
         input_forms,
         output: l.tensors[l.steps[l.steps.len() - 1].to].size,
@@ -715,8 +751,11 @@ pub fn compile_order(
         input_patches,
         output_patch,
         relocations,
+        regions,
         plans: plans.to_vec(),
-    })
+    };
+    check::check(&c)?;
+    Ok(c)
 }
 
 /// Bytes the network buffer needs: twice the load size, which is the size in

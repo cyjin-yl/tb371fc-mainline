@@ -2,7 +2,7 @@
 //! The same graph in software, with integers.
 
 use crate::emit::Factors;
-use crate::graph::{Graph, Kind, Shape};
+use crate::graph::{Graph, Kind, Range, Shape};
 use crate::lower::{Lowered, lower};
 use crate::network::{add_weights, at_step, factors};
 use crate::plan::LayerPlan;
@@ -46,6 +46,17 @@ pub fn run_plans(
     inputs: &[Vec<u8>],
     rounding: Rounding,
 ) -> Result<Vec<u8>> {
+    Ok(run_layers(l, plans, inputs, rounding)?.pop().unwrap_or_default())
+}
+
+/// The same, with the result of every layer of the graph. It is empty where the plan
+/// keeps 16 bit values.
+pub fn run_layers(
+    l: &Lowered,
+    plans: &[LayerPlan],
+    inputs: &[Vec<u8>],
+    rounding: Rounding,
+) -> Result<Vec<Vec<u8>>> {
     // Tensors as `[y][x][channel]`; 16 bits hold every value there is.
     let mut data: Vec<Vec<u16>> = Vec::new();
     let mut bytes = vec![1; l.tensors.len()];
@@ -76,7 +87,26 @@ pub fn run_plans(
             to[first..first + o].copy_from_slice(from);
         }
     }
-    Ok(data.pop().unwrap_or_default().iter().map(|&x| x as u8).collect())
+    let mut layers: Vec<Vec<u8>> = Vec::new();
+    for s in &l.steps {
+        layers.resize(s.layer + 1, vec![]);
+        if bytes[s.to] == 1 {
+            layers[s.layer] = data[s.to].iter().map(|&x| x as u8).collect();
+        }
+    }
+    Ok(layers)
+}
+
+/// Softmax of the bytes of a tensor in each point, as real numbers.
+pub fn softmax(data: &[u8], channels: u32, range: Range, beta: f32) -> Result<Vec<f32>> {
+    let scale = f64::from(range.quant()?.scale) * f64::from(beta);
+    let point = |x: &[u8]| {
+        let most = x.iter().copied().max().unwrap_or(0);
+        let e: Vec<f64> = x.iter().map(|&v| (-f64::from(most - v) * scale).exp()).collect();
+        let sum: f64 = e.iter().sum();
+        e.into_iter().map(move |v| (v / sum) as f32).collect::<Vec<_>>()
+    };
+    Ok(data.chunks(channels as usize).flat_map(point).collect())
 }
 
 /// The result is 16 bit values.

@@ -157,6 +157,7 @@ pub fn bias(b: &Bias, input: Quant, weights: Quant) -> Result<Vec<i32>> {
     };
     match b {
         Bias::Real(v) => v.iter().map(|x| one(x / unit)).collect(),
+        Bias::Raw(v) => Ok(v.clone()),
         Bias::Scaled { values, range } => {
             let step = (f64::from(range.max) - f64::from(range.min)) / 4294967296.0 / unit;
             values.iter().map(|&v| one(f64::from(v) * step)).collect()

@@ -5,14 +5,19 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use npuc::reference::{Rounding, run_plans};
-use npuc::text::{Parsed, parse, plan_texts};
-use npuc::{Compiled, Error, Lowered, Result, compile_with, drm, fail};
+use npuc::reference::{Rounding, run_layers, run_plans};
+use npuc::text::{Parsed, Part, form_texts, parse, plan_texts};
+use npuc::{Compiled, Error, Lowered, Range, Result, compile_with, drm, fail};
 
 const USAGE: &str = "\
-npuc compile GRAPH OUT-DIR          write network, constants and patch list
-npuc reference GRAPH INPUT OUTPUT   run in software; several inputs: names with commas
-npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash
+npuc import MODEL.tflite OUT-DIR    write graph.txt and the weights of a quantised model
+npuc compile GRAPH OUT-DIR          write network, constants, patch list and bounds of all blocks;
+                                    a long network gives several files in part0, part1, ...
+npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
+                                    run in software; several inputs: names with commas;
+                                    with the result of each layer in LAYERS-DIR
+npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash; several
+                                    parts: hashes with commas
 npuc check GRAPH HASH               run on the NPU with test inputs, compare with software;
                                     fails if a byte differs by more than 1";
 
@@ -108,48 +113,111 @@ fn check(l: &Lowered, c: &Compiled, hash: &str) -> Result<()> {
     Ok(())
 }
 
+fn compile_part(part: &Parsed, out: &Path) -> Result<()> {
+    std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+    let (l, plans) = part.steps()?;
+    let c = compile_with(&l, &plans)?;
+    write(out.join("network.bin"), &c.file)?;
+    write(out.join("constants.bin"), &c.constants)?;
+    let mut text = format!(
+        "first_block_size {}\nlayers {}\nintermediate_size {}\noutput_size {}\n",
+        c.first_block_size(),
+        c.layers,
+        c.intermediate_size,
+        c.output_size
+    );
+    for r in &c.relocations {
+        text += &format!("{:?} place {:#x} value {:#x}\n", r.buffer, r.place, r.value);
+    }
+    write(out.join("patches.txt"), text.as_bytes())?;
+    let bounds = npuc::check::check(&c)?;
+    let lines: String = bounds.iter().map(|b| format!("{b}\n")).collect();
+    write(out.join("bounds.txt"), lines.as_bytes())?;
+    for p in plan_texts(&l, &c.plans) {
+        println!("plan={p}");
+    }
+    for f in form_texts(&l, &c.plans)? {
+        println!("form {f}");
+    }
+    println!("{} layers, {} blocks, all inside their tensors", c.layers, bounds.len());
+    println!("hash {:016x}", c.hash());
+    Ok(())
+}
+
+/// Write the real numbers of the softmax if there is one, else the bytes.
+fn finish(softmax: Option<(f32, u32, Range)>, output: &str, data: &[u8]) -> Result<()> {
+    let Some((beta, channels, range)) = softmax else { return write(output, data) };
+    let v = npuc::reference::softmax(data, channels, range, beta)?;
+    write(output, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+}
+
+/// Factor, channels and range for [`finish`].
+fn softmax(parsed: &Parsed) -> Result<Option<(f32, u32, Range)>> {
+    let Some(beta) = parsed.softmax else { return Ok(None) };
+    let Some(last) = npuc::lower::sizes(&parsed.graph)?.pop() else { return Ok(None) };
+    Ok(Some((beta, last.size.2, last.range)))
+}
+
+/// The parts of the network, each with its hash.
+fn with_hashes(parsed: Parsed, hashes: &str) -> Result<Vec<(Part, String)>> {
+    let parts = parsed.parts()?;
+    if hashes.split(',').count() != parts.len() {
+        fail!("the network has {} parts, each needs a hash", parts.len());
+    }
+    Ok(parts.into_iter().zip(hashes.split(',').map(String::from)).collect())
+}
+
 fn main_() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["compile", graph, out] => {
-            let parsed = load(graph)?;
-            let (l, plans) = parsed.steps()?;
-            let c = compile_with(&l, &plans)?;
+        ["import", model, out] => {
             let out = Path::new(out);
-            write(out.join("network.bin"), &c.file)?;
-            write(out.join("constants.bin"), &c.constants)?;
-            let mut text = format!(
-                "first_block_size {}\nlayers {}\nintermediate_size {}\noutput_size {}\n",
-                c.first_block_size(),
-                c.layers,
-                c.intermediate_size,
-                c.output_size
-            );
-            for r in &c.relocations {
-                text += &format!("{:?} place {:#x} value {:#x}\n", r.buffer, r.place, r.value);
+            std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+            npuc::tflite::import(&read(model)?)?.write(out)?;
+        }
+        ["compile", graph, out] => {
+            let parts = load(graph)?.parts()?;
+            let several = parts.len() > 1;
+            for (i, p) in parts.iter().enumerate() {
+                let mut dir = Path::new(out).to_path_buf();
+                if several {
+                    dir = dir.join(format!("part{i}"));
+                    println!("part {i}: from layer {}", p.first);
+                }
+                compile_part(&p.parsed, &dir)?;
             }
-            write(out.join("patches.txt"), text.as_bytes())?;
-            for p in plan_texts(&l, &c.plans) {
-                println!("plan={p}");
+        }
+        ["reference", graph, input, output, ref layers @ ..] if layers.len() < 2 => {
+            let parsed = load(graph)?;
+            let softmax = softmax(&parsed)?;
+            let mut data = read_all(input)?;
+            for p in parsed.parts()? {
+                let (l, plans) = p.parsed.steps()?;
+                let all = run_layers(&l, &plans, &data, Rounding::default())?;
+                if let [dir] = layers {
+                    for (i, x) in all.iter().enumerate() {
+                        write(Path::new(dir).join(format!("layer{}", p.first + i)), x)?;
+                    }
+                }
+                data = all.into_iter().next_back().into_iter().collect();
             }
-            println!("hash {:016x}", c.hash());
+            finish(softmax, output, &data[0])?;
         }
-        ["reference", graph, input, output] => {
+        ["run", graph, input, output, hashes] => {
             let parsed = load(graph)?;
-            let (l, plans) = parsed.steps()?;
-            write(output, &run_plans(&l, &plans, &read_all(input)?, Rounding::default())?)?;
+            let softmax = softmax(&parsed)?;
+            let mut data = read_all(input)?;
+            for (p, hash) in with_hashes(parsed, hashes)? {
+                data = vec![device(&p.parsed.compile()?, &hash)?.run(&data)?];
+            }
+            finish(softmax, output, &data[0])?;
         }
-        ["run", graph, input, output, hash] => {
-            let parsed = load(graph)?;
-            let (l, plans) = parsed.steps()?;
-            let c = compile_with(&l, &plans)?;
-            write(output, &device(&c, hash)?.run(&read_all(input)?)?)?;
-        }
-        ["check", graph, hash] => {
-            let parsed = load(graph)?;
-            let (l, plans) = parsed.steps()?;
-            check(&l, &compile_with(&l, &plans)?, hash)?;
+        ["check", graph, hashes] => {
+            for (p, hash) in with_hashes(load(graph)?, hashes)? {
+                let (l, plans) = p.parsed.steps()?;
+                check(&l, &compile_with(&l, &plans)?, &hash)?;
+            }
         }
         _ => fail!("{USAGE}"),
     }
