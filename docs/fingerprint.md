@@ -165,6 +165,30 @@ Done on this tablet on 2026-12-24. Unlocking on the lock screen and the login sc
 
 To switch it off: `sudo authselect disable-feature with-fingerprint`, remove the file, `sudo dconf update`.
 
+### The keyring, and when the password is needed
+
+The login keyring (`oo7-daemon` in Fedora 45) is encrypted with the login password. A finger gives a yes or no, not a password, so after a login by finger the keyring stays locked.
+
+A phone has the same limit and hides it: after a boot it always wants the PIN or password, and again after some time (72 hours in Android). [`settings/fingerprint/`](../settings/fingerprint/) does the same for GDM:
+
+| When | What works |
+|---|---|
+| First login after a boot | password only; it also opens the keyring |
+| Lock screen after that | finger or password; the keyring is still open |
+| 72 hours after the last password | password only, once |
+
+`sudo settings/fingerprint/install.sh` copies the two PAM files of the `gdm` package to `/etc/pam.d` and adds a step to each. `gdm-password` notes the time since boot in `/run`, `gdm-fingerprint` looks at it and otherwise answers "not available". `install.sh --remove` takes it back. After an update of `gdm` that changes its PAM files, run it again. `sudo` and other prompts are not covered by the 72 hours.
+
+Tested on the tablet on 2026-12-24 with stand-ins for the password and the finger: refused before the first password, accepted after it, refused after 72 hours and with a damaged note. **Not installed yet, and not tried with GDM itself.**
+
+**Could the secure world keep the key instead,** so that a finger alone opens the keyring? Studied on paper only:
+
+- The parts exist. `keymaster64` can bind a key to a fingerprint, and `goodixfp` can sign the proof that a finger matched. For that it needs the signing key from `keymaster64` (command 109), which our driver refuses today.
+- It would need a clean-room driver for `keymaster64`, a `keymaster64` that accepts this system with an unlocked boot loader, and a user service that hands the key to the keyring. Whether it writes to RPMB on the way is unknown, and RPMB must not be written in a test.
+- The gain is small. Only the first login after a boot would change, and there a password is safer: a finger can be pressed on the reader while its owner sleeps.
+
+So the rule above comes first. A keyring with an empty password is no alternative: everything in it could be read from the SD card.
+
 ### The program loses memory
 
 | Seen | Cause |
@@ -183,6 +207,6 @@ No, as far as we can see. The stock library keeps its files below `/data`, which
 
 ## Open questions
 
-- Unlocking the login keyring needs the password, so after a fingerprint login the keyring stays locked until the password is typed once.
+- A key in the secure world that a finger releases: see [the keyring](#the-keyring-and-when-the-password-is-needed).
 
 `goodixfp` and the vendor libraries stay on the tablet and are never committed.
