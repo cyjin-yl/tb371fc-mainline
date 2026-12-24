@@ -1,0 +1,555 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:39:29 +0000
+Subject: [PATCH] misc: add the fingerprint reader of the Lenovo TB371FC
+
+The data bus of the sensor belongs to the secure world, where the vendor's
+signed program goodixfp reads the sensor and compares fingers. Linux has
+the supply, the reset line and the interrupt.
+
+The driver powers the sensor and starts the program when /dev/tb371fc-fp
+is opened, passes requests to it, reports the interrupt, and stops both
+when the file is closed, so nothing runs while nobody waits for a finger.
+
+It offers no services to the program. Requests for storage are refused and
+their number is reported, so the program can write nothing, also not to
+RPMB, until that is decided on purpose.
+
+The node is for root only: whoever has it can delete fingerprints.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/misc/Kconfig            |  14 +
+ drivers/misc/Makefile           |   1 +
+ drivers/misc/tb371fc-fp.c       | 439 ++++++++++++++++++++++++++++++++
+ include/uapi/linux/tb371fc-fp.h |  40 +++
+ 4 files changed, 494 insertions(+)
+ create mode 100644 drivers/misc/tb371fc-fp.c
+ create mode 100644 include/uapi/linux/tb371fc-fp.h
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 7364931da..834487997 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -568,6 +568,20 @@ config MCHP_LAN966X_PCI
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config TB371FC_FP
++	tristate "Fingerprint reader of the Lenovo TB371FC"
++	depends on QCOM_QSEECOM
++	depends on GPIOLIB && REGULATOR
++	select QCOM_TZMEM
++	help
++	  Power, reset and interrupt of the Goodix fingerprint sensor, and the
++	  channel to the signed program in the secure world that reads it.
++	  The program is needed as firmware: lenovo/tb371fc/goodixfp.mdt and
++	  its segments.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called tb371fc-fp.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index e8d8d5d88..88af29f23 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,3 +71,4 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++obj-$(CONFIG_TB371FC_FP)	+= tb371fc-fp.o
+diff --git a/drivers/misc/tb371fc-fp.c b/drivers/misc/tb371fc-fp.c
+new file mode 100644
+index 000000000..8b7a052cc
+--- /dev/null
++++ b/drivers/misc/tb371fc-fp.c
+@@ -0,0 +1,439 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Fingerprint reader of the Lenovo TB371FC
++ *
++ * The data bus of the sensor belongs to the secure world. A signed program
++ * there reads the sensor and compares fingers; Linux never sees an image.
++ * This driver owns what Linux has: the supply, the reset line, the interrupt,
++ * and the only channel to the program.
++ */
++#include <linux/cleanup.h>
++#include <linux/delay.h>
++#include <linux/elf.h>
++#include <linux/firmware.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <linux/firmware/qcom/qcom_tzmem.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/miscdevice.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/poll.h>
++#include <linux/regulator/consumer.h>
++#include <linux/sizes.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++#include <uapi/linux/tb371fc-fp.h>
++
++#define FP_APP_NAME	"goodixfp"
++#define FP_FW_PATH	"lenovo/tb371fc/" FP_APP_NAME
++#define FP_MAX_SEGMENTS	32
++#define FP_MAX_REFUSALS	64
++
++struct tb371fc_fp {
++	struct device *dev;
++	struct miscdevice misc;
++	struct regulator *vdd;
++	struct gpio_desc *reset;
++	int irq;
++
++	struct mutex lock;	/* the program and its message buffers */
++	bool in_use;
++	u32 app_id;
++	struct qcom_tzmem_pool *pool;
++	void *req;
++	void *rsp;
++
++	wait_queue_head_t wait;
++	atomic_t events;
++};
++
++/*
++ * The program can ask for a service of Linux in the middle of a call, for
++ * example storage. There is none: refuse, so that nothing can be written
++ * behind the user's back, and remember the first one.
++ */
++static int tb371fc_fp_finish(struct tb371fc_fp *fp, struct qcom_scm_qseecom_resp *res,
++			     u32 *listener)
++{
++	int i, ret;
++
++	*listener = 0;
++	for (i = 0; res->result == QSEECOM_RESULT_INCOMPLETE; i++) {
++		if (!*listener)
++			*listener = res->data;
++		if (i == FP_MAX_REFUSALS)
++			dev_warn(fp->dev, "program keeps asking for service %#llx\n", res->data);
++		ret = qcom_scm_qseecom_listener_respond(res->data, QSEECOM_RESULT_FAILURE, res);
++		if (ret)
++			return ret;
++		cond_resched();
++	}
++
++	return res->result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
++}
++
++static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
++{
++	const struct firmware *fw[FP_MAX_SEGMENTS + 1] = {};
++	struct qcom_tzmem_pool_config config = { .policy = QCOM_TZMEM_POLICY_STATIC };
++	struct qcom_scm_qseecom_resp res = {};
++	struct qcom_tzmem_pool *pool;
++	size_t size = 0, at = 0;
++	unsigned int i, n = 0;
++	char name[48];
++	u32 listener;
++	void *image;
++	int ret;
++
++	/* left over if an earlier stop failed */
++	if (!qcom_scm_qseecom_app_get_id(FP_APP_NAME, &fp->app_id))
++		return 0;
++
++	ret = request_firmware(&fw[0], FP_FW_PATH ".mdt", fp->dev);
++	if (ret)
++		return ret;
++
++	ret = -EINVAL;
++	if (fw[0]->size >= sizeof(struct elf64_hdr) && !memcmp(fw[0]->data, ELFMAG, SELFMAG) &&
++	    fw[0]->data[EI_CLASS] == ELFCLASS64)
++		n = ((const struct elf64_hdr *)fw[0]->data)->e_phnum;
++	if (!n || n > FP_MAX_SEGMENTS) {
++		dev_err(fp->dev, "%s.mdt is not a program\n", FP_FW_PATH);
++		goto out;
++	}
++
++	size = fw[0]->size;
++	for (i = 0; i < n; i++) {
++		snprintf(name, sizeof(name), FP_FW_PATH ".b%02u", i);
++		ret = request_firmware(&fw[i + 1], name, fp->dev);
++		if (ret)
++			goto out;
++		size += fw[i + 1]->size;
++	}
++
++	/*
++	 * The secure world wants to reach beyond the end of the image. If the
++	 * memory shared with it ends there, it refuses the image.
++	 */
++	config.initial_size = ALIGN(size, SZ_2M) + SZ_2M;
++	pool = qcom_tzmem_pool_new(&config);
++	if (IS_ERR(pool)) {
++		ret = PTR_ERR(pool);
++		goto out;
++	}
++
++	image = qcom_tzmem_alloc(pool, size, GFP_KERNEL);
++	if (!image) {
++		ret = -ENOMEM;
++		goto out_pool;
++	}
++	for (i = 0; i <= n; i++) {
++		memcpy(image + at, fw[i]->data, fw[i]->size);
++		at += fw[i]->size;
++	}
++
++	ret = qcom_scm_qseecom_app_start(qcom_tzmem_to_phys(image), fw[0]->size, size, &res);
++	if (!ret)
++		ret = tb371fc_fp_finish(fp, &res, &listener);
++	if (ret)
++		dev_err(fp->dev, "secure world refused the program: %d, code %lld\n", ret,
++			(s64)res.result);
++	else
++		fp->app_id = res.data;
++
++	qcom_tzmem_free(image);
++out_pool:
++	qcom_tzmem_pool_free(pool);
++out:
++	for (i = 0; i < ARRAY_SIZE(fw); i++)
++		release_firmware(fw[i]);
++	return ret;
++}
++
++static void tb371fc_fp_stop_app(struct tb371fc_fp *fp)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	u32 listener;
++	int ret;
++
++	ret = qcom_scm_qseecom_app_shutdown(fp->app_id, &res);
++	if (!ret)
++		ret = tb371fc_fp_finish(fp, &res, &listener);
++	if (ret)
++		dev_err(fp->dev, "failed to stop the program: %d\n", ret);
++}
++
++static int tb371fc_fp_alloc_buffers(struct tb371fc_fp *fp)
++{
++	struct qcom_tzmem_pool_config config = {
++		.policy = QCOM_TZMEM_POLICY_STATIC,
++		.initial_size = 2 * TB371FC_FP_MAX_MSG,
++	};
++
++	fp->pool = qcom_tzmem_pool_new(&config);
++	if (IS_ERR(fp->pool))
++		return PTR_ERR(fp->pool);
++
++	fp->req = qcom_tzmem_alloc(fp->pool, TB371FC_FP_MAX_MSG, GFP_KERNEL);
++	if (!fp->req)
++		goto err_pool;
++	fp->rsp = qcom_tzmem_alloc(fp->pool, TB371FC_FP_MAX_MSG, GFP_KERNEL);
++	if (!fp->rsp)
++		goto err_req;
++	return 0;
++
++err_req:
++	qcom_tzmem_free(fp->req);
++err_pool:
++	qcom_tzmem_pool_free(fp->pool);
++	return -ENOMEM;
++}
++
++static void tb371fc_fp_free_buffers(struct tb371fc_fp *fp)
++{
++	/* requests hold tokens and encrypted templates */
++	memzero_explicit(fp->req, TB371FC_FP_MAX_MSG);
++	memzero_explicit(fp->rsp, TB371FC_FP_MAX_MSG);
++	qcom_tzmem_free(fp->req);
++	qcom_tzmem_free(fp->rsp);
++	qcom_tzmem_pool_free(fp->pool);
++}
++
++static void tb371fc_fp_reset(struct tb371fc_fp *fp)
++{
++	gpiod_set_value_cansleep(fp->reset, 1);
++	usleep_range(5000, 6000);
++	gpiod_set_value_cansleep(fp->reset, 0);
++	usleep_range(5000, 6000);
++}
++
++static irqreturn_t tb371fc_fp_irq(int irq, void *data)
++{
++	struct tb371fc_fp *fp = data;
++
++	atomic_inc(&fp->events);
++	wake_up_interruptible(&fp->wait);
++	return IRQ_HANDLED;
++}
++
++static struct tb371fc_fp *to_fp(struct file *file)
++{
++	return container_of(file->private_data, struct tb371fc_fp, misc);
++}
++
++static int tb371fc_fp_open(struct inode *inode, struct file *file)
++{
++	struct tb371fc_fp *fp = to_fp(file);
++	int ret;
++
++	guard(mutex)(&fp->lock);
++
++	if (fp->in_use)
++		return -EBUSY;
++
++	ret = tb371fc_fp_alloc_buffers(fp);
++	if (ret)
++		return ret;
++
++	ret = regulator_enable(fp->vdd);
++	if (ret)
++		goto err_buffers;
++	usleep_range(10000, 11000);
++
++	ret = tb371fc_fp_start_app(fp);
++	if (ret)
++		goto err_vdd;
++
++	atomic_set(&fp->events, 0);
++	enable_irq(fp->irq);
++	tb371fc_fp_reset(fp);
++	fp->in_use = true;
++	return stream_open(inode, file);
++
++err_vdd:
++	regulator_disable(fp->vdd);
++err_buffers:
++	tb371fc_fp_free_buffers(fp);
++	return ret;
++}
++
++static int tb371fc_fp_release(struct inode *inode, struct file *file)
++{
++	struct tb371fc_fp *fp = to_fp(file);
++
++	guard(mutex)(&fp->lock);
++
++	disable_irq(fp->irq);
++	tb371fc_fp_stop_app(fp);
++	gpiod_set_value_cansleep(fp->reset, 1);
++	regulator_disable(fp->vdd);
++	tb371fc_fp_free_buffers(fp);
++	fp->in_use = false;
++	return 0;
++}
++
++static int tb371fc_fp_xfer(struct tb371fc_fp *fp, struct tb371fc_fp_xfer *xfer)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	int ret;
++
++	if (xfer->reserved || !xfer->req_len || xfer->req_len > TB371FC_FP_MAX_MSG ||
++	    !xfer->rsp_len || xfer->rsp_len > TB371FC_FP_MAX_MSG)
++		return -EINVAL;
++
++	if (copy_from_user(fp->req, u64_to_user_ptr(xfer->req), xfer->req_len))
++		return -EFAULT;
++	memset(fp->rsp, 0, xfer->rsp_len);
++
++	ret = qcom_scm_qseecom_app_request(fp->app_id, qcom_tzmem_to_phys(fp->req), xfer->req_len,
++					   qcom_tzmem_to_phys(fp->rsp), xfer->rsp_len,
++					   0, 0, &res);
++	if (ret)
++		return ret;
++	ret = tb371fc_fp_finish(fp, &res, &xfer->listener);
++	if (ret)
++		return ret;
++
++	if (copy_to_user(u64_to_user_ptr(xfer->rsp), fp->rsp, xfer->rsp_len))
++		return -EFAULT;
++	return 0;
++}
++
++static long tb371fc_fp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct tb371fc_fp *fp = to_fp(file);
++	void __user *argp = (void __user *)arg;
++	struct tb371fc_fp_xfer xfer;
++	int ret;
++
++	guard(mutex)(&fp->lock);
++
++	switch (cmd) {
++	case TB371FC_FP_RESET:
++		tb371fc_fp_reset(fp);
++		return 0;
++	case TB371FC_FP_XFER:
++		if (copy_from_user(&xfer, argp, sizeof(xfer)))
++			return -EFAULT;
++		xfer.listener = 0;
++		ret = tb371fc_fp_xfer(fp, &xfer);
++		/* the refused service explains a failure too */
++		if (copy_to_user(argp, &xfer, sizeof(xfer)))
++			return -EFAULT;
++		return ret;
++	default:
++		return -ENOTTY;
++	}
++}
++
++static ssize_t tb371fc_fp_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
++{
++	struct tb371fc_fp *fp = to_fp(file);
++	u32 events;
++	int ret;
++
++	if (count < sizeof(events))
++		return -EINVAL;
++
++	while (!(events = atomic_xchg(&fp->events, 0))) {
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(fp->wait, atomic_read(&fp->events));
++		if (ret)
++			return ret;
++	}
++
++	return copy_to_user(buf, &events, sizeof(events)) ? -EFAULT : sizeof(events);
++}
++
++static __poll_t tb371fc_fp_poll(struct file *file, poll_table *wait)
++{
++	struct tb371fc_fp *fp = to_fp(file);
++
++	poll_wait(file, &fp->wait, wait);
++	return atomic_read(&fp->events) ? EPOLLIN | EPOLLRDNORM : 0;
++}
++
++static const struct file_operations tb371fc_fp_fops = {
++	.owner		= THIS_MODULE,
++	.open		= tb371fc_fp_open,
++	.release	= tb371fc_fp_release,
++	.unlocked_ioctl	= tb371fc_fp_ioctl,
++	.compat_ioctl	= compat_ptr_ioctl,
++	.read		= tb371fc_fp_read,
++	.poll		= tb371fc_fp_poll,
++};
++
++static void tb371fc_fp_deregister(void *data)
++{
++	misc_deregister(data);
++}
++
++static int tb371fc_fp_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct tb371fc_fp *fp;
++	int ret;
++
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++
++	fp = devm_kzalloc(dev, sizeof(*fp), GFP_KERNEL);
++	if (!fp)
++		return -ENOMEM;
++	fp->dev = dev;
++	init_waitqueue_head(&fp->wait);
++	ret = devm_mutex_init(dev, &fp->lock);
++	if (ret)
++		return ret;
++
++	fp->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(fp->vdd))
++		return dev_err_probe(dev, PTR_ERR(fp->vdd), "no supply\n");
++
++	fp->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(fp->reset))
++		return dev_err_probe(dev, PTR_ERR(fp->reset), "no reset GPIO\n");
++
++	fp->irq = platform_get_irq(pdev, 0);
++	if (fp->irq < 0)
++		return fp->irq;
++	ret = devm_request_irq(dev, fp->irq, tb371fc_fp_irq, IRQF_NO_AUTOEN, "tb371fc-fp", fp);
++	if (ret)
++		return dev_err_probe(dev, ret, "no interrupt\n");
++
++	fp->misc.minor = MISC_DYNAMIC_MINOR;
++	fp->misc.name = "tb371fc-fp";
++	fp->misc.fops = &tb371fc_fp_fops;
++	fp->misc.parent = dev;
++	fp->misc.mode = 0600;
++	ret = misc_register(&fp->misc);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(dev, tb371fc_fp_deregister, &fp->misc);
++}
++
++static const struct of_device_id tb371fc_fp_of_match[] = {
++	{ .compatible = "lenovo,tb371fc-fingerprint" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, tb371fc_fp_of_match);
++
++static struct platform_driver tb371fc_fp_driver = {
++	.driver = {
++		.name = "tb371fc-fp",
++		.of_match_table = tb371fc_fp_of_match,
++		/* an open file would outlive the device */
++		.suppress_bind_attrs = true,
++	},
++	.probe = tb371fc_fp_probe,
++};
++module_platform_driver(tb371fc_fp_driver);
++
++MODULE_DESCRIPTION("Fingerprint reader of the Lenovo TB371FC");
++MODULE_LICENSE("GPL");
+diff --git a/include/uapi/linux/tb371fc-fp.h b/include/uapi/linux/tb371fc-fp.h
+new file mode 100644
+index 000000000..e8ed2e601
+--- /dev/null
++++ b/include/uapi/linux/tb371fc-fp.h
+@@ -0,0 +1,40 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * Fingerprint reader of the Lenovo TB371FC: /dev/tb371fc-fp
++ *
++ * The device can be open once. open() powers the sensor and starts its
++ * secure-world program, the last close() stops both. poll() reports EPOLLIN
++ * when the sensor has raised its interrupt; read() returns the number of
++ * interrupts since the last read() as a __u32.
++ */
++#ifndef _UAPI_TB371FC_FP_H
++#define _UAPI_TB371FC_FP_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define TB371FC_FP_MAX_MSG	(1024 * 1024)
++
++/**
++ * struct tb371fc_fp_xfer - one request to the secure-world program
++ * @req:      address of the request
++ * @rsp:      address of the buffer for the answer
++ * @req_len:  length of the request, 1 to TB371FC_FP_MAX_MSG
++ * @rsp_len:  length of the buffer, 1 to TB371FC_FP_MAX_MSG
++ * @listener: out: ID of the first service that the program asked for and did
++ *            not get, or 0. The answer may be incomplete then.
++ * @reserved: must be 0
++ */
++struct tb371fc_fp_xfer {
++	__u64 req;
++	__u64 rsp;
++	__u32 req_len;
++	__u32 rsp_len;
++	__u32 listener;
++	__u32 reserved;
++};
++
++#define TB371FC_FP_RESET	_IO('F', 0x70)
++#define TB371FC_FP_XFER		_IOWR('F', 0x71, struct tb371fc_fp_xfer)
++
++#endif
