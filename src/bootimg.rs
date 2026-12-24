@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Android boot images (`boot.img`, `recovery.img`, header v0 to v4) and the
 //! arm64 kernels inside them, so any recovery image dropped on the card can be
 //! started with kexec, the way Ventoy starts any ISO.

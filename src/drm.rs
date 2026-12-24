@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A KMS output for the menu once the msm display driver is up: a dumb
 //! buffer scanned out on the connected connector's CRTC.
 //!

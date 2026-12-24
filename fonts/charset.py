@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Print every CJK character the menu can show: the sources' string literals,
 plus a reserve for entry titles. The Source Han subset is cut from this list
 (fonts/README.md)."""

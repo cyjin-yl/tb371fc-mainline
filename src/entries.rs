@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Boot entries: the built-ins plus one `entries/*.conf` file per custom entry
 //! on the card. The format is a subset of the Boot Loader Spec type #1 (the
 //! files Fedora keeps in /boot/loader/entries), with three keys of our own.

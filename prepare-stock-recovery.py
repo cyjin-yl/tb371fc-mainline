@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Prepare the stock recovery for bundling into the recovery_a image.
 
 usage: prepare-stock-recovery.py RECOVERY_IMG ANDROID_FDT OUTDIR

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! kexec into another arm64 kernel with a device tree of our choosing.
 //!
 //! `kexec_file_load` reuses the running kernel's own device tree on arm64,

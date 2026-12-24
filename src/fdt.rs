@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Just enough flattened-device-tree handling for kexec: read a property,
 //! set the properties of a top-level node (`/chosen`, `/memory`), and list the
 //! physical ranges the target tree reserves.

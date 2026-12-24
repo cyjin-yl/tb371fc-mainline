@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Static aarch64 binary for the initramfs (no libc there besides busybox).
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"

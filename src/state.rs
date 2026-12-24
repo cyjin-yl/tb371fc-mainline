@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Menu settings, kept on the tablet itself rather than on the card. A card is
 //! a cartridge: swapping it swaps the systems on offer, never the machine's
 //! preferences.

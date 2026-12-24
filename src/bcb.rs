@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The recovery request in Android's `misc` partition.
 //!
 //! "Restart to recovery" from Android or fastboot stores the command

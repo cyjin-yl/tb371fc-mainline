@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! tb-bootmenu: the TB371FC pre-boot menu, run by the recovery_a initramfs.
 //!
 //! ```text

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The menu screens as SVG documents, rendered with resvg.
 //!
 //! Design rules (the owner's "native feel, kill AI slop"):
