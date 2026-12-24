@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Only for kernels before patch 0079, whose touch driver reports portrait axes. Newer ones
+# turn the axes themselves. Delete this file, and 61-tb371fc-pen.hwdb, once no image without
+# that patch is left to go back to.
+ACTION=="add|change", KERNEL=="event*", ATTRS{name}=="NVTCapacitive*", TEST!="/sys/firmware/devicetree/base/soc@0/geniqup@8c0000/spi@880000/touchscreen@0/touchscreen-swapped-x-y", ENV{LIBINPUT_CALIBRATION_MATRIX}="0 1 0 -1 0 1"

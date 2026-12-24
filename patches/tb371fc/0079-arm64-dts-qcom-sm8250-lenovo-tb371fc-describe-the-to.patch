@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 15:05:02 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: describe the touch
+ axes
+
+Screen X is the controller's Y, and screen Y is its X from the other end.
+The size is that of the panel's picture.
+
+The calibration matrix that this replaces also scaled by about 2 %. That
+is no property of the sensor: the stock driver reports 0 to 18400 and 0 to
+29440, ten steps per pixel of the 1840x2944 panel, and Android uses them
+without a scale. The numbers came from a few taps in weston-calibrator,
+so they contain the error of a finger, and they kept touches from
+reaching the top 1.5 % of the screen.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 5b1589f8c..12a4ece9a 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1027,6 +1027,15 @@ touchscreen: touchscreen@0 {
+ 		novatek,tianma-firmware-name =
+ 			"lenovo/tb371fc/novatek_ts_tm_fw_6.bin";
+ 		panel = <&display_panel>;
++
++		/*
++		 * The controller counts in portrait, the panel is landscape:
++		 * its X runs up the screen, its Y to the right.
++		 */
++		touchscreen-inverted-x;
++		touchscreen-swapped-x-y;
++		touchscreen-x-mm = <171>;
++		touchscreen-y-mm = <274>;
+ 	};
+ };
+ 
