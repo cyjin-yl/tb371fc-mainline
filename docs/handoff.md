@@ -66,17 +66,31 @@ On 2026-12-24 every driver and the device tree were compared with the stock sour
 
 ## User-space helpers and what should replace them
 
+The user's rule (2026-12-24): follow Linux best practice and GNOME's own behaviour, add no helper of our own where a standard one exists.
+
+**Replaced on the tablet on 2026-12-24.** The old files are in `~/tb-update/retired-stubs/`.
+
+| Was | Now |
+|---|---|
+| `tb-zram` | Fedora's `zram-generator-defaults`. Our own `dnf.conf` had excluded it |
+| `tb-wdtd` (own watchdog feeder) | `RuntimeWatchdogSec=30s` in `/etc/systemd/system.conf.d/50-watchdog.conf`: systemd feeds the hardware watchdog. The old feeder runs until the next restart. It also noticed a frozen user space; systemd notices only its own |
+| `70-tb371fc-npu.rules` | systemd's own rule for `accel` devices |
+| `tb-powerkey`, `tb-bt-address`, `tb-bootreport`, `tb-netlog`, `tb-debug-*` | gone |
+
+**Still ours**
+
 | Helper | Verdict |
 |---|---|
-| `tb-bt-address` | Dead: the boot image puts the address into the device tree. Removed on 2026-12-24 |
-| `tb-powerkey` | Not running; from 6.12. To be removed |
-| `tb-cover`, `tb-cover-screen` | Move into a kernel driver that talks to the sensor DSP over QRTR and reports `SW_LID`; logind and GNOME then do the rest |
-| Touch calibration matrix (udev) | Belongs in the touch driver or the device tree |
-| `tb-zram` | Replace by Fedora's `zram-generator` |
+| `tb-cover`, `tb-cover-screen` | Being moved into a kernel driver that talks to the sensor DSP over QRTR and reports `SW_LID`; logind and GNOME then do the rest |
+| Touch calibration matrix (udev) | Being moved into the touch driver and the device tree |
+| `hexagonrpcd` in `/usr/local` | To become a package, as `libfprint` is |
 | `tb-rtc-offset` | The kernel can do it with an nvmem cell, but that writes to the PMIC's memory; stays until a safe cell is known |
 | `70-tb371fc-dma-heap.rules` | Needed: libcamera's own rule gives the `video` group, not the logged-in user |
-| `hexagonrpcd`, `iio-sensor-proxy` | Stay: this is the standard way for sensors behind a Qualcomm DSP |
-| `tb-wdtd`, `tb-netlog`, `tb-bootreport`, `tb-debug-*` | From the hang tests; see below |
+| `72-tb371fc-haptics.rules` | Needed: feedbackd takes only devices that a rule names. Send it upstream |
+| `uclamp` drop-ins in `settings/pacing` | systemd has no setting for uclamp, so they write to the cgroup |
+| `tb-boot-next` | Our boot menu's own function, nothing standard fits a `recovery` image |
+
+**Kernel options that Fedora expects** were off in our configuration, and `journalctl` complained about Landlock. Branch `claude/fedora-config-1798124100` switches on Landlock, Yama, MGLRU, `fq_codel`, dm-crypt, EFI and the usual hardening. SELinux stays off for now: it needs every file on the card labelled first.
 
 ## Questions that came up
 
