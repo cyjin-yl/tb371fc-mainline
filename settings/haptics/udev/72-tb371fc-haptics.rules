@@ -1,0 +1,2 @@
+# Vibration motor of the TB371FC: let feedbackd and the logged-in user drive it
+ACTION!="remove", SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT}=="1", ATTRS{name}=="PM8150B haptics", TAG+="uaccess", ENV{FEEDBACKD_TYPE}="vibra"

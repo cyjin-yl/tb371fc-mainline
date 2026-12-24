@@ -1,12 +1,13 @@
 # Handoff: current state
 
-State of 2026-12-24, 16:30. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
+State of 2026-12-24, 17:00. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
 
 ## On the tablet
 
-- Image **`audit2`** in `recovery_a` (sha256 `31cd9492…8323f68c`): v7.3.10 with every patch up to 0072. Flashed and booted on 2026-12-24.
-- Rollback: `~/tb-update/recovery_a-before-tb371fc-audit2.img` on the tablet (that is `audit1`: the same without a working lens and temperature zones), then `...-audit1.img` (`fp1`).
-- After the boot: no failed unit, not tainted, five kernel lines at warning level or above, both cameras listed, sensor client, cover service and screen service running.
+- Image **`hap2`** in `recovery_a` (sha256 `f1e0beb0…49d8088a`): v7.3.10 with every patch up to 0076, the last one in its first version. Flashed and booted on 2026-12-24.
+- Rollback: `~/tb-update/recovery_a-before-tb371fc-hap2.img` on the tablet (that is `audit2`: the same without vibration and without file services for the fingerprint program).
+- The fingerprint tests use a newer `tb371fc-fp` module (patch 0076 as it is in `patches/`), loaded by hand. The next image brings it.
+- After the boot: no failed unit, not tainted, five kernel lines at warning level or above.
 - **The memory-load hang is solved** since v7.3.10 ([the cause](hang-testing.md#the-cause)). No work is open on it. If a freeze ever comes back, first check that the DTB comes from the same build as the kernel.
 
 ## What works, and how it is known
@@ -19,13 +20,14 @@ State of 2026-12-24, 16:30. Read this first when you take over. How each point w
 | Cameras | Both stream, colours right (user). The focus motor of the rear camera moves since `audit2`; autofocus was not tried |
 | Speakers | Worked on earlier images; on `quiet1` only the devices were checked |
 | Microphone | As stock since `audit2`: two microphones, stock gains. Not listened to yet: [microphone](#microphone) |
+| Vibration | Driver since `hap2`; feedbackd drives it with the right pattern, seen at the supply switch ([haptics.md](haptics.md)) |
 | Wi-Fi, Bluetooth, SD card, UFS, 3 A charging, suspend | Work |
 | NPU | Runs networks; the open compiler's 10 test networks give the reference bytes ([npu.md](npu.md)) |
 | Sensors | Values arrive; the cover works as a lid switch; with the keyboard off the picture turns (user, `mode1`), without an animation ([sensors.md](sensors.md)) |
 
 ## Open, in this order
 
-1. **Fingerprint reader.** The sensor answers, and requests to enrol and to authenticate are accepted. Next: a finger. Protocol and plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** A finger was captured completely (20 samples), and the program can keep files in Linux now. Next: enrol once more and recognise it. Protocol and plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.

@@ -80,12 +80,13 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 | Cameras | Both work, colours right |
 | Charging, suspend | 3 A; suspend works with the root on the SD card |
 | Sensors | Motion, light (automatic brightness), compass; the cover as a lid switch; rotation with the keyboard off. Waking still to be tested |
+| Vibration | `qcom-pm8150b-haptics`, new driver with the standard force feedback interface; `feedbackd` for applications: [haptics](docs/haptics.md) |
 | NPU | Runs networks from the stock compiler and from [our open one](npu/compiler/) with the expected bytes |
 | Boot menu | Lit, volume and power keys; no touch yet |
 | Stability | The memory-load freeze of 7.3.4 to 7.3.9 is gone; five kernel warnings per boot |
 | Pen charging | Driver runs; needs a recheck on the current image |
 | USB 3, USB host, DisplayPort | Enabled. USB 3 links at high speed only; the other two are untested |
-| Fingerprint reader | Not usable yet. The kernel driver powers the sensor and runs its secure program; the messages to that program are next: [state and plan](docs/fingerprint.md) |
+| Fingerprint reader | Not usable for login yet. The sensor captures a finger completely, and the secure program can keep its files; recognition and `fprintd` are next: [state and plan](docs/fingerprint.md) |
 
 ## Licence
 

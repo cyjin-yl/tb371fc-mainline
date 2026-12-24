@@ -33,7 +33,7 @@ From this it follows, but is not shown: the sensor's data bus belongs to the sec
 
 Patches 0062 to 0064, `drivers/misc/tb371fc-fp.c`, interface in `include/uapi/linux/tb371fc-fp.h`.
 
-- **Opening `/dev/tb371fc-fp`** (root only, one user at a time) switches the supply on, starts `goodixfp` and releases the reset. Closing it stops all of that. So nothing runs and no memory is held while nobody waits for a finger.
+- **Opening `/dev/tb371fc-fp`** (root only, one user at a time) switches the supply on and releases the reset. Closing it switches the sensor off. The program is loaded once, when the driver starts, and stays loaded; it holds about 3 MB of Linux's memory.
 - **`poll()` and `read()`** report the sensor's interrupts, an ioctl resets the sensor, another passes one request to the program and returns its answer.
 - **Services that the program asks for:** since patch 0076 user space can answer the two file services, 10 and 0x7000. The driver passes the question on and continues the request with the answer. All others are refused, and the number of the first one is returned. **RPMB (0x2000) is never offered.**
 - **Firmware:** `goodixfp.mdt` and `goodixfp.b00` to `.b07` from the directory `image` of the tablet's modem partition, in `/usr/lib/firmware/lenovo/tb371fc/`.
@@ -70,15 +70,28 @@ Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`f
 
 **The sensor captured a whole finger on Fedora** (2026-12-24, image `audit2`): 20 samples, without a signed token. On the last one the program answered 1035, `GF_ERROR_WRITE_SECURE_OBJECT_FAILED`: it wants to keep the template in a file, and there was no file service.
 
-The secure world does not even ask for a service that nobody has registered, so the driver reported none. With the services registered it asks:
+The secure world does not even ask for a service that nobody has registered, so the driver reported none. With the services registered it asks for files, and [`files.h`](../fingerprint/trace/files.h) answers. With that the program reads back what it stored in the session before (shown for factory data, calibration and module information).
 
-| Service | Question | Meaning (our reading) |
-|---|---|---|
-| 10 | word 0: 0x202, path in 256 bytes at 4 | is there such a file |
-| 10 | word 0: 0, path, word 0x104: 0x242 | open; the number is Linux's O_RDWR, O_CREAT and O_TRUNC |
-| 0x7000 | word 0: 1, path, length at 0x108, contents from 0x110 | write a whole file |
+Question: word 0 is the command, then 256 bytes of path, offset at 0x104, length at 0x108, contents at 0x110.
 
-The files are `/data/vendor_de/0/fpdata/*.so`: factory data, calibration, templates. The contents are 0x34 bytes longer than a length in their first word and look random, so we take them for sealed by the program. The layout of the answers is not known yet.
+| Service | Command | Meaning | Answer |
+|---|---|---|---|
+| 10 | 0x202 | open; Linux's open flags at 0x104 | command, number or -1 |
+| 10 | 0x209 | close | command, 0 |
+| 10 | 0x21c | after a failed open: error number, we think | command, 2 |
+| 0x7000 | 0 | read | command, 0 or -1, count, contents |
+| 0x7000 | 1 | write a whole file | command, 0, count |
+| 0x7000 | 2 | remove | command, 0 |
+
+- **How the answer to "read" was found:** the program first reads the 4 bytes with the inner length, then the whole file, which is 0x34 bytes longer. So a second question shows that an answer was understood. We filled the buffer with the length everywhere and tried what comes before it.
+- **Files:** `/data/vendor_de/0/fpdata/*.so`: factory data, calibration, `finger_0_N.so` for the fingers. The contents look random, so we take them for sealed by the program. We keep them in a directory of our own, by name only.
+
+### Loading the program needs luck, unless done at boot
+
+| Seen | Cause |
+|---|---|
+| Loading refused in about half of the tries: -22, code -1 | The image did not start at a multiple of 2 MB, and the secure world seems to map blocks of 2 MB: the start of the first block was not shared with it. Since patch 0076 whole blocks are shared; 8 loads in a row worked |
+| `Cannot allocate memory` while a large build ran | 10 MB of contiguous memory were not to be had. The program is now loaded when the driver starts and stays loaded; opening the device only powers the sensor |
 
 ## Can a test touch the fingerprints enrolled in Android?
 
@@ -86,8 +99,8 @@ No, as far as we can see. The stock library keeps its files below `/data`, which
 
 ## Plan
 
-1. **Answers of the file services,** so that calibration and templates stay. RPMB stays refused.
-2. **Enrol again and recognise the finger.**
+1. **Enrol again and recognise the finger,** now that files stay. RPMB stays refused.
+2. **Refuse the finger of somebody else,** also after a restart.
 3. **fprintd:** a small backend, so that GNOME can enrol and log in. No Android container (the user's decision, 2026-12-24: too heavy). Open: whether it speaks this protocol itself or keeps calling the stock library.
 
 ## Open questions
