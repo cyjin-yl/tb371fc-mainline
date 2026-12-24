@@ -207,17 +207,6 @@ enum Key {
     Tap(f32, f32),
 }
 
-/// The touch panel's calibration, shared with the installed systems: the
-/// same udev rule (rootfs/peripherals-overlay) gives libinput this matrix, so
-/// the menu and every desktop agree on where a finger is. Row-major 2x3, on
-/// normalized coordinates, as LIBINPUT_CALIBRATION_MATRIX.
-fn touch_matrix() -> [f32; 6] {
-    const RULE: &str = include_str!("../../../rootfs/peripherals-overlay/etc/udev/rules.d/90-tb371fc-touch.rules");
-    let m = RULE.split("LIBINPUT_CALIBRATION_MATRIX}=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
-    let v: Vec<f32> = m.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-    v.try_into().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
-}
-
 /// One multitouch panel: its axis ranges and the finger being tracked.
 struct Touch {
     range: [(i32, i32); 2],
@@ -258,8 +247,10 @@ impl Touch {
                 if moved > 0.03 {
                     return None; // a swipe, not a tap
                 }
-                let m = touch_matrix();
-                return Some(Key::Tap(m[0] * u + m[1] * v + m[2], m[3] * u + m[4] * v + m[5]));
+                // The picture is landscape. Older kernels report the panel as its controller
+                // counts, in portrait: X runs up the picture, Y to the right.
+                let portrait = self.range[0].1 < self.range[1].1;
+                return Some(if portrait { Key::Tap(v, 1.0 - u) } else { Key::Tap(u, v) });
             }
             _ => {}
         }
