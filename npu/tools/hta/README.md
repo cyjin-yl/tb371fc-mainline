@@ -12,7 +12,7 @@ Clean room: the library is only called through its exported functions. Nobody di
 | `run.sh` | runs `htagen` in a sandbox (bubblewrap): empty `/dev`, no network, nothing of the root file system |
 | `htasample.py` | one sample or a corpus from JSON descriptions |
 | `specs.py` | the descriptions of the corpus |
-| `ntformat.py` | our own encoder: writes conv, depthwise, max pool and chains in the format of [npu-network-format.md](../../../docs/npu-network-format.md). Needs no vendor file. Its output has not run on the NPU yet |
+| `ntformat.py` | our own encoder: writes conv, depthwise, max and average pooling, add, concat and networks of these in the format of [npu-network-format.md](../../../docs/npu-network-format.md). Needs no vendor file. Its output has not run on the NPU yet |
 | `ntcheck.py` | compares `ntformat.py` with a corpus, byte for byte: `./ntcheck.py CORPUSDIR [-v]` |
 | `recorded.py` | the check against the recordings from stock Android |
 
