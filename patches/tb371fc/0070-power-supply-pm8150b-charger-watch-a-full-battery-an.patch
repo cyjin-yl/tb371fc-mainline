@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 08:04:02 +0000
+Subject: [PATCH] power: supply: pm8150b-charger: watch a full battery, and be
+ a cooling device
+
+After the end of a charge a PM8150B can still let current into the battery.
+The vendor driver then suspends the input (CHG_TERMINATION_WA); switching
+charging off, which this driver did above 4.45 V, does not stop it. Do the
+same at 10 mV above the float voltage.
+
+As a cooling device the charger lowers the charge current in steps of
+500 mA.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../power/supply/qcom,pm8150b-charger.yaml    |   5 +
+ drivers/power/supply/qcom_pm8150b_charger.c   | 129 ++++++++++++++++++
+ 2 files changed, 134 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
+index 9e66c2d72..c0add145c 100644
+--- a/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
++++ b/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
+@@ -37,6 +37,11 @@ properties:
+       it, the charger's own BC1.2 detection sets the input current limit.
+     maxItems: 1
+ 
++  "#cooling-cells":
++    description:
++      The charger is a cooling device; each step lowers the charge current.
++    const: 2
++
+   qcom,fuel-gauge:
+     description:
+       phandle to an external fuel gauge power supply. When present its
+diff --git a/drivers/power/supply/qcom_pm8150b_charger.c b/drivers/power/supply/qcom_pm8150b_charger.c
+index 7abd75374..42eb726da 100644
+--- a/drivers/power/supply/qcom_pm8150b_charger.c
++++ b/drivers/power/supply/qcom_pm8150b_charger.c
+@@ -35,6 +35,7 @@
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
+ #include <linux/regmap.h>
++#include <linux/thermal.h>
+ #include <linux/workqueue.h>
+ 
+ /* Offsets from the CHGR peripheral base (0x1000 on PM8150B) */
+@@ -61,6 +62,8 @@
+ #define DCDC_POWER_PATH_STATUS		0x10b
+ #define  VALID_INPUT_POWER_SOURCE_STS	BIT(0)
+ /* USBIN peripheral */
++#define USBIN_CMD_IL			0x340
++#define  USBIN_SUSPEND_BIT		BIT(0)
+ #define USBIN_CMD_ICL_OVERRIDE		0x342
+ #define  ICL_OVERRIDE_BIT		BIT(0)
+ #define USBIN_LOAD_CFG			0x365
+@@ -106,6 +109,15 @@ enum {
+ #define GAUGE_TEMP_HYST			20
+ /* Stop when the fuel gauge voltage exceeds the float voltage by this much. */
+ #define GAUGE_OV_MARGIN_UV		50000
++/*
++ * After the end of a charge a PM8150B can still let a little current into the
++ * battery. Take the input away when the voltage creeps up by this much.
++ */
++#define CREEP_MARGIN_UV			10000
++
++/* Each step of the cooling device takes this much off the charge current. */
++#define COOLING_STEP_UA			500000
++#define COOLING_MIN_UA			500000
+ 
+ #define FAULT_IO			BIT(0)
+ #define FAULT_BAT_OV			BIT(1)
+@@ -142,6 +154,10 @@ struct pm8150b_charger {
+ 	unsigned int boot_icl;
+ 	unsigned int boot_icl_options;
+ 	unsigned int boot_load_cfg;
++	/* Fast charge current without cooling, and the cooling step in force. */
++	unsigned int fcc_max;
++	unsigned long cooling;
++	bool input_suspended;
+ 	/* Fast polls left after a USBIN interrupt, while APSD settles. */
+ 	unsigned int settle_polls;
+ };
+@@ -260,6 +276,95 @@ static int pm8150b_command_charging(struct pm8150b_charger *chip, bool enable)
+ 	return ret;
+ }
+ 
++static int pm8150b_suspend_input(struct pm8150b_charger *chip, bool suspend)
++{
++	int ret;
++
++	ret = regmap_update_bits(chip->regmap, chip->base + USBIN_CMD_IL, USBIN_SUSPEND_BIT,
++				 suspend ? USBIN_SUSPEND_BIT : 0);
++	if (ret) {
++		dev_err_ratelimited(chip->dev, "cannot switch the input: %d\n", ret);
++		return ret;
++	}
++	if (suspend != chip->input_suspended)
++		dev_info(chip->dev, "input %s\n",
++			 suspend ? "off, the full battery's voltage rises" : "on");
++	chip->input_suspended = suspend;
++	return 0;
++}
++
++/* The tablet runs from the battery until its voltage is below the limit again. */
++static void pm8150b_watch_full(struct pm8150b_charger *chip)
++{
++	union power_supply_propval val;
++	unsigned int status;
++	int fv_uv;
++
++	lockdep_assert_held(&chip->lock);
++
++	if (!chip->gauge || pm8150b_read(chip, CHGR_STATUS_1, &status) ||
++	    pm8150b_get_fv_uv(chip, &fv_uv) ||
++	    power_supply_get_property(chip->gauge, POWER_SUPPLY_PROP_VOLTAGE_NOW, &val)) {
++		if (chip->input_suspended)
++			pm8150b_suspend_input(chip, false);
++		return;
++	}
++
++	if (chip->input_suspended) {
++		if (val.intval < fv_uv)
++			pm8150b_suspend_input(chip, false);
++	} else if ((chip->faults & FAULT_GAUGE_OV) ||
++		   ((status & CHGR_STATUS_MASK) == TERMINATE_CHARGE &&
++		    val.intval > fv_uv + CREEP_MARGIN_UV)) {
++		pm8150b_suspend_input(chip, true);
++	}
++}
++
++static int pm8150b_apply_cooling(struct pm8150b_charger *chip)
++{
++	return regmap_write(chip->regmap, chip->base + CHGR_FAST_CHARGE_CURRENT_CFG,
++			    chip->fcc_max - chip->cooling * (COOLING_STEP_UA / FCC_STEP_UA));
++}
++
++static int pm8150b_cooling_max(struct thermal_cooling_device *cdev, unsigned long *state)
++{
++	struct pm8150b_charger *chip = cdev->devdata;
++	int ua = chip->fcc_max * FCC_STEP_UA;
++
++	*state = max(ua - COOLING_MIN_UA, 0) / COOLING_STEP_UA;
++	return 0;
++}
++
++static int pm8150b_cooling_get(struct thermal_cooling_device *cdev, unsigned long *state)
++{
++	struct pm8150b_charger *chip = cdev->devdata;
++
++	guard(mutex)(&chip->lock);
++	*state = chip->cooling;
++	return 0;
++}
++
++static int pm8150b_cooling_set(struct thermal_cooling_device *cdev, unsigned long state)
++{
++	struct pm8150b_charger *chip = cdev->devdata;
++	unsigned long max;
++
++	pm8150b_cooling_max(cdev, &max);
++	if (state > max)
++		return -EINVAL;
++
++	guard(mutex)(&chip->lock);
++	chip->cooling = state;
++	/* pm8150b_resume() applies it */
++	return chip->suspended ? 0 : pm8150b_apply_cooling(chip);
++}
++
++static const struct thermal_cooling_device_ops pm8150b_cooling_ops = {
++	.get_max_state = pm8150b_cooling_max,
++	.get_cur_state = pm8150b_cooling_get,
++	.set_cur_state = pm8150b_cooling_set,
++};
++
+ /* Decide whether charging may run and command the PMIC accordingly. */
+ static void pm8150b_update(struct pm8150b_charger *chip)
+ {
+@@ -371,6 +476,7 @@ static void pm8150b_monitor(struct work_struct *work)
+ 
+ 	mutex_lock(&chip->lock);
+ 	pm8150b_update(chip);
++	pm8150b_watch_full(chip);
+ 	pm8150b_set_contract(chip, pm8150b_get_contract_ua(chip));
+ 	pm8150b_read(chip, CHGR_STATUS_1, &status);
+ 	pm8150b_get_online(chip, &online);
+@@ -721,6 +827,11 @@ static void pm8150b_stop(struct pm8150b_charger *chip)
+ 	cancel_delayed_work_sync(&chip->monitor);
+ 	mutex_lock(&chip->lock);
+ 	pm8150b_command_charging(chip, false);
++	/* The next owner of the charger must find its input and full current. */
++	pm8150b_suspend_input(chip, false);
++	if (chip->cooling)
++		regmap_write(chip->regmap, chip->base + CHGR_FAST_CHARGE_CURRENT_CFG,
++			     chip->fcc_max);
+ 	/* Nothing follows the contract from here on. */
+ 	pm8150b_set_contract(chip, 0);
+ 	mutex_unlock(&chip->lock);
+@@ -767,6 +878,11 @@ static int pm8150b_probe(struct platform_device *pdev)
+ 
+ 	pm8150b_log_state(chip);
+ 
++	/* Left behind if the last system stopped without a shutdown. */
++	ret = pm8150b_suspend_input(chip, false);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot switch the input on\n");
++
+ 	ret = pm8150b_read(chip, USBIN_CURRENT_LIMIT_CFG, &chip->boot_icl);
+ 	if (!ret)
+ 		ret = pm8150b_read(chip, USBIN_ICL_OPTIONS,
+@@ -795,6 +911,8 @@ static int pm8150b_probe(struct platform_device *pdev)
+ 	ret = pm8150b_apply_battery_limits(chip);
+ 	if (!ret)
+ 		ret = pm8150b_check_limits(chip);
++	if (!ret)
++		ret = pm8150b_read(chip, CHGR_FAST_CHARGE_CURRENT_CFG, &chip->fcc_max);
+ 	if (ret)
+ 		dev_err(dev, "battery limits not applied (%d), charging stays off\n",
+ 			ret);
+@@ -805,6 +923,15 @@ static int pm8150b_probe(struct platform_device *pdev)
+ 
+ 	schedule_delayed_work(&chip->monitor, 0);
+ 
++	if (!ret && device_property_present(dev, "#cooling-cells")) {
++		struct thermal_cooling_device *cdev;
++
++		cdev = devm_thermal_of_cooling_device_register(dev, 0, "pm8150b-charger",
++							       chip, &pm8150b_cooling_ops);
++		if (IS_ERR(cdev))
++			dev_warn(dev, "no cooling device: %ld\n", PTR_ERR(cdev));
++	}
++
+ 	/* Without these the 10 s poll still notices plug and unplug. */
+ 	for (i = 0; i < ARRAY_SIZE(pm8150b_irq_names); i++) {
+ 		irq = platform_get_irq_byname_optional(pdev, pm8150b_irq_names[i]);
+@@ -841,6 +968,8 @@ static int pm8150b_resume(struct device *dev)
+ 
+ 	mutex_lock(&chip->lock);
+ 	chip->suspended = false;
++	if (chip->cooling)
++		pm8150b_apply_cooling(chip);
+ 	mutex_unlock(&chip->lock);
+ 	schedule_delayed_work(&chip->monitor, 0);
+ 	return 0;

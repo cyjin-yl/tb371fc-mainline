@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 08:04:03 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: corrections after a
+ comparison with stock
+
+- the lens of the rear camera was missing, and its supply is 2.8 V
+- the board allows 1.8 A out of the USB port, not 3 A
+- USB 2 PHY tuning of the board
+- L18A is a fixed 0.912 V rail
+- temperature of the case and of the USB connector; charge slower when the
+  case is above 42 degrees Celsius
+- PCIe 1 is not used
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 147 +++++++++++++++---
+ 1 file changed, 128 insertions(+), 19 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 306dca57e..f5f9e1054 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -6,6 +6,7 @@
+ /dts-v1/;
+ 
+ #include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/iio/qcom,spmi-vadc.h>
+ #include <dt-bindings/leds/common.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ #include <dt-bindings/sound/qcom,q6afe.h>
+@@ -97,6 +98,54 @@
+ 	 * connector. There is no 3.5 mm jack. The switch types are those of
+ 	 * the stock devicetree.
+ 	 */
++	thermal-zones {
++		/* the case beside the charger */
++		charger-skin-thermal {
++			polling-delay-passive = <10000>;
++			thermal-sensors = <&pm8150l_adc_tm 1>;
++
++			trips {
++				charger_skin_warm: trip-warm {
++					temperature = <42000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&charger_skin_warm>;
++					cooling-device = <&charger THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++
++		/* the case above the processor */
++		skin-thermal {
++			thermal-sensors = <&pm8150l_adc_tm 0>;
++
++			trips {
++				trip-hot {
++					temperature = <60000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++
++		usb-connector-thermal {
++			thermal-sensors = <&pm8150b_adc_tm 0>;
++
++			trips {
++				trip-hot {
++					temperature = <80000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++	};
++
+ 	wcd938x: audio-codec {
+ 		compatible = "qcom,wcd9380-codec";
+ 		pinctrl-0 = <&wcd938x_reset_state>;
+@@ -337,10 +386,10 @@
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
+-		vreg_l18a_0p8: ldo18 {
+-			regulator-name = "vreg_l18a_0p8";
+-			regulator-min-microvolt = <800000>;
+-			regulator-max-microvolt = <920000>;
++		vreg_l18a_0p9: ldo18 {
++			regulator-name = "vreg_l18a_0p9";
++			regulator-min-microvolt = <912000>;
++			regulator-max-microvolt = <912000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 	};
+@@ -447,10 +496,10 @@
+ 			regulator-allow-set-load;
+ 		};
+ 
+-		vreg_l7c_2p9: ldo7 {
+-			regulator-name = "vreg_l7c_2p9";
+-			regulator-min-microvolt = <2856000>;
+-			regulator-max-microvolt = <3104000>;
++		vreg_l7c_2p8: ldo7 {
++			regulator-name = "vreg_l7c_2p8";
++			regulator-min-microvolt = <2800000>;
++			regulator-max-microvolt = <2800000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
+@@ -815,15 +864,23 @@
+ 	status = "okay";
+ };
+ 
+-&pcie1 {
+-	wake-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
++&pm8150b_adc {
++	channel@4f {
++		reg = <ADC5_AMUX_THM3_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		label = "usb_connector_therm";
++	};
+ };
+ 
+-&pcie1_default_state {
+-	wake-pins {
+-		pins = "gpio81";
+-		/delete-property/ bias-pull-up;
+-		bias-disable;
++&pm8150b_adc_tm {
++	status = "okay";
++
++	usb-connector-therm@0 {
++		reg = <0>;
++		io-channels = <&pm8150b_adc ADC5_AMUX_THM3_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
+ 	};
+ };
+ 
+@@ -840,7 +897,7 @@
+ 		accessory-mode-audio;
+ 		vbus-supply = <&pm8150b_vbus>;
+ 
+-		source-pdos = <PDO_FIXED(5000, 3000,
++		source-pdos = <PDO_FIXED(5000, 1500,
+ 				 PDO_FIXED_DUAL_ROLE |
+ 				 PDO_FIXED_USB_COMM |
+ 				 PDO_FIXED_DATA_SWAP)>;
+@@ -890,8 +947,9 @@
+ };
+ 
+ &pm8150b_vbus {
++	/* the board allows 1.8 A; the switch has steps of 0.5 A */
+ 	regulator-min-microamp = <500000>;
+-	regulator-max-microamp = <3000000>;
++	regulator-max-microamp = <1500000>;
+ 	status = "okay";
+ };
+ 
+@@ -1156,13 +1214,22 @@
+ 	vdda-pll-supply = <&vreg_l5a_0p88>;
+ 	vdda18-supply = <&vreg_l12a_1p8>;
+ 	vdda33-supply = <&vreg_l2a_3p1>;
++
++	/* the stock values of this board */
++	qcom,hs-disconnect-bp = <2156>;
++	qcom,squelch-detector-bp = <(-1560)>;
++	qcom,hs-amplitude-bp = <2670>;
++	qcom,pre-emphasis-duration-bp = <20000>;
++	qcom,pre-emphasis-amplitude-bp = <40000>;
++	qcom,hs-rise-fall-time-bp = <(-4100)>;
++	qcom,hs-output-impedance-micro-ohms = <6100000>;
+ };
+ 
+ &usb_1_qmpphy {
+ 	status = "okay";
+ 
+ 	vdda-phy-supply = <&vreg_l9a_1p2>;
+-	vdda-pll-supply = <&vreg_l18a_0p8>;
++	vdda-pll-supply = <&vreg_l18a_0p9>;
+ };
+ 
+ &usb_1_qmpphy_dp_in {
+@@ -1357,6 +1424,12 @@
+ 
+ &cci0_i2c0 {
+ 	/* rear: Samsung S5K4H7 with GT9772 VCM */
++	rear_lens: camera-lens@c {
++		compatible = "giantec,gt9772";
++		reg = <0x0c>;
++		vdd-supply = <&vreg_l7c_2p8>;
++	};
++
+ 	camera@10 {
+ 		compatible = "samsung,s5k4h7";
+ 		reg = <0x10>;
+@@ -1369,6 +1442,7 @@
+ 		vdda-supply = <&vreg_l13a_3p0>;
+ 		vddio-supply = <&vreg_l5c_1p8>;
+ 		vddd-supply = <&vreg_l3c_0p8>;
++		lens-focus = <&rear_lens>;
+ 		rotation = <90>;
+ 		orientation = <1>;
+ 
+@@ -1424,6 +1498,40 @@
+ 	};
+ };
+ 
++&pm8150l_adc {
++	channel@4e {
++		reg = <ADC5_AMUX_THM2_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		label = "skin_msm_therm";
++	};
++
++	channel@4f {
++		reg = <ADC5_AMUX_THM3_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time = <200>;
++		label = "charger_skin_therm";
++	};
++};
++
++&pm8150l_adc_tm {
++	status = "okay";
++
++	skin-msm-therm@0 {
++		reg = <0>;
++		io-channels = <&pm8150l_adc ADC5_AMUX_THM2_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++
++	charger-skin-therm@1 {
++		reg = <1>;
++		io-channels = <&pm8150l_adc ADC5_AMUX_THM3_100K_PU>;
++		qcom,ratiometric;
++		qcom,hw-settle-time-us = <200>;
++	};
++};
++
+ &pm8150l_flash {
+ 	status = "okay";
+ 
+@@ -1523,7 +1631,7 @@
+ /* --- charger ------------------------------------------------------------ */
+ &spmi_bus {
+ 	pmic@2 {
+-		charger@1000 {
++		charger: charger@1000 {
+ 			compatible = "qcom,pm8150b-charger";
+ 			reg = <0x1000>;
+ 			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+@@ -1532,6 +1640,7 @@
+ 			monitored-battery = <&battery>;
+ 			qcom,fuel-gauge = <&fuel_gauge>;
+ 			power-supplies = <&pm8150b_typec>;
++			#cooling-cells = <2>;
+ 		};
+ 	};
+ };

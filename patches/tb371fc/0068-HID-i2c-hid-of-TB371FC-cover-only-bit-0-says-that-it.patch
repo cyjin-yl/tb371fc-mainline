@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 08:04:01 +0000
+Subject: [PATCH] HID: i2c-hid-of: TB371FC cover: only bit 0 says that it is
+ attached
+
+The other bits of the byte carry other states of the cover. A detached
+cover with one of them set counted as attached.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/hid/i2c-hid/i2c-hid-of.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/hid/i2c-hid/i2c-hid-of.c b/drivers/hid/i2c-hid/i2c-hid-of.c
+index bf13e719a..6cc2d897d 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -95,7 +95,7 @@ static void tb371fc_cover_input_report(struct i2chid_ops *ops, const u8 *data,
+ 	if (len < 2 || data[0] != TB371FC_COVER_REPORT)
+ 		return;
+ 
+-	input_report_switch(ihid_of->mode, SW_TABLET_MODE, !data[1]);
++	input_report_switch(ihid_of->mode, SW_TABLET_MODE, !(data[1] & BIT(0)));
+ 	input_sync(ihid_of->mode);
+ }
+ 

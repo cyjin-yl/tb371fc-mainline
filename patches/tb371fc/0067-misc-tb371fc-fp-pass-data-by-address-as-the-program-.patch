@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 08:04:01 +0000
+Subject: [PATCH] misc: tb371fc-fp: pass data by address, as the program
+ expects
+
+A request to goodixfp is 128 bytes and points to a buffer of 1.5 MiB that
+holds the command. Fill in the address in the driver, so that user space
+can never name memory for the secure world to write, and announce it in the
+address table that the secure world checks.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/misc/tb371fc-fp.c       | 78 ++++++++++++++++++++++-----------
+ include/uapi/linux/tb371fc-fp.h | 16 ++++---
+ 2 files changed, 63 insertions(+), 31 deletions(-)
+
+diff --git a/drivers/misc/tb371fc-fp.c b/drivers/misc/tb371fc-fp.c
+index 8b7a052cc..c4aaa5de2 100644
+--- a/drivers/misc/tb371fc-fp.c
++++ b/drivers/misc/tb371fc-fp.c
+@@ -33,6 +33,16 @@
+ #define FP_MAX_SEGMENTS	32
+ #define FP_MAX_REFUSALS	64
+ 
++/* tells the secure world where a request holds a physical address */
++struct fp_address_entry {
++	__le32 index;		/* offset in the request, and FP_ADDRESS_* */
++	__le32 size;		/* of the memory at that address */
++};
++
++#define FP_ADDRESS_64BIT	BIT(30)
++#define FP_ADDRESS_CONTIGUOUS	BIT(31)
++#define FP_ADDRESS_TABLE_SIZE	(4 * sizeof(struct fp_address_entry))
++
+ struct tb371fc_fp {
+ 	struct device *dev;
+ 	struct miscdevice misc;
+@@ -46,6 +56,8 @@ struct tb371fc_fp {
+ 	struct qcom_tzmem_pool *pool;
+ 	void *req;
+ 	void *rsp;
++	void *data;
++	struct fp_address_entry *table;
+ 
+ 	wait_queue_head_t wait;
+ 	atomic_t events;
+@@ -167,11 +179,29 @@ static void tb371fc_fp_stop_app(struct tb371fc_fp *fp)
+ 		dev_err(fp->dev, "failed to stop the program: %d\n", ret);
+ }
+ 
++static void tb371fc_fp_free_buffer(void *buffer, size_t size)
++{
++	if (!buffer)
++		return;
++	/* requests hold tokens and encrypted templates */
++	memzero_explicit(buffer, size);
++	qcom_tzmem_free(buffer);
++}
++
++static void tb371fc_fp_free_buffers(struct tb371fc_fp *fp)
++{
++	tb371fc_fp_free_buffer(fp->req, TB371FC_FP_MAX_MSG);
++	tb371fc_fp_free_buffer(fp->rsp, TB371FC_FP_MAX_MSG);
++	tb371fc_fp_free_buffer(fp->data, TB371FC_FP_MAX_DATA);
++	tb371fc_fp_free_buffer(fp->table, FP_ADDRESS_TABLE_SIZE);
++	qcom_tzmem_pool_free(fp->pool);
++}
++
+ static int tb371fc_fp_alloc_buffers(struct tb371fc_fp *fp)
+ {
+ 	struct qcom_tzmem_pool_config config = {
+ 		.policy = QCOM_TZMEM_POLICY_STATIC,
+-		.initial_size = 2 * TB371FC_FP_MAX_MSG,
++		.initial_size = 2 * TB371FC_FP_MAX_DATA,
+ 	};
+ 
+ 	fp->pool = qcom_tzmem_pool_new(&config);
+@@ -179,28 +209,14 @@ static int tb371fc_fp_alloc_buffers(struct tb371fc_fp *fp)
+ 		return PTR_ERR(fp->pool);
+ 
+ 	fp->req = qcom_tzmem_alloc(fp->pool, TB371FC_FP_MAX_MSG, GFP_KERNEL);
+-	if (!fp->req)
+-		goto err_pool;
+ 	fp->rsp = qcom_tzmem_alloc(fp->pool, TB371FC_FP_MAX_MSG, GFP_KERNEL);
+-	if (!fp->rsp)
+-		goto err_req;
++	fp->data = qcom_tzmem_alloc(fp->pool, TB371FC_FP_MAX_DATA, GFP_KERNEL);
++	fp->table = qcom_tzmem_alloc(fp->pool, FP_ADDRESS_TABLE_SIZE, GFP_KERNEL);
++	if (!fp->req || !fp->rsp || !fp->data || !fp->table) {
++		tb371fc_fp_free_buffers(fp);
++		return -ENOMEM;
++	}
+ 	return 0;
+-
+-err_req:
+-	qcom_tzmem_free(fp->req);
+-err_pool:
+-	qcom_tzmem_pool_free(fp->pool);
+-	return -ENOMEM;
+-}
+-
+-static void tb371fc_fp_free_buffers(struct tb371fc_fp *fp)
+-{
+-	/* requests hold tokens and encrypted templates */
+-	memzero_explicit(fp->req, TB371FC_FP_MAX_MSG);
+-	memzero_explicit(fp->rsp, TB371FC_FP_MAX_MSG);
+-	qcom_tzmem_free(fp->req);
+-	qcom_tzmem_free(fp->rsp);
+-	qcom_tzmem_pool_free(fp->pool);
+ }
+ 
+ static void tb371fc_fp_reset(struct tb371fc_fp *fp)
+@@ -281,24 +297,34 @@ static int tb371fc_fp_xfer(struct tb371fc_fp *fp, struct tb371fc_fp_xfer *xfer)
+ 	struct qcom_scm_qseecom_resp res = {};
+ 	int ret;
+ 
+-	if (xfer->reserved || !xfer->req_len || xfer->req_len > TB371FC_FP_MAX_MSG ||
+-	    !xfer->rsp_len || xfer->rsp_len > TB371FC_FP_MAX_MSG)
++	if (xfer->req_len < sizeof(__le64) || xfer->req_len > TB371FC_FP_MAX_MSG ||
++	    !xfer->rsp_len || xfer->rsp_len > TB371FC_FP_MAX_MSG ||
++	    !xfer->data_len || xfer->data_len > TB371FC_FP_MAX_DATA)
+ 		return -EINVAL;
+ 
+-	if (copy_from_user(fp->req, u64_to_user_ptr(xfer->req), xfer->req_len))
++	if (copy_from_user(fp->req, u64_to_user_ptr(xfer->req), xfer->req_len) ||
++	    copy_from_user(fp->data, u64_to_user_ptr(xfer->data), xfer->data_len))
+ 		return -EFAULT;
+ 	memset(fp->rsp, 0, xfer->rsp_len);
+ 
++	/* never an address from user space: the program writes there */
++	*(__le64 *)fp->req = cpu_to_le64(qcom_tzmem_to_phys(fp->data));
++	memset(fp->table, 0, FP_ADDRESS_TABLE_SIZE);
++	fp->table->index = cpu_to_le32(FP_ADDRESS_CONTIGUOUS | FP_ADDRESS_64BIT);
++	fp->table->size = cpu_to_le32(xfer->data_len);
++
+ 	ret = qcom_scm_qseecom_app_request(fp->app_id, qcom_tzmem_to_phys(fp->req), xfer->req_len,
+ 					   qcom_tzmem_to_phys(fp->rsp), xfer->rsp_len,
+-					   0, 0, &res);
++					   qcom_tzmem_to_phys(fp->table), FP_ADDRESS_TABLE_SIZE,
++					   &res);
+ 	if (ret)
+ 		return ret;
+ 	ret = tb371fc_fp_finish(fp, &res, &xfer->listener);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (copy_to_user(u64_to_user_ptr(xfer->rsp), fp->rsp, xfer->rsp_len))
++	if (copy_to_user(u64_to_user_ptr(xfer->rsp), fp->rsp, xfer->rsp_len) ||
++	    copy_to_user(u64_to_user_ptr(xfer->data), fp->data, xfer->data_len))
+ 		return -EFAULT;
+ 	return 0;
+ }
+diff --git a/include/uapi/linux/tb371fc-fp.h b/include/uapi/linux/tb371fc-fp.h
+index e8ed2e601..b9591fe33 100644
+--- a/include/uapi/linux/tb371fc-fp.h
++++ b/include/uapi/linux/tb371fc-fp.h
+@@ -13,25 +13,31 @@
+ #include <linux/ioctl.h>
+ #include <linux/types.h>
+ 
+-#define TB371FC_FP_MAX_MSG	(1024 * 1024)
++#define TB371FC_FP_MAX_MSG	4096
++#define TB371FC_FP_MAX_DATA	(2 * 1024 * 1024)
+ 
+ /**
+  * struct tb371fc_fp_xfer - one request to the secure-world program
+- * @req:      address of the request
++ * @req:      address of the request. Its first 8 bytes hold the physical
++ *            address of the data; the driver fills them in and ignores what
++ *            the caller put there.
+  * @rsp:      address of the buffer for the answer
+- * @req_len:  length of the request, 1 to TB371FC_FP_MAX_MSG
++ * @data:     address of the data that request and answer refer to. The program
++ *            reads and writes them, so they are copied in both directions.
++ * @req_len:  length of the request, 8 to TB371FC_FP_MAX_MSG
+  * @rsp_len:  length of the buffer, 1 to TB371FC_FP_MAX_MSG
++ * @data_len: length of the data, 1 to TB371FC_FP_MAX_DATA
+  * @listener: out: ID of the first service that the program asked for and did
+  *            not get, or 0. The answer may be incomplete then.
+- * @reserved: must be 0
+  */
+ struct tb371fc_fp_xfer {
+ 	__u64 req;
+ 	__u64 rsp;
++	__u64 data;
+ 	__u32 req_len;
+ 	__u32 rsp_len;
++	__u32 data_len;
+ 	__u32 listener;
+-	__u32 reserved;
+ };
+ 
+ #define TB371FC_FP_RESET	_IO('F', 0x70)
