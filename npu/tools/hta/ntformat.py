@@ -110,6 +110,17 @@ def again(I, count):
     I[3] = I[3][:3] + (I[3][3] | (count & 0x3fff) << 4,)
     I[4] = (I[4][0] | count >> 14,) + I[4][1:]
 
+def columns(l, shape, ch):
+    """fewest parts in x, so that the input ring holds two windows of one output row (own choice)"""
+    if ch.get('yt') or ch.get('nx'): return ch
+    ow = need(l, shape)
+    for nx in range(1, ow + 1):
+        c = {**ch, 'nx': nx, 'ow': up(ch.get('ow', ow), nx) * nx}
+        _, _, _, kh, _, sh, sw, _, _, xt, W, _, _ = head(l, shape, c)
+        e = 2 if l['op'] == 'dwconv' and xt % 2 == 0 and sw == 1 else 1
+        if xt <= 504 and up(kh, sh) * sh * W * e <= 1024: return c
+    return ch
+
 def rows(ch, h, H, W, kh, sh, oh, ow, pads, e):
     """Split the work into output parts of yt rows and input parts of Y rows (depthwise and pooling)"""
     yt = ch.get('yt') or oh
@@ -138,26 +149,37 @@ def bias_ints(l, si, sw, values, n, O):
     v = [rnd(x * f) for x in values(l.get('bias', 'random:6'), n, 32)]
     return struct.pack('<%di' % (up(O * 128, 256) * 64), *v + [0] * (up(O * 128, 256) * 64 - n))
 
-def choose_conv(K, D, O, oh, ow, H, W, kh, sh):
+def choose_conv(K, D, O, oh, ow, kh, kw, sh, sw, only=None):
     """A choice that keeps inside the limits seen in samples. It is often not the one of the stock
-    compiler. Largest window first, fewest output parts first."""
-    g = 2 if D == 2 else 1; Dn = D // g
-    for yt in range(oh, 0, -1):
-        if yt < oh and up(oh, yt) == up(oh, yt + 1): continue
-        P = ((yt - 1) * sh + kh) * W; n = yt * ow
-        for nt in range(1, O + 1):
-            if O % nt: continue
-            T = O // nt; w = 32 * K * D * T
-            if K * Dn == 1 and P * D <= 512 and n * T + O <= 982: return dict(schedule='C', g=g, nt=nt, q=1, r=1, yt=yt)
-            if n * T + O > 400: continue
-            if K * Dn > 1 and P * D <= 512 and w <= 1024: return dict(schedule='A', g=g, nt=nt, q=Dn, r=kh, yt=yt)
-            if K * D > 1 and P <= 512 and 32 * T * K // kh <= 512: return dict(schedule='B', g=1, nt=nt, q=1, r=1, yt=yt)
-    raise Unsupported('needs parts in x')
+    compiler. The fewest input slots read, then the fewest output parts."""
+    g = 2 if D == 2 else 1; Dn = D // g; best = None
+    for nx in [only] if only else range(1, ow + 1):
+        xt = up(ow, nx)
+        if nx > 1 and not only and xt == up(ow, nx - 1): continue
+        W = (xt - 1) * sw + kw
+        for yt in range(oh, 0, -1):
+            ny = up(oh, yt)
+            if yt < oh and ny == up(oh, yt + 1): continue
+            P = ((yt - 1) * sh + kh) * W; n = yt * xt; cost = nx * ny * P
+            if best and cost >= best[0]: continue
+            for nt in range(1, O + 1):
+                if O % nt: continue
+                T = O // nt; w = 32 * K * D * T; c = dict(nt=nt, yt=yt, nx=nx, ow=xt * nx)
+                if K * Dn == 1 and P * D <= 512 and n * T + O <= 982: c.update(schedule='C', g=g, q=1, r=1)
+                elif n * T + O > 400: continue
+                elif K * Dn > 1 and P * D <= 512 and w <= 1024: c.update(schedule='A', g=g, q=Dn, r=kh)
+                elif K * D > 1 and P <= 512 and 32 * T * K // kh <= 512: c.update(schedule='B', g=1, q=1, r=1)
+                else: continue
+                best = cost, c; break
+    if not best: raise Unsupported('no schedule fits')
+    return best[1]
 
 def conv(l, shape, rng, ch, values):
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
-    o = l['out']; D, O = up(d, 32), up(o, 32); K = kh * kw
-    c = ch if ch.get('schedule') else {**choose_conv(K, D, O, oh, ow, H, W, kh, sh), **ch}
+    o = l['out']; D, O = up(d, 32), up(o, 32); K = kh * kw; c = ch
+    if not ch.get('schedule'):
+        c = {**choose_conv(K, D, O, oh, ow * nx, kh, kw, sh, sw, ch.get('nx')), **ch}
+        h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, c)
     # several windows: each makes yt output rows and has its own copy of the shared input rows
     yt = c.get('yt') or oh; ny = up(oh, yt); n = yt * ow; full, H = H, (yt - 1) * sh + kh
     if ny > 1: pads = (pads[0], max((ny * yt - 1) * sh + kh - pads[0] - h, 0)) + tuple(pads[2:])
@@ -251,11 +273,15 @@ def conv(l, shape, rng, ch, values):
     return x
 
 def dwconv(l, shape, rng, ch, values):
+    ch = columns(l, shape, ch)
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
     if l.get('mult', 1) != 1: raise Unsupported('depth multiplier')
     D = up(d, 32); K, n = kh * kw, oh * ow
     e = 2 if ow % 2 == 0 and sw == 1 else 1     # output columns made together
-    X = ow // e; 
+    if ch.get('yt') and e == 2:                 # two only if the window fits then
+        yt = ch['yt']; Y = (yt - 1) * sh + kh
+        if (up(Y, sh) * sh if yt < oh or kh < sh and up(Y, sh) * sh < h else Y) * W * 2 > 1024: e = 1
+    X = ow // e
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, e)
     P, oh2, part = my * Y * W * e, ny * yt, ow * yt
     nin = min(16, 2048 // (Y * W * e)); nw = min(8, 2048 // (K * e)); first = yt <= kh if ny == 1 else sh < kh
@@ -290,6 +316,7 @@ def dwconv(l, shape, rng, ch, values):
     return x
 
 def maxpool(l, shape, rng, ch, values):
+    ch = columns(l, shape, ch)
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
     D = up(d, 32); K, n = kh * kw, oh * ow
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1)
