@@ -111,8 +111,8 @@ build_image() {
 }
 
 disk() {
-	local efi=$1 out=$2 dir=${3:-} tmp
-	tmp=$(mktemp -d)
+	local efi=$1 out=$2 dir=${3:-}
+	tmp=$(mktemp -d)	# not local: the trap runs after the function
 	trap 'rm -rf "$tmp"' EXIT
 	if [ -n "$dir" ]; then
 		sbsign --key "$dir/db.key" --cert "$dir/db.crt" --output "$tmp/efi" "$efi"

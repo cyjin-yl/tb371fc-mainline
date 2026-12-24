@@ -97,6 +97,8 @@ Kernel: 7.3.10, very small configuration with EFI. Keys: made for the test. "Boa
 | Text on the panel | readable, screenshot checked | – |
 | Software TPM | none, and says so | found, see below |
 
+The real boot loader hands over at EL1, and the board model at EL2. So the small image was also started at EL1, through a few instructions in front of it: it starts the kernel, refuses the unsigned one and restarts there too. The kernel then ran on one CPU only, because the model starts the other CPUs at EL2.
+
 AAVMF of this revision needed one line to start here: `ArmMmuPeiLib` for all PEI modules. Otherwise it writes to its own flash and stops.
 
 The **full target** builds with patches 1 and 3 (debug, and debug with Secure Boot), on our machine only. It was not run. In it Secure Boot stays off even in that build: nothing enrols the built-in keys.

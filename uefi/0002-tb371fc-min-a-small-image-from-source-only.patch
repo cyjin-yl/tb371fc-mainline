@@ -14,7 +14,7 @@ stay on, and all modules can share one text position on the panel.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
- Platform/Lenovo/sm8250/tb371fc-min.dsc        | 259 ++++++++++++++++++
+ Platform/Lenovo/sm8250/tb371fc-min.dsc        | 261 ++++++++++++++++++
  Platform/Lenovo/sm8250/tb371fc-min.fdf        |  99 +++++++
  .../BootLoaderDataDxe/BootLoaderDataDxe.c     | 213 ++++++++++++++
  .../BootLoaderDataDxe/BootLoaderDataDxe.inf   |  39 +++
@@ -27,7 +27,7 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
  .../sm8250/tb371fc-min/stub/SimpleInit.dec    |  14 +
  .../FrameBufferSerialPortLib.c                |  12 +
  .../Library/PlatformPrePiLib/PlatformUtils.c  |   2 +
- 13 files changed, 1219 insertions(+)
+ 13 files changed, 1221 insertions(+)
  create mode 100644 Platform/Lenovo/sm8250/tb371fc-min.dsc
  create mode 100644 Platform/Lenovo/sm8250/tb371fc-min.fdf
  create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.c
@@ -42,10 +42,10 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 
 diff --git a/Platform/Lenovo/sm8250/tb371fc-min.dsc b/Platform/Lenovo/sm8250/tb371fc-min.dsc
 new file mode 100644
-index 0000000..df32abb
+index 0000000..58943b2
 --- /dev/null
 +++ b/Platform/Lenovo/sm8250/tb371fc-min.dsc
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,261 @@
 +# TB371FC, small image for a first start. Only source code: nothing from
 +# EFI_Binaries, no driver for UFS, SD card, USB, keys, PMIC, SCM or TrustZone.
 +# It starts \EFI\BOOT\BOOTAA64.EFI from the ramdisk of the boot image.
@@ -249,6 +249,8 @@ index 0000000..df32abb
 +  ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf
 +
 +[LibraryClasses.common.DXE_RUNTIME_DRIVER]
++  # Silent once the system runs: panel and UART are not mapped for UEFI then.
++  DebugLib|MdePkg/Library/DxeRuntimeDebugLibSerialPort/DxeRuntimeDebugLibSerialPort.inf
 +  VariablePolicyLib|MdeModulePkg/Library/VariablePolicyLib/VariablePolicyLibRuntimeDxe.inf
 +!if $(SECURE_BOOT_ENABLE) == TRUE
 +  BaseCryptLib|CryptoPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
