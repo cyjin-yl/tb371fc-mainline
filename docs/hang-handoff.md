@@ -271,3 +271,5 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - Front camera colours: waiting for somebody to look.
   - Still there: 12 clock warnings while the display driver takes over from simplefb (`dsi0_phy_pll_out_* already disabled`) and 2 of `spmi-pmic-arb`.
   - Rollback: `recovery_a-before-tb371fc-pen1.img` in `~/tb-update` (that is `perf1`).
+- **08:20 (12-24)** The open NPU compiler works: 10 of 10 networks, every byte as the reference, after the driver sends load flags 0x2c ([npu.md](npu.md)). The fix is in `npu/`, **not in `pen1`**: it goes into the next image.
+- **Cameras on `pen1`, open.** The user reports that neither camera works. Both are listed and deliver 30 fps, no kernel error. RAW statistics: the back camera gives only the black level even at the highest gain; the front camera saw a bright scene once and a faint glow in the middle later. Not decided whether the lenses were covered or something is wrong. Next: repeat with the lenses in the light. Rollback `perf1`.
