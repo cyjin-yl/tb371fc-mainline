@@ -1,0 +1,1054 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 15:05:02 +0000
+Subject: [PATCH] Input: add a lid switch at the sensor DSP of Qualcomm SoCs
+
+The hall sensor under the cover of the Lenovo TB371FC belongs to the
+firmware of the sensor DSP, and its pin cannot wake the CPUs. Ask the
+firmware for it: find the QMI service of the Snapdragon Sensor Core with
+the QRTR name service, look the sensor up, enable it, and report SW_LID.
+
+Opening the cover wakes the system. While the DSP is away the lid counts
+as open, and the driver starts again when the service is back.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/input/misc/Kconfig             |  21 +
+ drivers/input/misc/Makefile            |   1 +
+ drivers/input/misc/qcom-ssc-lid-test.c | 199 +++++++
+ drivers/input/misc/qcom-ssc-lid.c      | 775 +++++++++++++++++++++++++
+ 4 files changed, 996 insertions(+)
+ create mode 100644 drivers/input/misc/qcom-ssc-lid-test.c
+ create mode 100644 drivers/input/misc/qcom-ssc-lid.c
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 0bb3f380e..eeb2d654b 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -236,6 +236,27 @@ config INPUT_QCOM_PM8150B_HAPTICS
+ 	  To compile this driver as module, choose M here: the
+ 	  module will be called qcom-pm8150b-haptics.
+ 
++config INPUT_QCOM_SSC_LID
++	tristate "Lid switch at a Qualcomm sensor DSP"
++	depends on NET && QRTR
++	select QCOM_QMI_HELPERS
++	help
++	  This option enables support for a lid or cover switch whose hall
++	  sensor belongs to the sensor DSP (Snapdragon Sensor Core) of a
++	  Qualcomm SoC, as on the Lenovo TB371FC.
++
++	  To compile this driver as module, choose M here: the
++	  module will be called qcom-ssc-lid.
++
++config INPUT_QCOM_SSC_LID_KUNIT_TEST
++	bool "KUnit tests for the messages of the sensor DSP" if !KUNIT_ALL_TESTS
++	depends on INPUT_QCOM_SSC_LID && KUNIT
++	depends on KUNIT=y || INPUT_QCOM_SSC_LID=m
++	default KUNIT_ALL_TESTS
++	help
++	  Tests that the driver of the lid switch builds the right requests, and
++	  that it reads good and rejects damaged messages.
++
+ config INPUT_PMIC8XXX_PWRKEY
+ 	tristate "PMIC8XXX power key support"
+ 	depends on MFD_PM8XXX
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 5eecda326..015190855 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -72,6 +72,7 @@ obj-$(CONFIG_INPUT_POWERMATE)		+= powermate.o
+ obj-$(CONFIG_INPUT_PWM_BEEPER)		+= pwm-beeper.o
+ obj-$(CONFIG_INPUT_QCOM_PM8150B_HAPTICS)	+= qcom-pm8150b-haptics.o
+ obj-$(CONFIG_INPUT_PWM_VIBRA)		+= pwm-vibra.o
++obj-$(CONFIG_INPUT_QCOM_SSC_LID)	+= qcom-ssc-lid.o
+ obj-$(CONFIG_INPUT_QNAP_MCU)		+= qnap-mcu-input.o
+ obj-$(CONFIG_INPUT_RAVE_SP_PWRBUTTON)	+= rave-sp-pwrbutton.o
+ obj-$(CONFIG_INPUT_RB532_BUTTON)	+= rb532_button.o
+diff --git a/drivers/input/misc/qcom-ssc-lid-test.c b/drivers/input/misc/qcom-ssc-lid-test.c
+new file mode 100644
+index 000000000..d88a5c804
+--- /dev/null
++++ b/drivers/input/misc/qcom-ssc-lid-test.c
+@@ -0,0 +1,199 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* KUnit tests for the messages in qcom-ssc-lid.c, which includes this file. */
++
++#include <kunit/test.h>
++
++static const struct ssc_suid test_hall = { .low = 0x1122, .high = 0x3344 };
++
++/* A list of hall sensors with one entry, as the lookup sensor sends it */
++static const u8 test_list[] = {
++	0x0a, 4, 'h', 'a', 'l', 'l',
++	0x12, 18, 0x09, 0x22, 0x11, 0, 0, 0, 0, 0, 0, 0x11, 0x44, 0x33, 0, 0, 0, 0, 0, 0,
++};
++
++/* Builds an indication with one event and returns its length. */
++static size_t test_indication(u8 *buf, const struct ssc_suid *from, u32 msg_id,
++			      const u8 *payload, u8 payload_len)
++{
++	u8 event_len = 5 + 9 + 2 + payload_len;
++	u8 report_len = 20 + 2 + event_len;
++	u8 *p = buf;
++
++	*p++ = QMI_INDICATION;
++	put_unaligned_le16(0, p);
++	put_unaligned_le16(SSC_QMI_REPORT_LARGE, p + 2);
++	put_unaligned_le16(11 + 3 + 2 + report_len, p + 4);
++	p += 6;
++	/* Client id */
++	*p++ = 0x01;
++	put_unaligned_le16(8, p);
++	put_unaligned_le64(9, p + 2);
++	p += 10;
++	/* Report */
++	*p++ = 0x02;
++	put_unaligned_le16(2 + report_len, p);
++	put_unaligned_le16(report_len, p + 2);
++	p += 4;
++	*p++ = 0x0a;
++	*p++ = 18;
++	*p++ = 0x09;
++	put_unaligned_le64(from->low, p);
++	p += 8;
++	*p++ = 0x11;
++	put_unaligned_le64(from->high, p);
++	p += 8;
++	*p++ = 0x12;
++	*p++ = event_len;
++	*p++ = 0x0d;
++	put_unaligned_le32(msg_id, p);
++	p += 4;
++	*p++ = 0x11;
++	put_unaligned_le64(12345, p);
++	p += 8;
++	*p++ = 0x1a;
++	*p++ = payload_len;
++	memcpy(p, payload, payload_len);
++
++	return p + payload_len - buf;
++}
++
++static void ssc_requests(struct kunit *test)
++{
++	static const u8 find[] = {
++		0x0a, 18,
++		0x09, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
++		0x11, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
++		0x15, 0, 2, 0, 0, 0x1a, 4, 0x08, 1, 0x10, 0,
++		0x22, 12, 0x12, 10, 0x0a, 4, 'h', 'a', 'l', 'l', 0x10, 1, 0x18, 1,
++	};
++	static const u8 enable[] = {
++		0x0a, 18,
++		0x09, 0x22, 0x11, 0, 0, 0, 0, 0, 0,
++		0x11, 0x44, 0x33, 0, 0, 0, 0, 0, 0,
++		0x15, 2, 2, 0, 0, 0x1a, 4, 0x08, 1, 0x10, 0,
++		0x22, 2, 0x12, 0,
++	};
++	struct ssc_request req;
++
++	KUNIT_ASSERT_EQ(test, sizeof(find),
++			ssc_build_request(&req, &ssc_lookup_suid, SSC_MSG_SUID_REQUEST,
++					  ssc_find_hall, sizeof(ssc_find_hall)));
++	KUNIT_EXPECT_MEMEQ(test, &req, find, sizeof(find));
++
++	KUNIT_ASSERT_EQ(test, sizeof(enable),
++			ssc_build_request(&req, &test_hall, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0));
++	KUNIT_EXPECT_MEMEQ(test, &req, enable, sizeof(enable));
++}
++
++static void ssc_list(struct kunit *test)
++{
++	static const u8 other[] = { 0x0a, 4, 'g', 'y', 'r', 'o' };
++	struct ssc_message msg;
++	u8 buf[128];
++	size_t len;
++
++	len = test_indication(buf, &ssc_lookup_suid, SSC_MSG_SUID_EVENT,
++			      test_list, sizeof(test_list));
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, NULL, &msg));
++	KUNIT_EXPECT_TRUE(test, msg.has_list && msg.has_sensor && !msg.has_state);
++	KUNIT_EXPECT_TRUE(test, ssc_suid_equal(&msg.sensor, &test_hall));
++
++	/* No hall sensor yet */
++	len = test_indication(buf, &ssc_lookup_suid, SSC_MSG_SUID_EVENT, test_list, 6);
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, NULL, &msg));
++	KUNIT_EXPECT_TRUE(test, msg.has_list && !msg.has_sensor);
++
++	/* A list of something else, and a list from another sensor */
++	len = test_indication(buf, &ssc_lookup_suid, SSC_MSG_SUID_EVENT, other, sizeof(other));
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, NULL, &msg));
++	KUNIT_EXPECT_FALSE(test, msg.has_list);
++	len = test_indication(buf, &test_hall, SSC_MSG_SUID_EVENT,
++			      test_list, sizeof(test_list));
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, &test_hall, &msg));
++	KUNIT_EXPECT_FALSE(test, msg.has_list);
++}
++
++static void ssc_state(struct kunit *test)
++{
++	static const u8 near[] = { 0x08, 1, 0x10, 3 };
++	static const u8 far[] = { 0x08, 0, 0x10, 3 };
++	struct ssc_message msg;
++	u8 buf[128];
++	size_t len;
++
++	len = test_indication(buf, &test_hall, SSC_MSG_HALL_EVENT, near, sizeof(near));
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, &test_hall, &msg));
++	KUNIT_EXPECT_TRUE(test, msg.has_state && msg.near);
++	KUNIT_EXPECT_EQ(test, 3, msg.status);
++
++	/* Not from the hall sensor */
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, NULL, &msg));
++	KUNIT_EXPECT_FALSE(test, msg.has_state);
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, &ssc_lookup_suid, &msg));
++	KUNIT_EXPECT_FALSE(test, msg.has_state);
++
++	len = test_indication(buf, &test_hall, SSC_MSG_HALL_EVENT, far, sizeof(far));
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(buf, len, &test_hall, &msg));
++	KUNIT_EXPECT_TRUE(test, msg.has_state && !msg.near);
++
++	/* The state is missing */
++	len = test_indication(buf, &test_hall, SSC_MSG_HALL_EVENT, near + 2, 2);
++	KUNIT_EXPECT_EQ(test, -EBADMSG, ssc_decode(buf, len, &test_hall, &msg));
++}
++
++static void ssc_response(struct kunit *test)
++{
++	u8 refused[] = { QMI_RESPONSE, 7, 0, 0x20, 0, 7, 0, 0x02, 4, 0, 1, 0, 3, 0 };
++	struct ssc_message msg;
++
++	KUNIT_ASSERT_EQ(test, 0, ssc_decode(refused, sizeof(refused), NULL, &msg));
++	KUNIT_EXPECT_TRUE(test, msg.is_response);
++	KUNIT_EXPECT_EQ(test, 7, msg.txn);
++	KUNIT_EXPECT_EQ(test, 1, msg.result);
++	KUNIT_EXPECT_EQ(test, 3, msg.error);
++}
++
++/*
++ * Every shortened message is an error, and no changed byte may lead to a read
++ * outside of the message. KASAN sees that because each copy has its own size.
++ */
++static void ssc_damaged(struct kunit *test)
++{
++	struct ssc_message msg;
++	size_t len, i;
++	u8 buf[128];
++	u8 *copy;
++
++	len = test_indication(buf, &ssc_lookup_suid, SSC_MSG_SUID_EVENT,
++			      test_list, sizeof(test_list));
++	copy = kunit_kmalloc(test, len, GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, copy);
++
++	for (i = 0; i < len; i++) {
++		u8 *cut = kunit_kmemdup(test, buf, i, GFP_KERNEL);
++
++		KUNIT_ASSERT_NOT_NULL(test, cut);
++		KUNIT_EXPECT_EQ(test, -EBADMSG, ssc_decode(cut, i, NULL, &msg));
++	}
++
++	for (i = 0; i < len * 256; i++) {
++		memcpy(copy, buf, len);
++		copy[i / 256] = i;
++		ssc_decode(copy, len, &test_hall, &msg);
++	}
++}
++
++static struct kunit_case ssc_lid_cases[] = {
++	KUNIT_CASE(ssc_requests),
++	KUNIT_CASE(ssc_list),
++	KUNIT_CASE(ssc_state),
++	KUNIT_CASE(ssc_response),
++	KUNIT_CASE(ssc_damaged),
++	{ }
++};
++
++static struct kunit_suite ssc_lid_suite = {
++	.name = "qcom-ssc-lid",
++	.test_cases = ssc_lid_cases,
++};
++kunit_test_suite(ssc_lid_suite);
+diff --git a/drivers/input/misc/qcom-ssc-lid.c b/drivers/input/misc/qcom-ssc-lid.c
+new file mode 100644
+index 000000000..89042eec9
+--- /dev/null
++++ b/drivers/input/misc/qcom-ssc-lid.c
+@@ -0,0 +1,775 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Lid switch from the hall sensor of a Qualcomm sensor DSP
++ *
++ * On SoCs since the SDM845 the sensors belong to firmware on a DSP, the
++ * Snapdragon Sensor Core (SSC). Clients talk to it with QMI messages over
++ * QRTR; the payload of these is protobuf. Every sensor has a 128 bit id. A
++ * lookup sensor with a fixed id finds the others by their data type and tells
++ * when new ones appear. The hall sensor sends its state when it is enabled, and
++ * then every change.
++ *
++ * The three messages used here are small and never change, so they are packed
++ * structures and a strict reader, not a protobuf library.
++ */
++
++#include <linux/array_size.h>
++#include <linux/cleanup.h>
++#include <linux/input.h>
++#include <linux/minmax.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/property.h>
++#include <linux/qrtr.h>
++#include <linux/soc/qcom/qmi.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#define SSC_QMI_SERVICE			400
++
++/* QMI messages */
++#define SSC_QMI_CONTROL			0x20
++#define SSC_QMI_REPORT_SMALL		0x21
++#define SSC_QMI_REPORT_LARGE		0x22
++
++#define SSC_QMI_TLV_PAYLOAD		0x01	/* in a request */
++#define SSC_QMI_TLV_RESULT		0x02	/* in a response */
++#define SSC_QMI_TLV_REPORT		0x02	/* in an indication */
++#define SSC_QMI_TLV_REPORT_TYPE		0x10
++#define SSC_QMI_REPORT_TYPE_LARGE	1
++
++/* Messages to and from sensors */
++#define SSC_MSG_SUID_REQUEST		512
++#define SSC_MSG_ENABLE_ON_CHANGE	514
++#define SSC_MSG_SUID_EVENT		768
++#define SSC_MSG_HALL_EVENT		770
++
++#define SSC_HALL_TYPE			"hall"
++#define SSC_HALL_NEAR			1
++#define SSC_HALL_UNRELIABLE		0
++
++/* The events used here have about 100 bytes; longer messages are dropped. */
++#define SSC_RECV_SIZE			2048
++
++/* Requests are repeated after 5, 10, 20, 40, 60, 60... seconds. */
++#define SSC_RETRY_FIRST_SEC		5
++#define SSC_RETRY_LIMIT_SEC		60
++#define SSC_MAX_TRIES			8
++
++struct ssc_suid {
++	u64 low;
++	u64 high;
++};
++
++static const struct ssc_suid ssc_lookup_suid = {
++	.low = 0xababababababababULL,
++	.high = 0xababababababababULL,
++};
++
++static bool ssc_suid_equal(const struct ssc_suid *a, const struct ssc_suid *b)
++{
++	return a->low == b->low && a->high == b->high;
++}
++
++/*
++ * Protobuf: a field starts with a key, which is the field number and the type
++ * of what follows.
++ */
++enum pb_type {
++	PB_VARINT = 0,
++	PB_FIXED64 = 1,
++	PB_BYTES = 2,
++	PB_FIXED32 = 5,
++};
++
++#define PB_KEY(field, type)	((field) << 3 | (type))
++
++/* A request to a sensor, with room for the largest payload. */
++struct ssc_request {
++	u8 suid_key;
++	u8 suid_len;
++	u8 low_key;
++	__le64 low;
++	u8 high_key;
++	__le64 high;
++	u8 msg_id_key;
++	__le32 msg_id;
++	u8 config_key;
++	u8 config_len;
++	u8 processor_key;
++	u8 processor;
++	u8 suspend_key;
++	u8 suspend;
++	u8 body_key;
++	u8 body_len;
++	u8 payload_key;
++	u8 payload_len;
++	u8 payload[10];
++} __packed;
++
++#define SSC_REQUEST_LEN(payload_len) \
++	(offsetof(struct ssc_request, payload) + (payload_len))
++
++/* Report the hall sensor, and later changes; only the default one. */
++static const u8 ssc_find_hall[] = {
++	PB_KEY(1, PB_BYTES), 4, 'h', 'a', 'l', 'l',
++	PB_KEY(2, PB_VARINT), 1,
++	PB_KEY(3, PB_VARINT), 1,
++};
++static_assert(sizeof(ssc_find_hall) == sizeof_field(struct ssc_request, payload));
++
++/* Returns the length of the request. */
++static size_t ssc_build_request(struct ssc_request *req, const struct ssc_suid *suid,
++				u32 msg_id, const u8 *payload, size_t payload_len)
++{
++	*req = (struct ssc_request) {
++		.suid_key = PB_KEY(1, PB_BYTES),
++		.suid_len = 18,
++		.low_key = PB_KEY(1, PB_FIXED64),
++		.low = cpu_to_le64(suid->low),
++		.high_key = PB_KEY(2, PB_FIXED64),
++		.high = cpu_to_le64(suid->high),
++		.msg_id_key = PB_KEY(2, PB_FIXED32),
++		.msg_id = cpu_to_le32(msg_id),
++		.config_key = PB_KEY(3, PB_BYTES),
++		.config_len = 4,
++		/* The client runs on the application CPUs. */
++		.processor_key = PB_KEY(1, PB_VARINT),
++		.processor = 1,
++		/* Send events also while they sleep. */
++		.suspend_key = PB_KEY(2, PB_VARINT),
++		.suspend = 0,
++		.body_key = PB_KEY(4, PB_BYTES),
++		.body_len = 2 + payload_len,
++		.payload_key = PB_KEY(2, PB_BYTES),
++		.payload_len = payload_len,
++	};
++	memcpy(req->payload, payload, payload_len);
++
++	return SSC_REQUEST_LEN(payload_len);
++}
++
++struct pb_field {
++	u32 number;
++	enum pb_type type;
++	u64 value;		/* all but PB_BYTES */
++	const u8 *data;		/* PB_BYTES */
++	size_t len;
++};
++
++struct pb_reader {
++	const u8 *pos;
++	size_t left;
++};
++
++static int pb_read_varint(struct pb_reader *r, u64 *value)
++{
++	unsigned int shift;
++	u8 byte;
++
++	*value = 0;
++	for (shift = 0; shift < 64; shift += 7) {
++		if (!r->left)
++			return -EBADMSG;
++		byte = *r->pos++;
++		r->left--;
++		/* The tenth byte has room for one bit only. */
++		if (shift == 63 && byte > 1)
++			return -EBADMSG;
++		*value |= (u64)(byte & 0x7f) << shift;
++		if (!(byte & 0x80))
++			return 0;
++	}
++
++	return -EBADMSG;
++}
++
++/* Returns 1 for a field, 0 at the end, or an error. */
++static int pb_next(struct pb_reader *r, struct pb_field *f)
++{
++	u64 value;
++	int ret;
++
++	if (!r->left)
++		return 0;
++
++	ret = pb_read_varint(r, &value);
++	if (ret)
++		return ret;
++	if (value > U32_MAX || !(value >> 3))
++		return -EBADMSG;
++	f->number = value >> 3;
++	f->type = value & 7;
++
++	switch (f->type) {
++	case PB_VARINT:
++		ret = pb_read_varint(r, &f->value);
++		return ret ?: 1;
++	case PB_FIXED64:
++		f->len = 8;
++		break;
++	case PB_FIXED32:
++		f->len = 4;
++		break;
++	case PB_BYTES:
++		ret = pb_read_varint(r, &value);
++		if (ret)
++			return ret;
++		if (value > r->left)
++			return -EBADMSG;
++		f->len = value;
++		break;
++	default:
++		return -EBADMSG;
++	}
++
++	if (f->len > r->left)
++		return -EBADMSG;
++	f->data = r->pos;
++	r->pos += f->len;
++	r->left -= f->len;
++
++	if (f->type == PB_FIXED64)
++		f->value = get_unaligned_le64(f->data);
++	else if (f->type == PB_FIXED32)
++		f->value = get_unaligned_le32(f->data);
++
++	return 1;
++}
++
++static bool pb_is(const struct pb_field *f, u32 number, enum pb_type type)
++{
++	return f->number == number && f->type == type;
++}
++
++static struct pb_reader pb_enter(const struct pb_field *f)
++{
++	return (struct pb_reader) { .pos = f->data, .left = f->len };
++}
++
++struct ssc_message {
++	/* Answer to a request */
++	bool is_response;
++	u16 txn;
++	u16 result;
++	u16 error;
++
++	/* The lookup sensor's list of hall sensors; it can be empty. */
++	bool has_list;
++	bool has_sensor;
++	struct ssc_suid sensor;
++
++	/* State of the hall sensor */
++	bool has_state;
++	bool near;
++	u64 status;
++};
++
++static int ssc_decode_suid(struct pb_reader r, struct ssc_suid *suid)
++{
++	bool low = false, high = false;
++	struct pb_field f;
++	int ret;
++
++	while ((ret = pb_next(&r, &f)) > 0) {
++		if (pb_is(&f, 1, PB_FIXED64)) {
++			suid->low = f.value;
++			low = true;
++		} else if (pb_is(&f, 2, PB_FIXED64)) {
++			suid->high = f.value;
++			high = true;
++		}
++	}
++
++	return ret ?: low && high ? 0 : -EBADMSG;
++}
++
++static int ssc_decode_list(struct pb_reader r, struct ssc_message *msg)
++{
++	bool is_hall = false, has_sensor = false;
++	struct ssc_suid sensor, suid;
++	struct pb_field f;
++	int ret;
++
++	while ((ret = pb_next(&r, &f)) > 0) {
++		if (pb_is(&f, 1, PB_BYTES)) {
++			is_hall = f.len == strlen(SSC_HALL_TYPE) &&
++				  !memcmp(f.data, SSC_HALL_TYPE, f.len);
++		} else if (pb_is(&f, 2, PB_BYTES)) {
++			ret = ssc_decode_suid(pb_enter(&f), &suid);
++			if (ret)
++				return ret;
++			if (!has_sensor)
++				sensor = suid;
++			has_sensor = true;
++		}
++	}
++	if (ret || !is_hall)
++		return ret;
++
++	msg->has_list = true;
++	msg->has_sensor = has_sensor;
++	if (has_sensor)
++		msg->sensor = sensor;
++
++	return 0;
++}
++
++static int ssc_decode_state(struct pb_reader r, struct ssc_message *msg)
++{
++	u64 status = SSC_HALL_UNRELIABLE;
++	bool has_state = false;
++	struct pb_field f;
++	bool near;
++	int ret;
++
++	while ((ret = pb_next(&r, &f)) > 0) {
++		if (pb_is(&f, 1, PB_VARINT)) {
++			near = f.value == SSC_HALL_NEAR;
++			has_state = true;
++		} else if (pb_is(&f, 2, PB_VARINT)) {
++			status = f.value;
++		}
++	}
++	if (ret)
++		return ret;
++	if (!has_state)
++		return -EBADMSG;
++
++	msg->has_state = true;
++	msg->near = near;
++	msg->status = status;
++
++	return 0;
++}
++
++static int ssc_decode_event(struct pb_reader r, const struct ssc_suid *from,
++			    const struct ssc_suid *hall, struct ssc_message *msg)
++{
++	struct pb_reader payload = { };
++	bool has_id = false;
++	struct pb_field f;
++	u32 msg_id = 0;
++	int ret;
++
++	while ((ret = pb_next(&r, &f)) > 0) {
++		if (pb_is(&f, 1, PB_FIXED32)) {
++			msg_id = f.value;
++			has_id = true;
++		} else if (pb_is(&f, 3, PB_BYTES)) {
++			payload = pb_enter(&f);
++		}
++	}
++	if (ret)
++		return ret;
++	if (!has_id)
++		return -EBADMSG;
++
++	if (msg_id == SSC_MSG_SUID_EVENT && ssc_suid_equal(from, &ssc_lookup_suid))
++		return ssc_decode_list(payload, msg);
++	if (msg_id == SSC_MSG_HALL_EVENT && hall && ssc_suid_equal(from, hall))
++		return ssc_decode_state(payload, msg);
++
++	return 0;
++}
++
++static int ssc_decode_report(struct pb_reader report, const struct ssc_suid *hall,
++			     struct ssc_message *msg)
++{
++	struct pb_reader r = report;
++	bool has_from = false;
++	struct ssc_suid from;
++	struct pb_field f;
++	int ret;
++
++	while ((ret = pb_next(&r, &f)) > 0) {
++		if (pb_is(&f, 1, PB_BYTES)) {
++			ret = ssc_decode_suid(pb_enter(&f), &from);
++			if (ret)
++				return ret;
++			has_from = true;
++		}
++	}
++	if (ret)
++		return ret;
++	if (!has_from)
++		return -EBADMSG;
++
++	/* One report can have several events; the last state counts. */
++	r = report;
++	while (pb_next(&r, &f) > 0) {
++		if (pb_is(&f, 2, PB_BYTES)) {
++			ret = ssc_decode_event(pb_enter(&f), &from, hall, msg);
++			if (ret)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * Decode a complete QMI message. Not with the tables of the QMI helpers, which
++ * do not compare the length of an array with the length of the message. @hall is
++ * the id of the hall sensor, or NULL. Messages of no interest leave @msg empty.
++ */
++static int ssc_decode(const void *data, size_t len, const struct ssc_suid *hall,
++		      struct ssc_message *msg)
++{
++	const struct qmi_header *hdr = data;
++	const u8 *tlv, *value = NULL;
++	size_t left, tlv_len, value_len = 0;
++	bool response, report;
++	u16 msg_id;
++
++	memset(msg, 0, sizeof(*msg));
++
++	if (len < sizeof(*hdr))
++		return -EBADMSG;
++	left = le16_to_cpu(hdr->msg_len);
++	if (left > len - sizeof(*hdr))
++		return -EBADMSG;
++
++	msg_id = le16_to_cpu(hdr->msg_id);
++	response = hdr->type == QMI_RESPONSE && msg_id == SSC_QMI_CONTROL;
++	report = hdr->type == QMI_INDICATION &&
++		 (msg_id == SSC_QMI_REPORT_SMALL || msg_id == SSC_QMI_REPORT_LARGE);
++	if (!response && !report)
++		return 0;
++
++	/* Type, 16 bit length, value */
++	for (tlv = data + sizeof(*hdr); left; tlv += 3 + tlv_len, left -= 3 + tlv_len) {
++		if (left < 3)
++			return -EBADMSG;
++		tlv_len = get_unaligned_le16(tlv + 1);
++		if (tlv_len > left - 3)
++			return -EBADMSG;
++		if (tlv[0] == (response ? SSC_QMI_TLV_RESULT : SSC_QMI_TLV_REPORT)) {
++			value = tlv + 3;
++			value_len = tlv_len;
++		}
++	}
++
++	if (response) {
++		if (value_len != 4)
++			return -EBADMSG;
++		msg->is_response = true;
++		msg->txn = le16_to_cpu(hdr->txn_id);
++		msg->result = get_unaligned_le16(value);
++		msg->error = get_unaligned_le16(value + 2);
++		return 0;
++	}
++
++	if (value_len < 2 || get_unaligned_le16(value) != value_len - 2)
++		return -EBADMSG;
++
++	return ssc_decode_report((struct pb_reader) { value + 2, value_len - 2 }, hall, msg);
++}
++
++struct ssc_qmi_control {
++	u32 payload_len;
++	u8 payload[sizeof(struct ssc_request)];
++	u8 report_type_valid;
++	u8 report_type;
++};
++
++#define SSC_QMI_CONTROL_LEN	(3 + 2 + sizeof(struct ssc_request) + 3 + 1)
++
++static const struct qmi_elem_info ssc_qmi_control_ei[] = {
++	{
++		.data_type	= QMI_DATA_LEN,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u16),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= SSC_QMI_TLV_PAYLOAD,
++		.offset		= offsetof(struct ssc_qmi_control, payload_len),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= sizeof(struct ssc_request),
++		.elem_size	= sizeof(u8),
++		.array_type	= VAR_LEN_ARRAY,
++		.tlv_type	= SSC_QMI_TLV_PAYLOAD,
++		.offset		= offsetof(struct ssc_qmi_control, payload),
++	},
++	{
++		.data_type	= QMI_OPT_FLAG,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= SSC_QMI_TLV_REPORT_TYPE,
++		.offset		= offsetof(struct ssc_qmi_control, report_type_valid),
++	},
++	{
++		.data_type	= QMI_UNSIGNED_1_BYTE,
++		.elem_len	= 1,
++		.elem_size	= sizeof(u8),
++		.array_type	= NO_ARRAY,
++		.tlv_type	= SSC_QMI_TLV_REPORT_TYPE,
++		.offset		= offsetof(struct ssc_qmi_control, report_type),
++	},
++	{ }
++};
++
++struct ssc_lid {
++	struct device *dev;
++	struct input_dev *input;
++	struct qmi_handle qmi;
++	struct delayed_work request_work;
++
++	/* Protects what follows: messages and the work run in different queues. */
++	struct mutex lock;
++	struct sockaddr_qrtr server;
++	bool has_server;
++	struct ssc_suid sensor;
++	bool has_sensor;
++	bool enabled;
++	int txn;		/* of the last request */
++	unsigned int tries;
++	bool closed;
++};
++
++static void ssc_lid_start(struct ssc_lid *lid)
++{
++	lid->tries = 0;
++	mod_delayed_work(system_dfl_wq, &lid->request_work, 0);
++}
++
++static int ssc_lid_send(struct ssc_lid *lid)
++{
++	struct ssc_qmi_control control = {
++		.report_type_valid = true,
++		.report_type = SSC_QMI_REPORT_TYPE_LARGE,
++	};
++	struct ssc_request *req = (struct ssc_request *)control.payload;
++	struct qmi_txn txn;
++	int ret;
++
++	if (lid->has_sensor)
++		control.payload_len = ssc_build_request(req, &lid->sensor,
++							SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
++	else
++		control.payload_len = ssc_build_request(req, &ssc_lookup_suid,
++							SSC_MSG_SUID_REQUEST, ssc_find_hall,
++							sizeof(ssc_find_hall));
++
++	ret = qmi_txn_init(&lid->qmi, &txn, NULL, NULL);
++	if (ret < 0)
++		return ret;
++	lid->txn = txn.id;
++	ret = qmi_send_request(&lid->qmi, &lid->server, &txn, SSC_QMI_CONTROL,
++			       SSC_QMI_CONTROL_LEN, ssc_qmi_control_ei, &control);
++	/* Nobody waits; ssc_lid_message() compares the number. */
++	qmi_txn_cancel(&txn);
++
++	return ret;
++}
++
++/*
++ * Find the sensor, then enable it. The hub tells when a hall sensor appears, so
++ * the repetition only covers what gets lost while the DSP starts.
++ */
++static void ssc_lid_request_work(struct work_struct *work)
++{
++	struct ssc_lid *lid = container_of(to_delayed_work(work), struct ssc_lid, request_work);
++	int ret;
++
++	guard(mutex)(&lid->lock);
++
++	if (!lid->has_server || lid->enabled)
++		return;
++
++	if (lid->tries == SSC_MAX_TRIES) {
++		dev_warn(lid->dev, "the sensor hub has no hall sensor yet\n");
++		return;
++	}
++
++	ret = ssc_lid_send(lid);
++	if (ret)
++		dev_dbg(lid->dev, "request failed: %d\n", ret);
++
++	queue_delayed_work(system_dfl_wq, &lid->request_work,
++			   secs_to_jiffies(min(SSC_RETRY_FIRST_SEC << lid->tries,
++					       SSC_RETRY_LIMIT_SEC)));
++	lid->tries++;
++}
++
++static void ssc_lid_report(struct ssc_lid *lid, bool closed)
++{
++	lid->closed = closed;
++	input_report_switch(lid->input, SW_LID, closed);
++	input_sync(lid->input);
++}
++
++static void ssc_lid_message(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
++			    const void *data, size_t len)
++{
++	struct ssc_lid *lid = container_of(qmi, struct ssc_lid, qmi);
++	struct ssc_message msg;
++	bool closed;
++
++	guard(mutex)(&lid->lock);
++
++	if (!lid->has_server || sq->sq_node != lid->server.sq_node ||
++	    sq->sq_port != lid->server.sq_port)
++		return;
++
++	if (ssc_decode(data, len, lid->has_sensor ? &lid->sensor : NULL, &msg)) {
++		dev_warn_ratelimited(lid->dev, "malformed message of %zu bytes\n", len);
++		return;
++	}
++
++	if (msg.is_response && msg.txn == lid->txn) {
++		if (msg.result == QMI_RESULT_SUCCESS_V01) {
++			lid->enabled = lid->has_sensor;
++			if (lid->enabled)
++				cancel_delayed_work(&lid->request_work);
++		} else {
++			/* Look for the sensor again at the next try. */
++			dev_dbg(lid->dev, "request refused, error %u\n", msg.error);
++			lid->has_sensor = false;
++		}
++	}
++
++	if (msg.has_list && msg.has_sensor &&
++	    !(lid->has_sensor && ssc_suid_equal(&lid->sensor, &msg.sensor))) {
++		lid->sensor = msg.sensor;
++		lid->has_sensor = true;
++		lid->enabled = false;
++		ssc_lid_start(lid);
++	}
++
++	if (msg.has_state && msg.status != SSC_HALL_UNRELIABLE) {
++		closed = msg.near;
++		/* Like other lid switches: closing does not wake the system. */
++		if (lid->closed && !closed)
++			pm_wakeup_hard_event(lid->dev);
++		ssc_lid_report(lid, closed);
++	}
++}
++
++static int ssc_lid_new_server(struct qmi_handle *qmi, struct qmi_service *service)
++{
++	struct ssc_lid *lid = container_of(qmi, struct ssc_lid, qmi);
++
++	guard(mutex)(&lid->lock);
++
++	if (lid->has_server)
++		return -EBUSY;
++
++	lid->server = (struct sockaddr_qrtr) {
++		.sq_family = AF_QIPCRTR,
++		.sq_node = service->node,
++		.sq_port = service->port,
++	};
++	lid->has_server = true;
++	lid->has_sensor = false;
++	lid->enabled = false;
++	ssc_lid_start(lid);
++
++	return 0;
++}
++
++/* The DSP stopped. The power key must work, so the lid counts as open. */
++static void ssc_lid_del_server(struct qmi_handle *qmi, struct qmi_service *service)
++{
++	struct ssc_lid *lid = container_of(qmi, struct ssc_lid, qmi);
++
++	guard(mutex)(&lid->lock);
++
++	lid->has_server = false;
++	lid->has_sensor = false;
++	lid->enabled = false;
++	ssc_lid_report(lid, false);
++}
++
++static const struct qmi_ops ssc_lid_qmi_ops = {
++	.new_server = ssc_lid_new_server,
++	.del_server = ssc_lid_del_server,
++	.msg_handler = ssc_lid_message,
++};
++
++static int ssc_lid_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ssc_lid *lid;
++	int ret;
++
++	lid = devm_kzalloc(dev, sizeof(*lid), GFP_KERNEL);
++	if (!lid)
++		return -ENOMEM;
++
++	lid->dev = dev;
++	platform_set_drvdata(pdev, lid);
++	INIT_DELAYED_WORK(&lid->request_work, ssc_lid_request_work);
++	ret = devm_mutex_init(dev, &lid->lock);
++	if (ret)
++		return ret;
++
++	lid->input = devm_input_allocate_device(dev);
++	if (!lid->input)
++		return -ENOMEM;
++
++	lid->input->name = "Cover switch of the sensor DSP";
++	lid->input->phys = "qcom-ssc-lid/input0";
++	lid->input->id.bustype = BUS_HOST;
++	input_set_capability(lid->input, EV_SW, SW_LID);
++
++	ret = qmi_handle_init(&lid->qmi, SSC_RECV_SIZE, &ssc_lid_qmi_ops, NULL);
++	if (ret)
++		return dev_err_probe(dev, ret, "no QMI client\n");
++
++	device_init_wakeup(dev, device_property_read_bool(dev, "wakeup-source"));
++
++	ret = input_register_device(lid->input);
++	if (ret)
++		goto err_release;
++
++	ret = qmi_add_lookup(&lid->qmi, SSC_QMI_SERVICE, 0, 0);
++	if (ret)
++		goto err_release;
++
++	return 0;
++
++err_release:
++	qmi_handle_release(&lid->qmi);
++	device_init_wakeup(dev, false);
++
++	return ret;
++}
++
++static void ssc_lid_remove(struct platform_device *pdev)
++{
++	struct ssc_lid *lid = platform_get_drvdata(pdev);
++
++	disable_delayed_work_sync(&lid->request_work);
++	qmi_handle_release(&lid->qmi);
++	device_init_wakeup(&pdev->dev, false);
++}
++
++static const struct of_device_id ssc_lid_of_match[] = {
++	{ .compatible = "lenovo,tb371fc-cover-switch" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ssc_lid_of_match);
++
++static struct platform_driver ssc_lid_driver = {
++	.probe = ssc_lid_probe,
++	.remove = ssc_lid_remove,
++	.driver = {
++		.name = "qcom-ssc-lid",
++		.of_match_table = ssc_lid_of_match,
++	},
++};
++module_platform_driver(ssc_lid_driver);
++
++#if IS_ENABLED(CONFIG_INPUT_QCOM_SSC_LID_KUNIT_TEST)
++#include "qcom-ssc-lid-test.c"
++#endif
++
++MODULE_DESCRIPTION("Lid switch from the hall sensor of a Qualcomm sensor DSP");
++MODULE_LICENSE("GPL");
