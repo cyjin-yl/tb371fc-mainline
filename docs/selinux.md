@@ -1,6 +1,6 @@
 # SELinux, and the way back when a system does not start
 
-State: 2026-12-25. The kernel has SELinux from image `sel1` on. A root decides for itself: with `SELINUX=disabled` nothing changes.
+State: 2026-12-25. The kernel has SELinux from image `sel1` on. The tablet runs *permissive*; *enforcing* has not been tried yet. A root decides for itself: with `SELINUX=disabled` nothing changes.
 
 ## Switch it on
 
@@ -8,6 +8,7 @@ On a root that was set up without SELinux ([`settings/selinux/install.sh`](../se
 
 1. `install.sh label` writes the labels. It takes some minutes and works on an old kernel too.
 2. `install.sh on` sets *permissive* and installs the start counter. Restart.
+   `on` also loads the policy module `tb371fc` (below).
    If the next start shows text about *Relabeling*, wait: Fedora labels the whole root again without network or desktop, and restarts by itself. Every start with SELinux off asks for this with the file `/.autorelabel`. `on` removes it, because the labels are fresh; a later start with SELinux off brings it back.
 3. Use the tablet: sound, cameras, fingerprint, suspend, containers. *Permissive* refuses nothing, it only writes down what it would refuse. `install.sh check` lists that.
 4. `install.sh enforce` when the list is empty. It refuses if not.
@@ -27,6 +28,21 @@ In this order, the mildest first:
 | Another kernel image | Write the image before the last one to `recovery_a` from Android ([device testing](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/device-testing.md)) | kernel, modules, boot menu |
 
 A frozen kernel is a different case: the watchdog restarts the tablet after 30 s, and that counts as a start that failed.
+
+## Measured on the tablet
+
+First start with `sel1` (2026-12-25), permissive:
+
+- Fedora labelled the whole root again (2 min 33 s, black text screen) because of `/.autorelabel`, and restarted by itself. The boot menu's stored default was Android, so nobody saw Fedora come back. The drop-in `50-tb371fc-relabel.conf` now asks the boot menu for Fedora once, before that restart.
+- After it: no failed unit, modules and firmware in RAM have the right labels, `boot-tries` is gone one minute after the start.
+- Nine refusals, all from two programs, both peculiar to this tablet:
+
+| Who | What | Why | Now |
+|---|---|---|---|
+| `iio-sensor-proxy` | read `passwd`, send to the journal, pass a directory it does not own | It is the version for the sensor hub: it opens more than the policy for the usual one knows | allowed in `tb371fc.cil`; no refusal after a restart of the service |
+| `alsactl`, started by udev | its lock files in `/run/lock` got another type than the policy expects | Fedora starts it from its own unit, our sound card comes up later through udev | file transition in `tb371fc.cil`; to be confirmed at the next start |
+
+Before *enforcing*: suspend, sound, camera, fingerprint and a container under *permissive*, then `install.sh check` must be empty.
 
 ## How it works
 
