@@ -3,8 +3,9 @@
 // be sent and answers with zeros. With FP_FD, the number of an open
 // /dev/tb371fc-fp, it sends the commands listed in FP_ALLOW and refuses all others.
 #include "bionic.h"
-struct xfer { uint64_t req, rsp, data; uint32_t req_len, rsp_len, data_len, listener; };	/* linux/tb371fc-fp.h */
-#define FP_XFER 0xc0284671
+struct xfer { uint64_t req, rsp, data, service; uint32_t req_len, rsp_len, data_len, service_len, service_id, reserved; };	/* linux/tb371fc-fp.h */
+#define FP_XFER 0xc0384671
+#include "files.h"
 #define DATA_LEN 1597440
 #define CMD_ID 8	/* word of the request */
 int ioctl(int, int, ...);
@@ -48,9 +49,11 @@ int QSEECom_send_modified_cmd(struct handle *h, void *s, uint32_t sl, void *r, u
 	} else if (!allowed(id)) {
 		dprintf(2, "QSEE command %u refused by us\n", id); ret = -1;
 	} else {
-		struct xfer x = { (uintptr_t)s, (uintptr_t)r, (uintptr_t)m, sl, rl, DATA_LEN, 0 };
-		ret = ioctl(device(), FP_XFER, &x);
-		dprintf(2, "QSEE command %u = %d errno %d service %x\n", id, ret, ret ? *__errno() : 0, x.listener);
+		struct xfer x = { (uintptr_t)s, (uintptr_t)r, (uintptr_t)m, 0, sl, rl, DATA_LEN };
+		static unsigned char service[SERVICE_LEN];
+		if (getenv("FP_STORE")) { x.service = (uintptr_t)service; x.service_len = SERVICE_LEN; }
+		while ((ret = ioctl(device(), FP_XFER, &x)) == 1) serve(x.service_id, service);
+		dprintf(2, "QSEE command %u = %d errno %d service %x\n", id, ret, ret ? *__errno() : 0, x.service_id);
 		dump(" answer", r, rl); dump(" buffer", (void *)m, 192);
 	}
 	munmap(m, DATA_LEN); return ret;
