@@ -20,13 +20,13 @@ hold_ufs() {
 		if [ -w "$p/power/control" ] && [ -w "$p/clkgate_enable" ]; then
 			if printf '%s\n' on >"$p/power/control" && printf '%s\n' 0 >"$p/clkgate_enable" &&
 			   [ "$(cat "$p/power/control")" = on ] && [ "$(cat "$p/clkgate_enable")" = 0 ]; then
-				echo "TB371FC-R38B UFS HOLD VERIFIED power=on clkgate=0" >/dev/kmsg
+				echo "<6>TB371FC-R38B UFS HOLD VERIFIED power=on clkgate=0" >/dev/kmsg
 				return 0
 			fi
 		fi
 		i=$((i+1)); sleep 1
 	done
-	echo "TB371FC-R38B UFS HOLD FAILED, no write qualified" >/dev/kmsg
+	echo "<3>TB371FC-R38B UFS HOLD FAILED, no write qualified" >/dev/kmsg
 	return 1
 }
 grep -qw 'tb.ufs_hold=0' /proc/cmdline || hold_ufs &
@@ -35,7 +35,8 @@ grep -qw 'tb.ufs_hold=0' /proc/cmdline || hold_ufs &
 # Visible proof that userspace runs: white band at the top of the panel.
 paint() { :; }
 : no paint
-say() { echo "$*" > /dev/kmsg 2>/dev/null; echo "$*" > /dev/tty0 2>/dev/null; }
+# <6>: information. Without it the kernel takes a line for a warning, and Plymouth shows it in colour.
+say() { echo "<6>$*" > /dev/kmsg 2>/dev/null; echo "$*" > /dev/tty0 2>/dev/null; }
 say "TB371FC-R38B USERSPACE UP $(cat /proc/uptime)"
 ls /dev/watchdog* > /run/wdt.list 2>&1
 sdlog() { :; }
@@ -100,7 +101,7 @@ coldplug() {
 		find /sys/devices -name modalias -exec cat {} + 2>/dev/null | sort -u | xargs modprobe -a -q 2>/dev/null
 		sleep 1
 	done
-	echo "TB371FC-R38B coldplug: $(cut -d' ' -f1 /proc/modules | wc -l) modules" > /dev/kmsg
+	echo "<6>TB371FC-R38B coldplug: $(cut -d' ' -f1 /proc/modules | wc -l) modules" > /dev/kmsg
 }
 # Power key and Vol- (pon children) and reboot modes (bootloader) need qcom-pon.
 modprobe qcom-pon 2>/dev/null || insmod $(find /lib/modules -name qcom-pon.ko) 2>/dev/null
@@ -189,6 +190,8 @@ rootboot() {
 	# changes nothing on the root: a debug drop-in such as
 	# run/systemd/system/tb-bootreport.service.d/*.conf lasts one boot.
 	[ -d $L/run ] && cp -r $L/run/. /run/ 2>/dev/null && say "TB371FC-R38B card run/ copied"
+	# exFAT makes every file executable, which systemd reports for unit files.
+	[ -d /run/systemd/system ] && find /run/systemd/system -type f \( -name '*.conf' -o -name '*.service' -o -name '*.timer' -o -name '*.path' \) -exec chmod 644 {} +
 	if [ -d /newroot/mnt/sd ]; then mount --move /sd /newroot/mnt/sd; else umount /sd; fi
 	kill -9 -1
 	sleep 1
