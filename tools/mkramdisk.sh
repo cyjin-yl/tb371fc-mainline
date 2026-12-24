@@ -9,7 +9,7 @@
 #
 # Environment (all required unless noted):
 #   BUSYBOX   a static aarch64 busybox
-#   BOOTMENU  tb-bootmenu, static aarch64 (see tb371fc-index docs/toolchain.md)
+#   BOOTMENU  tb-bootmenu, static aarch64 (tools/tb-bootmenu)
 #   FIRMWARE  the tree made by tools/extract-firmware.sh
 #   GT        optional: static aarch64 gt (libusbgx) for the USB gadget shell
 #   KERNEL_SRC optional: the source tree, for modules_install (default: OUT's source link)

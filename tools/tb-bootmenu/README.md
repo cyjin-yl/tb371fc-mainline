@@ -1,6 +1,6 @@
 # tb-bootmenu: the TB371FC pre-boot menu
 
-`recovery_a` holds our Linux 6.12 kernel and an initramfs. With this tool it is the tablet's real recovery: a boot menu that starts the systems on the microSD card or the tablet's own targets. It is one static aarch64 binary of about 2.2 MB in the initramfs: Rust, resvg, and fonts subset to the glyphs it uses.
+`recovery_a` holds our kernel and an initramfs. With this tool it is the tablet's real recovery: a boot menu that starts the systems on the microSD card or the tablet's own targets. It is one static aarch64 binary of about 2.2 MB in the initramfs: Rust, resvg, and fonts subset to the glyphs it uses.
 
 ![dark](docs/bootmenu-dark.png)
 
@@ -81,7 +81,7 @@ Tested on QEMU with Linux 7.3.10: the start with the keys and with `bootmenu.onc
 
 - **Fedora 45 on the card (planned):** btrfs root partitions with `root` entries. Our kernel stays in recovery_a, and its modules go into a read-only tmpfs over the root's `/usr/lib/modules/<rel>`. `dnf system-upgrade` therefore works for the whole userspace, and the root needs no kernel package. To ship kernel updates through dnf later, a package can install a `linux` entry whose kernel the menu starts with kexec.
 - **UniXNU, Windows on ARM (Project Niubi):** `linux` entries. The purgatory hands over the arm64 Linux boot protocol (x0 = DTB). UniXNU's loader takes that directly. Windows needs UEFI, so its entry starts U-Boot built with `CONFIG_LINUX_KERNEL_IMAGE_HEADER` (or an edk2 port), which then offers UEFI.
-- **Recovery:** the bundled stock recovery and any recovery image on the card, through kexec (see below). Whether Lenovo's 4.19 kernel survives a kexec from 6.12 is untested. A TWRP built for this port can go on the card or replace the bundled stock one.
+- **Recovery:** the bundled stock recovery and any recovery image on the card, through kexec (see below). Whether Lenovo's 4.19 kernel survives a kexec from ours is untested. A TWRP built for this port can go on the card or replace the bundled stock one.
 
 ## Built-ins
 
@@ -109,7 +109,7 @@ The design brief is "native feel, kill AI slop": it should read like device firm
 
 The menu runs on the same drivers and settings as every installed system, so a fix lands once:
 
-- **Touch:** taps go through the calibration matrix in `rootfs/peripherals-overlay/etc/udev/rules.d/90-tb371fc-touch.rules`. The build reads that file (`include_str!`), so libinput on Fedora or GNOME and the menu can't disagree. The pen device is ignored. The touch panel is a DRM panel follower, so it needs the msm display driver. msm replaces simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing: on 2026-12-18 that left the screen black. So the menu draws on simplefb until msm is up, then switches to KMS (`src/drm.rs`): a dumb buffer on the connected connector's CRTC, keeping the running mode. It takes over only after `/init` has run the panel's fbdev blank cycle (the r30 cure for the black first modeset) and loaded touch (`/run/display.done`). A SETCRTC off/on 0.5 s apart in place of that cycle left the panel black on 2026-12-18.
+- **Touch:** the kernel reports the panel in landscape (patches 0078 and 0079, properties in the device tree), so the menu and libinput use the axes as they are. Portrait axes tell an older kernel, and only then the menu turns them. The pen device is ignored. The touch panel is a DRM panel follower, so it needs the msm display driver. msm replaces simplefb's fb0 with a DRM fbdev that can't be mmapped for drawing: on 2026-12-18 that left the screen black. So the menu draws on simplefb until msm is up, then switches to KMS (`src/drm.rs`): a dumb buffer on the connected connector's CRTC, keeping the running mode. It takes over only after `/init` has run the panel's fbdev blank cycle (the r30 cure for the black first modeset) and loaded touch (`/run/display.done`). A SETCRTC off/on 0.5 s apart in place of that cycle left the panel black on 2026-12-18.
 - **Keys:** the PON keys (`qcom-pon`) and the gpio Vol+ come from the same DT and modules as the systems.
 - **Kernel and modules:** card systems run this very kernel, with its signed modules overlaid read-only.
 
@@ -133,4 +133,6 @@ cargo build --release --target aarch64-unknown-linux-musl   # linker: rust-lld (
 cargo test --release
 ```
 
-`tools/tb371fc-devboot/pack.sh` puts the binary and `/init` into the ramdisk. Pass `STOCK_RECOVERY=DIR` (from `prepare-stock-recovery.py`) to bundle the stock recovery. An image built that way contains the device's own device tree, which carries its serial number, so it is device-local: never commit or publish it.
+`BOOTMENU=<binary> tools/mkramdisk.sh` puts the binary and [`boot/init`](../../boot/init) into the ramdisk. An image that bundles the stock recovery (from `prepare-stock-recovery.py`) contains the device's own device tree, which carries its serial number, so it is device-local: never commit or publish it.
+
+The menu was developed in [TB371FC-6.12](https://github.com/cyjin-yl/TB371FC-6.12) until 2026-12-25. Its history came along; this is the only place where it is changed now.

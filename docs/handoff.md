@@ -4,7 +4,7 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 
 ## On the tablet
 
-- Image **`std1`** in `recovery_a` (sha256 `508d4ffd…aef795a7`): v7.3.10 with every patch up to 0082, the Fedora options in `configs/` and the boot menu with `patches/tb-bootmenu`. Flashed and booted on 2026-12-24.
+- Image **`std1`** in `recovery_a` (sha256 `508d4ffd…aef795a7`): v7.3.10 with every patch up to 0082, the Fedora options in `configs/` and the boot menu that is now in [`tools/tb-bootmenu`](../tools/tb-bootmenu/). Flashed and booted on 2026-12-24.
 - Rollback: `~/tb-update/recovery_a-before-tb371fc-std1.img` on the tablet (that is `hap4`, patches to 0077). It has no cover switch, because `tb-cover` is gone; touch still works through the udev rule for old kernels.
 - After the boot: no failed unit, not tainted, six kernel lines at warning level or above. New is one `qcom_smd_qrtr ... invalid ipcrouter packet` when the sensor DSP starts (11 s); sensors and cover work, the cause is not known.
 - Automatic login is off since 2026-12-25 (user): with it the keyring stayed locked and Chrome asked for the password. The relay, `sshd` and Wi-Fi start without a login (user lingering, a system connection), so remote work goes on after a reboot.
@@ -85,7 +85,7 @@ The user's rule (2026-12-24): follow Linux best practice and GNOME's own behavio
 | Helper | Verdict |
 |---|---|
 | `tb-cover`, `tb-cover-screen` | Replaced by the driver `qcom-ssc-lid` (0080 to 0082) and `HandleLidSwitch=lock`; passes in QEMU, confirmed on the tablet by the user on 2026-12-24. Waking from suspend by the cover is not tested |
-| Touch calibration matrix (udev) | Replaced by standard properties in the device tree (0078, 0079); the user finds touch exact (2026-12-24). The [new rule](../settings/touch/90-tb371fc-touch.rules) acts on older kernels only. The boot menu needs [its patch](../patches/tb-bootmenu/) in the same image |
+| Touch calibration matrix (udev) | Replaced by standard properties in the device tree (0078, 0079); the user finds touch exact (2026-12-24). The [new rule](../settings/touch/90-tb371fc-touch.rules) acts on older kernels only. The boot menu needs [its patch](../tools/tb-bootmenu/) in the same image |
 | `hexagonrpcd` in `/usr/local` | Becomes [a package](../userspace/hexagonrpc-tb371fc/build.sh); not installed yet |
 | `tb-rtc-offset` | The kernel can do it with an nvmem cell, but that writes to the PMIC's memory; stays until a safe cell is known |
 | `70-tb371fc-dma-heap.rules` | Needed: libcamera's own rule gives the `video` group, not the logged-in user |

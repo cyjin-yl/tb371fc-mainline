@@ -45,6 +45,7 @@ On top of that:
 | [`configs/cmdline.txt`](configs/cmdline.txt) | Kernel command line built into the boot image. |
 | [`boot/`](boot/) | Ramdisk contents: `init`, the late module list, and the [firmware manifest](boot/firmware.txt), which gives the source of every file. |
 | [`tools/`](tools/) | Build, ramdisk, image and porting tools. [`tools/migration/`](tools/migration/) keeps the one-shot generator of the first board DT from the 6.12 sources. The DT itself now lives in the series and is edited there. |
+| [`tools/tb-bootmenu/`](tools/tb-bootmenu/) | The boot menu in `recovery_a`. Developed here since 2026-12-25. |
 | [`docs/`](docs/) | [Speech recognition on GPU and NPU](docs/asr-gpu.md), the import log (each 6.12 change and what became of it), the migration plan, the NPU work, [debugging](docs/debugging.md) (USB kernel console, camera user space), [how to hunt a hard freeze](docs/hang-testing.md). [Which parts are still proprietary](docs/proprietary-parts.md), and what can be opened. Start with the [handoff](docs/handoff.md). |
 
 ## Build
@@ -52,7 +53,7 @@ On top of that:
 You need:
 - an aarch64 cross GCC and the usual kernel build dependencies;
 - a static aarch64 busybox;
-- [`tb-bootmenu`](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/toolchain.md#boot-menu);
+- Rust with the target `aarch64-unknown-linux-musl`, for the [boot menu](tools/tb-bootmenu/README.md);
 - linux-firmware;
 - a rooted tablet for its own vendor firmware.
 
@@ -60,7 +61,8 @@ You need:
 git clone --depth=1 --branch $(cat KERNEL_BASE) https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux
 tools/build.sh linux out                                  # series + config + Image, modules, DTB
 tools/extract-firmware.sh /path/to/linux-firmware fw      # adb, rooted tablet; never commit fw/
-BUSYBOX=busybox BOOTMENU=tb-bootmenu FIRMWARE=fw tools/mkramdisk.sh out ramdisk.cpio.gz
+(cd tools/tb-bootmenu && cargo build --release --target aarch64-unknown-linux-musl)
+BUSYBOX=busybox BOOTMENU=tools/tb-bootmenu/target/aarch64-unknown-linux-musl/release/tb-bootmenu FIRMWARE=fw tools/mkramdisk.sh out ramdisk.cpio.gz
 tools/mkimage.sh out ramdisk.cpio.gz tb371fc-recovery.img # under 99 MiB, for recovery_a
 ```
 
