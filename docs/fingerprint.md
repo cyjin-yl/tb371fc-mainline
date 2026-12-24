@@ -59,6 +59,7 @@ Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`f
 | 1002 | 0x60 | before the program is unloaded |
 | 1014 | 0x64 | choose the group |
 | 1006, 1007 | 0x68, 0xb0 | before enrolment: returns a challenge; enrol, with the authentication token |
+| 1012 | 0x6c | after the last sample of an enrolment, with the number of the finger: stores it |
 | 1010 | 0x78 | authenticate |
 | 1016 | 0x4ffa8 | after every interrupt of the sensor: returns its reason |
 | 1101 | 0xc87c | about 0.1 s after a request has started |
@@ -68,7 +69,17 @@ Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`f
 
 ## Enrolment
 
-**The sensor captured a whole finger on Fedora** (2026-12-24, image `audit2`): 20 samples, without a signed token. On the last one the program answered 1035, `GF_ERROR_WRITE_SECURE_OBJECT_FAILED`: it wants to keep the template in a file, and there was no file service.
+**Enrolling and recognising work on Fedora** (2026-12-24, image `hap3`), with the stock library in the sandbox, without Android and without a signed token:
+
+| Test | Result |
+|---|---|
+| Enrol | 20 samples; command 1012 then stores `finger_0_0.so` |
+| Same finger, new session | Recognised, with the number from the enrolment |
+| Another finger, new session (the user's test) | Refused 5 times out of 5; then the enrolled finger was recognised at the first touch |
+
+Not tested yet: after a restart of the tablet, and how often the enrolled finger is refused.
+
+Two mistakes of our tools cost one round each. `files.h` refused names with a minus sign, and the finger's number in a name can be negative (error 1035, `GF_ERROR_WRITE_SECURE_OBJECT_FAILED`, on the last sample). And `real.py` was not told to let command 1012 through.
 
 The secure world does not even ask for a service that nobody has registered, so the driver reported none. With the services registered it asks for files, and [`files.h`](../fingerprint/trace/files.h) answers. With that the program reads back what it stored in the session before (shown for factory data, calibration and module information).
 
@@ -99,9 +110,9 @@ No, as far as we can see. The stock library keeps its files below `/data`, which
 
 ## Plan
 
-1. **Enrol again and recognise the finger,** now that files stay. RPMB stays refused.
-2. **Refuse the finger of somebody else,** also after a restart.
-3. **fprintd:** a small backend, so that GNOME can enrol and log in. No Android container (the user's decision, 2026-12-24: too heavy). Open: whether it speaks this protocol itself or keeps calling the stock library.
+1. **Backend for the desktop:** a driver for `libfprint` on top of `/dev/tb371fc-fp`, so that `fprintd`, GNOME's settings and the login screen work as with any other reader. It is to speak the protocol itself, so that no vendor library has to run. No Android container (the user's decision, 2026-12-24: too heavy).
+2. **Test after a restart,** and count false refusals.
+3. The kernel driver goes on refusing RPMB.
 
 ## Open questions
 

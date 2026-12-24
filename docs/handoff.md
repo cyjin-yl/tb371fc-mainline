@@ -26,7 +26,7 @@ State of 2026-12-24, 17:15. Read this first when you take over. How each point w
 
 ## Open, in this order
 
-1. **Fingerprint reader.** A finger was captured completely (20 samples), and the program can keep files in Linux now. Next: enrol once more and recognise it. Protocol and plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** Enrolling and recognising work with the stock library in a sandbox; another finger is refused. Next: a `libfprint` driver, so that GNOME can use it. Protocol and plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
