@@ -27,6 +27,16 @@ int main(int argc, char **argv, char **envp)
 		dprintf(2, "set_group = %d\n", d->set_group(d, 0, "/data"));
 		dprintf(2, "authenticate = %d\n", d->authenticate(d, 1, 0));
 	}
+	if (argc > 3 && !strcmp(argv[3], "enroll")) {
+		// AOSP hw_auth_token.h. The signature stays empty: we have none.
+		struct __attribute__((packed)) { uint8_t version; uint64_t challenge, user, id; uint32_t type; uint64_t time; uint8_t hmac[32]; } t;
+		memset(&t, 0, sizeof(t));
+		dprintf(2, "set_group = %d\n", d->set_group(d, 0, "/data"));
+		t.challenge = d->pre_enroll(d);
+		dprintf(2, "pre_enroll %s\n", t.challenge ? "gave a challenge" : "gave 0");
+		t.type = 1u << 24;	/* password, big endian */
+		dprintf(2, "enroll = %d\n", d->enroll(d, &t, 0, 60));
+	}
 	sleep(argc > 2 ? atoi(argv[2]) : 2);
 	dprintf(2, "close = %d\n", d->close(d));
 	return 0;
