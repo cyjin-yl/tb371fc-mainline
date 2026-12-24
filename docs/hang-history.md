@@ -43,10 +43,9 @@ Each step's detail is in [debugging.md](debugging.md). How to run and judge the 
 ## Restore when done
 
 - ~~`/etc/gdm/custom.conf` from `custom.conf.tb-bak`~~ (done on 2026-12-24; automatic login kept the keyring locked);
-- `~/.config/monitors.xml` from `monitors.xml.tb-bak-144`;
+- ~~`~/.config/monitors.xml` from `monitors.xml.tb-bak-144`~~ (the file was changed later in GNOME's settings, so it stays);
 - `/root/hangwatch.orig`;
-- `/etc/systemd/system.conf.d/tb-wdt.conf` (now `RuntimeWatchdogSec=0` for wdtd);
-- `tb-wdtd.service` and `/usr/local/sbin/tb-wdtd.py` (liveness watchdog feeder);
+- ~~`tb-wdt.conf`, `tb-wdtd.service`~~ (2026-12-24: systemd feeds the watchdog; delete the unit and `tb-wdtd.py` after the next restart);
 - testprep effects;
 - tablet debug files (`/root/*.py`, `/root/mods-*.txt`, `/root/drv-*.txt`);
 - the `msm.shrinker_off` debug patch in the linux-7.3.9 tree (uncommitted);
