@@ -2,7 +2,7 @@
 
 Turns a small graph of 8 bit layers into a network for the NPU firmware: the network file, the constants and the list of addresses to patch. It can also run the network through our driver (`/dev/accel/accel0`), and compute the same graph in software.
 
-State: the files are equal to those of the stock compiler for 722 of 723 samples, the other one is refused, see "Results". The samples go up to 224 columns. Ten networks of convolution, depthwise convolution and max pooling have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference. **Average pooling, copy, add, concat, branches and 16 bit values have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
+State: the files are equal to those of the stock compiler for 722 of 723 samples, the other one is refused, see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. **16 bit values between two layers and copy as an operation of its own have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
 
 ## Provenance: clean room
 
@@ -120,7 +120,7 @@ cargo run --release --example compare OUT/*
 
 Checked with a stand-in for the driver, a library that takes the place of `ioctl` and is not in the repository: all fields of `LOAD` and `SUBMIT`, every address word, and the conversion between NHWC and the order of the NPU. It answered with results of the software reference. The runs on the tablet came later.
 
-The NPU rounds in both steps: this fits every byte of the ten networks, and it is the default of the reference. `npuc check` compares with four kinds of rounding and prints all. It fails if a byte differs by more than 1 from the best one.
+The NPU rounds in both steps: this fits every byte of the 25 networks, and it is the default of the reference. `npuc check` compares with four kinds of rounding and prints all. It fails if a byte differs by more than 1 from the best one.
 
 ## On the tablet
 

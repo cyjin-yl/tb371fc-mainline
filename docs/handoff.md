@@ -21,12 +21,12 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 | Microphone | As stock since `audit2`: two microphones, stock gains. Not listened to yet: [microphone](#microphone) |
 | Vibration | Driver since `hap2`; feedbackd drives it with the right pattern, seen at the supply switch ([haptics.md](haptics.md)) |
 | Wi-Fi, Bluetooth, SD card, UFS, 3 A charging, suspend | Work |
-| NPU | Runs networks; the open compiler's 10 test networks give the reference bytes ([npu.md](npu.md)). Since then the compiler also takes images up to 224 columns and RGB; that part is compared with samples only (up to 128 columns) and has not run on the NPU |
+| NPU | Runs networks; 25 networks of the open compiler give the reference bytes on the NPU ([npu.md](npu.md)): conv, depthwise, max and average pooling, add, concat, branches, up to 224 columns. 722 of 723 samples are equal to the stock compiler's. Next: a complete small image network, and 16 bit values between layers |
 | Sensors | Values arrive; the cover works as a lid switch; with the keyboard off the picture turns (user, `mode1`), without an animation ([sensors.md](sensors.md)) |
 
 ## Open, in this order
 
-1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed and `fprintd` finds the reader. No finger has touched it through this driver yet; with the stock library enrolling and recognising worked. Next: take over the enrolment with `tb371fc-fp-adopt` (the user has to name the finger), test it with that finger and another one, and only then switch on the login. Protocol and plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed and `fprintd` finds the reader. No finger has touched it through this driver yet; with the stock library enrolling and recognising worked. The enrolment is taken over (`tb371fc-fp-adopt`, left index finger; `fprintd-list` shows it). Next, when the user has time: `fprintd-verify` with that finger and with another one, and only then switch on the login. Protocol and plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.

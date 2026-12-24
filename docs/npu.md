@@ -276,6 +276,19 @@ Run only networks that are equal to a sample. `npu/compiler/examples/on-device.s
 
 **Works since 2026-12-24** (image `pen1` with a rebuilt `qcom_npu.ko`, normal parameters: `debug_map_at=0`, level 4). `on-device.sh` passes with all ten networks: five inputs each, 81,920 output bytes in total, **every byte equal** to the software reference, no kernel errors. `npuc` did not have to change.
 
+**Second round, the same day** (image `hap4`, its own module): 17 networks, 15 of them new, all equal to a stock sample. Five inputs each, 20,998,080 output bytes, **every byte equal** to the software reference, no kernel errors.
+
+| Networks | What is new in them | Time of one run, ms |
+|---|---|---|
+| avgpool-001, -012, -005 | average pooling, without and with padding | 0.19, 0.31, 0.20 |
+| concat-001, -007, -005 | concat in depth, with a new range, with a channel gap | 0.57, 0.33, 0.37 |
+| addr-001, -007 | add | 0.22, 0.42 |
+| branch-001, -004, chain2-005 | conv + add, conv + concat, conv + average pooling | 0.27, 0.33, 0.63 |
+| wide-dwconv-33, wide-maxpool-58 | wide images | 0.62, 1.05 |
+| schedD-conv-01, few-conv-19 | schedule D; few channels | 0.72, 0.67 |
+
+Limits: in the last two networks 95 % and 99.8 % of the output bytes are 0 or 255, so they say little about rounding. Command: `CASES="avgpool-001 …" on-device.sh`.
+
 **Cause.** The driver sent load flags 0. The stock user space loads every network with flags 0x2c. With 0 the firmware loads the network and then refuses `EXECUTE_V2` with status 0x271e (10014). The replays worked because `npu-replay` sends the recorded flags.
 
 **Proof.** The same recorded stock network, only this field changed: 0x2c runs with 0 wrong bytes, 0 gives `EREMOTEIO`, 0x2c runs again. The same recording with other flags:
