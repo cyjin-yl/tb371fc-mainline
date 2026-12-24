@@ -42,10 +42,12 @@ def decisions(spec, net):
     for j, l in todo:               # one layer of the file for each operation, or two
         two = l['op'] == 'conv' and k + 1 < len(layers) and layers[k][0] == 33
         mine.append((j, l, k, two)); k += 1 + two
-    if k != len(layers): raise nf.Unsupported('one operation became several layers')
+    if k != len(layers) and not (layers[0][0] == 33 and layers[1][0] == 33): raise nf.Unsupported('one operation became several layers')
     for _, l, i, two in mine:
         n, b, at = layers[i]
         if two:
+            if layers[i + 1][0] != 22: raise nf.Unsupported('16 bit values between two operations')
+            if layers[i + 1][1][1][20]: raise nf.Unsupported('the pass that packs has parts in x')
             planar(l, b, layers[i + 1][1], ch)
             for b, at in ((x[1], x[2]) for x in layers[i:i + 2]):
                 for c, o in at.items():
@@ -75,8 +77,8 @@ def planar(l, b, c, ch):
     """decisions of a convolution with few channels, from the blocks of its two layers"""
     i, o = b[1], b[5]; same = l.get('pad', 'same') == 'same'
     x = dict(schedule='planar', yt=(o[15] & 0xffff) + 1, nx=o[14] + 1, ox=o[9] // o[11], nin=(i[29] & 0xffff) + 1, nout=o[19] + 1,
-             yt2=(c[5][15] & 0xffff) + 1, nin2=c[1][29] + 1, nout2=c[5][19] + 1)
-    if i[24] or i[25]: x['shift'] = next(k for k, v in nf.SHIFT.items() if v[:2] == (i[24], i[25]))
+             yt2=(c[5][15] & 0xffff) + 1, nin2=c[1][29] + 1, nout2=c[5][19] + 1, ow=c[5][11])
+    if i[24] or i[25]: x['shift'] = True
     ch.append(x)
 
 def depth(spec, i):

@@ -190,7 +190,7 @@ def conv(l, shape, rng, ch, values):
     nin = min(8, 1024 // (P * g * q if small else insize)); nw = min(8, (1024 if small else 2048) // chunk)
     nin, nw = c.get('nin') or nin, c.get('nw') or nw
     few = n * T < 64 and S != 'D'; m = n * T - 1 if few else 0; z = 0x100 if few else 0
-    nout = (c.get('nout') or min(4, 1024 // (n * T + O))) if S == 'C' else 1
+    nout = (c.get('nout') or min(4, 1024 // (n * T + O))) if S == 'C' else c.get('nout') or 1
     I = []; X = 0x80000000; line = 32 * g * T
     if S in 'AC':
         I += level(0, 0, nt, 1, 1, 1, 2, s0=insize * nx * ny % 1024, s1=1)
@@ -228,8 +228,8 @@ def conv(l, shape, rng, ch, values):
             I += level(3, 0, 1, 1, 1, 1, 2, tag=O, ctl=X)
             I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
         at, lv = (n * T + O, 2) if S == 'B' else (O, 0)
-        I += level(3, lv, nt * ny * nx, 1, 1, 1, 10, tag=at, ctl=X)
-        I += level(3, lv + 1, ow, yt, T, 1, 25, tag=at, tot=n * T - 1, ctl=0xc0000000, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
+        I += level(3, lv, up(nt * ny * nx, nout), 1, 1, 1, 10, tag=at, ctl=X)
+        I += level(3, lv + 1, ow, yt, T, nout, 25, tag=at, tot=n * T - 1, ctl=0xc0000000 | nout - 1 << 24, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
     wr, outr = l.get('w_range', [-1, 1]), l.get('out_range', [-4, 4])
     zi, zw, zo = zero(rng), zero(wr), zero(outr); e1, e2, mul = requant(scale(rng), scale(wr), outr)
     f = 0xc000 if g == 2 else 0; mm = 0x3cc00000 if g == 2 else 0x2d400000
@@ -275,24 +275,31 @@ def conv(l, shape, rng, ch, values):
     x.shape, x.range, x.choice = (oh, need(l, shape), o, ow * nx), outr, c
     return x
 
-# Padding in x that the input unit makes itself, by columns on the left: words 24 and 25 of the
-# block, bits 0 to 13 of the first word of unit 0. None: only on the right.
-SHIFT = {1: (5, 0x209, 0x400), 2: (2, 0x10f, 0), 3: (4, 0x10e, 0x100), None: (0, 0x308, 0)}
+# Padding in x that the input unit makes itself. It makes 2, 4, 5 or 6 columns on the left (word 24 of the
+# block: that number, word 25: its code); unit 0 then starts later by the columns that are too many.
+SHIFT = {0: 0x308, 2: 0x10f, 4: 0x10e, 5: 0x209, 6: 0x10d}
+def left_columns(pl, sw):
+    n = {(1, 1): 5, (1, 2): 5, (1, 3): 4, (3, 1): 4, (3, 2): 5, (3, 3): 6}.get((pl, sw), pl)
+    if n not in SHIFT: raise Unsupported('left padding')
+    return n
 
 def planar(l, shape, ch, values, rng):
     """Convolution of 1 to 15 channels, the form of the stock compiler. Two layers: a convolution of planes
     [d][h][columns] with 16 bit results, then a pass that makes 8 bit and the usual order."""
     c = dict(ch); h, w, d = shape[:3]; o = l['out']; T = up(o, 32); G = 2 * T
     kh, kw = l.get('k', [3, 3]); sh, sw = l.get('stride', [1, 1]); same = l.get('pad', 'same') == 'same'; K = kh * kw
-    oh, H, pt, pb = window(h, kh, sh, same); ow, W, pl, pr = window(w, kw, sw, same); pad = c.get('shift', False); shift = pad is not False
+    oh, H, pt, pb = window(h, kh, sh, same); ow, W, pl, pr = window(w, kw, sw, same); shift = c.get('shift', False)
     nx = c.get('nx') or up(ow, 32); ox = c.get('ox') or 32 * nx; xt = ox // nx; yt = c.get('yt') or min(oh, 14)
+    if ch == {}:        # as many rows as fit: input 2048 slots, output 30
+        while yt > 1 and (2 * (up((ox - 1) * sw + kw, 32) + 1) * ((yt - 1) * sh + kh) * d > 2048 or yt > 15): yt -= 1
     ny = up(oh, yt); xs = up(xt, 32); Y = (yt - 1) * sh + kh
+    if pt > yt * sh: h, pt, pb = h + pt + pb, 0, 0      # then the rows of the padding are in memory too
     # columns in memory: with the padding, or without it when the input unit makes it
     wm = up(w, 32) if shift else up((ox - 1) * sw + kw, 32)
     part = wm if shift else up((xt - 1) * sw + kw, 32); f = 2 * (part + shift); step = wm if xt % 32 else xs * sw
-    size = f * Y * d; nin = c.get('nin') or min(8, 1024 // size); nout = c.get('nout') or min(4, 30 // (yt * xs))
-    if ch == {} and (size > 1024 or not nin or not nout): raise Unsupported('planar form: too large')
-    s1, s2, lo = SHIFT[pad] if shift else (0, 0, 0)
+    size = f * Y * d; nin = c.get('nin') or min(8, 2048 // size); nout = c.get('nout') or min(4, 30 // (yt * xs))
+    if ch == {} and (not nin or not nout or 2 * K * d * T > 1024 or ow > 512): raise Unsupported('planar form: too large')
+    s1 = left_columns(pl, sw) if shift else 0; s2 = SHIFT[s1] if shift else 0; lo = s1 - pl << 8 if shift else 0
     tag = 8 * yt * nout * xs
     I = level(0, 0, xs, G, nx, ny, 2, ctl=0x80000000, s0=2 * sw, p0=hl(size, 0), p1=size * nx << 4)
     I += level(0, 1, kw, kh, d, yt, 9, tot=K * d * yt * xs * G - 1, ctl=0xc0800000 | nin - 1 << 24, s1=4, p0=hl(f * Y, f), p1=f * sh << 4, p2=0x80)
@@ -322,26 +329,28 @@ def planar(l, shape, ch, values, rng):
     wb = bytes(raw[(k * d + i) * o + j] if j < o else zw & 255 for a in range(G) for i in range(d) for k in range(K) for j in range(16 * a, 16 * a + 16))
     x.consts = bias_ints(l, scale(rng), scale(wr), values, o, T), wb
     x.shape, x.range, x.choice, x.bytes = (oh, ow, o, ow), outr, c, ny * yt * ox * G * 32
-    # second layer
-    y2 = c.get('yt2') or min(oh, 1024 // (2 * ow)); n2 = up(oh, y2); h2 = n2 * y2; part = 2 * ow * y2
-    nin = c.get('nin2') or min(16, 2048 // part); nout = c.get('nout2') or min(16, 1024 // (ow * y2))
+    # second layer; xo: columns of its result in memory
+    xo = c.get('ow') or ow
+    y2 = c.get('yt2') or min(oh, 1024 // (2 * xo)); n2 = up(oh, y2); h2 = n2 * y2; part = 2 * xo * y2
+    nin = c.get('nin2') or min(16, 2048 // part); nout = c.get('nout2') or min(16, 1024 // (xo * y2))
     e1, e2, mul = requant(s16, 1, outr)
-    J = level(0, 0, h2, 1, T, 1, 2, ctl=0x80040000, s0=2 * ow, p0=hl(2 * ow * h2 % 2048, 2 * ow * h2 % 2048))
-    J += level(0, 1, 1, 1, 2, ow, 9, tot=(2 if oh == 1 else 1) * part - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2, p0=hl(1, 2 * ow), p1=2 << 4, p2=0x80)
+    J = level(0, 0, h2, 1, T, 1, 2, ctl=0x80040000, s0=2 * xo, p0=hl(2 * xo * h2 % 2048, 2 * xo * h2 % 2048))
+    J += level(0, 1, 1, 1, 2, xo, 9, tot=(2 if oh == 1 else 1) * part - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2, p0=hl(1, 2 * xo), p1=2 << 4, p2=0x80)
     if oh == 1: again(J, part)
-    J += level(3, 0, T, 1, 1, 1, 2, s0=ow * h2 % 1024, s1=1)
-    J += level(3, 1, 2, ow, h2, 1, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s1=33, p0=hl(ow, 1), p1=ow * h2 % 1024 << 4, p2=0x80)
+    J += level(3, 0, T, 1, 1, 1, 2, s0=xo * h2 % 1024, s1=1)
+    J += level(3, 1, 2, xo, h2, 1, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s1=33, p0=hl(xo, 1), p1=xo * h2 % 1024 << 4, p2=0x80)
     J += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x10c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x104420ff, 0x27040008),
           (0x50021, 0xfffaff80, 0x80ff, 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000), (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
           ((-z16 & 0xffff) << 16 | 0x1001, zo << 18 & NONE | (z16 > 0), 0x80000 | mul << 3, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
     b = [0] * (35 if T == 1 else 32); b[0] = 4 * len(b); b[2] = 0x813a601 if T == 1 else 0x3a601; b[7] = NONE; b[15] = ox * G; b[16] = pair(1); b[17] = G; b[18] = T - 1
-    b[19] = pair(ow - 1); b[21] = pair(y2 - 1); b[22] = n2 - 1; b[26] = h2 - oh << 12; b[29] = nin - 1
+    b[19] = pair(xo - 1); b[21] = pair(y2 - 1); b[22] = n2 - 1; b[26] = h2 - oh << 12 | xo - ow; b[29] = nin - 1
     if n2 > 1: b[13] = b[14] = y2 * ox * G
     if T > 1: b[9] = b[10] = 2
-    else: b[32] = b[33] = 2 * ox; b[34] = pair(2 * ow - 1)
-    bo = store(0xa601, ow, y2, T, 1, ow * y2, 0x20000000, nout); bo[12] = T - 1; bo[16] = n2 - 1
+    else: b[32] = b[33] = 2 * ox; b[34] = pair(2 * xo - 1)
+    if T == 1 and xo > ow: b += [0, pair(2 * (xo - ow) - 1)]; b[0] += 8
+    bo = store(0xa601, xo, y2, T, 1, xo * y2, 0x20000000, nout); bo[12] = T - 1; bo[16] = n2 - 1
     y = Layer(); y.code = J; y.blocks = [(1, b, 'in'), (5, bo, 'out')]; y.cmds = START + [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
-    y.consts, y.shape, y.range, y.choice = None, (oh, ow, o, ow), outr, c
+    y.consts, y.shape, y.range, y.choice = None, (oh, ow, o, xo), outr, c
     return [x, y]
 
 def dwconv(l, shape, rng, ch, values):
