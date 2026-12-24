@@ -1,13 +1,12 @@
 # Handoff: current state
 
-State of 2026-12-24, 17:00. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
+State of 2026-12-24, 17:15. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
 
 ## On the tablet
 
-- Image **`hap2`** in `recovery_a` (sha256 `f1e0beb0…49d8088a`): v7.3.10 with every patch up to 0076, the last one in its first version. Flashed and booted on 2026-12-24.
-- Rollback: `~/tb-update/recovery_a-before-tb371fc-hap2.img` on the tablet (that is `audit2`: the same without vibration and without file services for the fingerprint program).
-- The fingerprint tests use a newer `tb371fc-fp` module (patch 0076 as it is in `patches/`), loaded by hand. The next image brings it.
-- After the boot: no failed unit, not tainted, five kernel lines at warning level or above.
+- Image **`hap3`** in `recovery_a` (sha256 `8b6b0370…577d3946`): v7.3.10 with every patch up to 0076. Flashed and booted on 2026-12-24.
+- Rollback: `~/tb-update/recovery_a-before-tb371fc-hap3.img` on the tablet (that is `hap2`: the same with the first version of patch 0076).
+- After the boot: no failed unit, not tainted, six kernel lines at warning level or above (the usual five and one "invalid ipcrouter packet").
 - **The memory-load hang is solved** since v7.3.10 ([the cause](hang-testing.md#the-cause)). No work is open on it. If a freeze ever comes back, first check that the DTB comes from the same build as the kernel.
 
 ## What works, and how it is known
