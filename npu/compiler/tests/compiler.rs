@@ -52,6 +52,19 @@ fn reference_by_hand() {
     assert_eq!(run(&g, &input, Rounding::default()).unwrap(), [219]);
 }
 
+/// With one column at once the sums have 5 bits more, and so has the bias. Seen on the NPU.
+#[test]
+fn bias_of_depthwise() {
+    for (stride, factor) in [(1, 1), (2, 32)] {
+        let mut w = weights(9 * 8, 8, 1);
+        w.bias = Bias::Raw(vec![-207; 8]);
+        let op = Op::Depthwise { weights: w, out: UNIT };
+        let layers = vec![layer(op, (3, 3), (stride, stride), Padding::Same)];
+        let c = compile(&Graph::chain((16, 16, 8), UNIT, layers)).unwrap();
+        assert_eq!(c.constants[..4], (-207i32 * factor).to_le_bytes());
+    }
+}
+
 #[test]
 fn refuses_what_is_not_covered() {
     let conv = |d: u32, o: u32, k: u32| Op::Conv {

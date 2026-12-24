@@ -306,10 +306,19 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
     let conv = s.kind == Kind::Conv;
     let zw = j.f.out.zw as u8;
     let (d, o) = (s.groups_in(), s.groups_out());
-    let mut bias: Vec<u8> = quant::bias(&weights.bias, j.f.input, weights.range.quant()?, s.bytes)?
-        .iter()
-        .flat_map(|b| b.to_le_bytes())
-        .collect();
+    let mut bias = quant::bias(&weights.bias, j.f.input, weights.range.quant()?, s.bytes)?;
+    // One column at once: the sums have 5 bits more, which the shift by e1 + 5 takes away. The
+    // samples do not show it, their depthwise layers have no bias; it was found on the NPU.
+    if s.kind == Kind::Depthwise && j.geo.e == 1 && bias.iter().any(|&b| b != 0) {
+        if s.bytes == 2 {
+            fail!("a bias for one column of 16 bit values at once was never tried");
+        }
+        for b in &mut bias {
+            let Some(more) = b.checked_mul(32) else { fail!("a bias needs more than 27 bits") };
+            *b = more;
+        }
+    }
+    let mut bias: Vec<u8> = bias.iter().flat_map(|b| b.to_le_bytes()).collect();
     bias.resize((o as usize * 128).next_multiple_of(256), 0);
 
     if p.schedule == Schedule::Few {

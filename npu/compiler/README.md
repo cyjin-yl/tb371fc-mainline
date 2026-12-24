@@ -2,7 +2,7 @@
 
 Turns a small graph of 8 bit layers into a network for the NPU firmware: the network file, the constants and the list of addresses to patch. It can also run the network through our driver (`/dev/accel/accel0`), and compute the same graph in software.
 
-State: the files are equal to those of the stock compiler for 721 of 723 samples, the two others are refused, see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. **16 bit values between two layers, copy as an operation of its own, networks in several parts and imported models have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
+State: the files are equal to those of the stock compiler for 721 of 723 samples, the two others are refused, see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. MobileNet v1 0.25 with its real weights ran too. **Copy as an operation of its own and networks in several files have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
 
 ## Provenance: clean room
 
@@ -29,6 +29,8 @@ npuc compile GRAPH OUT-DIR          write network.bin, constants.bin, patches.tx
 npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
                                     run in software; several inputs: file names with commas
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU
+npuc trace GRAPH HASH INPUT         run on the NPU and compare the tensors that are still in memory; a tensor
+                                    with extra rows or columns in memory shows differences that are none
 npuc check GRAPH HASH [INPUT...]    run on the NPU with these or five other test inputs and compare with software
 ```
 
@@ -71,7 +73,7 @@ As a library: `npuc::compile(&Graph)`, `npuc::lower` (graph to layers of the fil
 
 ### Long networks
 
-A file has up to 70 layers, in chunks of at most 30720 bytes, the largest values in the samples. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part reads the output of the one before, so a cut is only possible where one tensor is enough for the rest. `run` and `check` then take the hashes of all parts with commas. Neither several chunks nor several files have run on the NPU.
+A file has up to 70 layers, in chunks of at most 30720 bytes, the largest values in the samples. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part reads the output of the one before, so a cut is only possible where one tensor is enough for the rest. `run` and `check` then take the hashes of all parts with commas. Two chunks have run on the NPU, several files have not.
 
 ### Check of all addresses
 
@@ -115,9 +117,9 @@ The network is one file with 29 layers, 2 chunks and 115 transfer blocks, all in
 compare structure GRAPH SAMPLE-DIR OUT-GRAPH
 ```
 
-says whether every word outside of the weights and biases is the same, except the shifts, the factor m and the zero points. It prints yes or no and the kinds of words that differ. SAMPLE-DIR must have `exact true` in the `checked.txt` that a run of `compare` wrote. The answer for this network is **yes**.
+says whether every word outside of the weights and biases (which it does not check) is the same, except the shifts, the factor m and the zero points. It prints yes or no and the kinds of words that differ. SAMPLE-DIR must have `exact true` in the `checked.txt` that a run of `compare` wrote. The answer for this network is **yes**.
 
-`examples/run-model.sh` prepares and runs it with photos: model checksum, structure, bounds, hash, then the NPU, every byte against `npuc reference`, the time of each run, and the kernel messages after it. It has **not run on the NPU yet**.
+`examples/run-model.sh` prepares and runs it with photos: model checksum, structure, bounds, hash, then the NPU, every byte against `npuc reference`, the time of each run, and the kernel messages after it. **It ran on the NPU on 2026-12-24 with every byte equal, 1.70 ms for one run**; see [`docs/npu.md`](../../docs/npu.md), "A complete network".
 
 ## Supported
 
