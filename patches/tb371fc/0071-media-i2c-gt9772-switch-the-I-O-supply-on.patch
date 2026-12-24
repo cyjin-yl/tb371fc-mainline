@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 08:10:29 +0000
+Subject: [PATCH] media: i2c: gt9772: switch the I/O supply on
+
+The rail that supplies the I/O of the lens driver also pulls up its I2C bus.
+So far only a running sensor kept it on: opening the lens alone ended in a
+timeout of the bus, and libcamera then went on without focus.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/media/i2c/gt9772.c | 25 +++++++++++++++++--------
+ 1 file changed, 17 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/i2c/gt9772.c b/drivers/media/i2c/gt9772.c
+index f8e781ce1..cda5c7521 100644
+--- a/drivers/media/i2c/gt9772.c
++++ b/drivers/media/i2c/gt9772.c
+@@ -48,9 +48,14 @@
+ 
+ #define GT9772_REGS_FW			"gt9772/tb371fc-regs.bin"
+ 
++static const char * const gt9772_supply_names[] = {
++	"vin",	/* I/O, also pulls up the I2C bus */
++	"vdd",	/* motor */
++};
++
+ struct gt9772_device {
+ 	struct regmap *regmap;
+-	struct regulator *vdd;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(gt9772_supply_names)];
+ 	struct v4l2_ctrl_handler ctrls;
+ 	struct v4l2_ctrl *focus;
+ 	struct v4l2_subdev sd;
+@@ -140,14 +145,14 @@ static int gt9772_power_up(struct gt9772_device *dev)
+ {
+ 	int ret;
+ 
+-	ret = regulator_enable(dev->vdd);
++	ret = regulator_bulk_enable(ARRAY_SIZE(dev->supplies), dev->supplies);
+ 	if (ret)
+ 		return ret;
+ 	usleep_range(GT9772_POWER_UP_DELAY_US, GT9772_POWER_UP_DELAY_US + 500);
+ 
+ 	ret = gt9772_init_chip(dev);
+ 	if (ret)
+-		regulator_disable(dev->vdd);
++		regulator_bulk_disable(ARRAY_SIZE(dev->supplies), dev->supplies);
+ 	return ret;
+ }
+ 
+@@ -160,7 +165,7 @@ static int gt9772_power_down(struct gt9772_device *dev)
+ 		usleep_range(GT9772_MOVE_DELAY_US, GT9772_MOVE_DELAY_US + 200);
+ 	}
+ 	cci_write(dev->regmap, GT9772_REG_CONTROL, GT9772_CONTROL_PD, NULL);
+-	return regulator_disable(dev->vdd);
++	return regulator_bulk_disable(ARRAY_SIZE(dev->supplies), dev->supplies);
+ }
+ 
+ static int gt9772_set_ctrl(struct v4l2_ctrl *ctrl)
+@@ -232,6 +237,7 @@ static int gt9772_runtime_resume(struct device *dev)
+ static int gt9772_probe(struct i2c_client *client)
+ {
+ 	struct gt9772_device *gt;
++	unsigned int i;
+ 	int ret;
+ 
+ 	gt = devm_kzalloc(&client->dev, sizeof(*gt), GFP_KERNEL);
+@@ -247,10 +253,13 @@ static int gt9772_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return ret;
+ 
+-	gt->vdd = devm_regulator_get(&client->dev, "vdd");
+-	if (IS_ERR(gt->vdd))
+-		return dev_err_probe(&client->dev, PTR_ERR(gt->vdd),
+-				     "failed to get vdd regulator\n");
++	for (i = 0; i < ARRAY_SIZE(gt9772_supply_names); i++)
++		gt->supplies[i].supply = gt9772_supply_names[i];
++	ret = devm_regulator_bulk_get(&client->dev, ARRAY_SIZE(gt->supplies),
++				      gt->supplies);
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed to get the supplies\n");
+ 
+ 	v4l2_i2c_subdev_init(&gt->sd, client, &gt9772_ops);
+ 	gt->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE | V4L2_SUBDEV_FL_HAS_EVENTS;

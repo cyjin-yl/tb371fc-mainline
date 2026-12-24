@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: x <x@x>
-Date: Thu, 24 Dec 2026 08:04:03 +0000
+Date: Thu, 24 Dec 2026 08:10:30 +0000
 Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: corrections after a
  comparison with stock
 
@@ -15,11 +15,11 @@ Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: corrections after a
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
- .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 147 +++++++++++++++---
- 1 file changed, 128 insertions(+), 19 deletions(-)
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 148 +++++++++++++++---
+ 1 file changed, 129 insertions(+), 19 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
-index 306dca57e..f5f9e1054 100644
+index 306dca57e..07d79cfbc 100644
 --- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
 +++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
 @@ -6,6 +6,7 @@
@@ -36,7 +36,7 @@ index 306dca57e..f5f9e1054 100644
  	 */
 +	thermal-zones {
 +		/* the case beside the charger */
-+		charger-skin-thermal {
++		chg-skin-thermal {
 +			polling-delay-passive = <10000>;
 +			thermal-sensors = <&pm8150l_adc_tm 1>;
 +
@@ -69,7 +69,7 @@ index 306dca57e..f5f9e1054 100644
 +			};
 +		};
 +
-+		usb-connector-thermal {
++		connector-thermal {
 +			thermal-sensors = <&pm8150b_adc_tm 0>;
 +
 +			trips {
@@ -190,20 +190,21 @@ index 306dca57e..f5f9e1054 100644
  };
  
  &usb_1_qmpphy_dp_in {
-@@ -1357,6 +1424,12 @@
+@@ -1357,6 +1424,13 @@
  
  &cci0_i2c0 {
  	/* rear: Samsung S5K4H7 with GT9772 VCM */
 +	rear_lens: camera-lens@c {
 +		compatible = "giantec,gt9772";
 +		reg = <0x0c>;
++		vin-supply = <&vreg_l5c_1p8>;
 +		vdd-supply = <&vreg_l7c_2p8>;
 +	};
 +
  	camera@10 {
  		compatible = "samsung,s5k4h7";
  		reg = <0x10>;
-@@ -1369,6 +1442,7 @@
+@@ -1369,6 +1443,7 @@
  		vdda-supply = <&vreg_l13a_3p0>;
  		vddio-supply = <&vreg_l5c_1p8>;
  		vddd-supply = <&vreg_l3c_0p8>;
@@ -211,7 +212,7 @@ index 306dca57e..f5f9e1054 100644
  		rotation = <90>;
  		orientation = <1>;
  
-@@ -1424,6 +1498,40 @@
+@@ -1424,6 +1499,40 @@
  	};
  };
  
@@ -252,7 +253,7 @@ index 306dca57e..f5f9e1054 100644
  &pm8150l_flash {
  	status = "okay";
  
-@@ -1523,7 +1631,7 @@
+@@ -1523,7 +1632,7 @@
  /* --- charger ------------------------------------------------------------ */
  &spmi_bus {
  	pmic@2 {
@@ -261,7 +262,7 @@ index 306dca57e..f5f9e1054 100644
  			compatible = "qcom,pm8150b-charger";
  			reg = <0x1000>;
  			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
-@@ -1532,6 +1640,7 @@
+@@ -1532,6 +1641,7 @@
  			monitored-battery = <&battery>;
  			qcom,fuel-gauge = <&fuel_gauge>;
  			power-supplies = <&pm8150b_typec>;
