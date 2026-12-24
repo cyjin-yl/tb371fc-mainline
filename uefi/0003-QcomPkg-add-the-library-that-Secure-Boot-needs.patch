@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UEFI agent <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 11:29:24 +0000
+Subject: [PATCH 3/3] QcomPkg: add the library that Secure Boot needs
+
+Without it, no target builds with SECURE_BOOT_ENABLE. Note that the full
+targets still do not enrol the built-in keys, so there the check stays off.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ Silicon/Qualcomm/QcomPkg/QcomCommonDsc.inc | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Silicon/Qualcomm/QcomPkg/QcomCommonDsc.inc b/Silicon/Qualcomm/QcomPkg/QcomCommonDsc.inc
+index fcf5187..d85dd83 100644
+--- a/Silicon/Qualcomm/QcomPkg/QcomCommonDsc.inc
++++ b/Silicon/Qualcomm/QcomPkg/QcomCommonDsc.inc
+@@ -227,6 +227,7 @@
+   AuthVariableLib|SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
+   SecureBootVariableLib|SecurityPkg/Library/SecureBootVariableLib/SecureBootVariableLib.inf
+   SecureBootVariableProvisionLib|SecurityPkg/Library/SecureBootVariableProvisionLib/SecureBootVariableProvisionLib.inf
++  PlatformPKProtectionLib|SecurityPkg/Library/PlatformPKProtectionLibVarPolicy/PlatformPKProtectionLibVarPolicy.inf
+ !else
+   AuthVariableLib|MdeModulePkg/Library/AuthVariableLibNull/AuthVariableLibNull.inf
+ !endif

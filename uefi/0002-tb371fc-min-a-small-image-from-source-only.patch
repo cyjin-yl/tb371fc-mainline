@@ -1,0 +1,1362 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UEFI agent <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 11:04:08 +0000
+Subject: [PATCH 2/3] tb371fc-min: a small image from source only
+
+For a first start. No binary drivers, no storage, no USB, no call into the
+secure world but the PSCI restart. It starts EFI/BOOT/BOOTAA64.EFI from the
+ramdisk of the boot image. With SECURE_BOOT_ENABLE the built-in keys are
+enrolled at every start, since the variables live in memory only.
+
+For it the common code gets two switches: the watchdog of the boot loader can
+stay on, and all modules can share one text position on the panel.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ Platform/Lenovo/sm8250/tb371fc-min.dsc        | 261 ++++++++++++++++++
+ Platform/Lenovo/sm8250/tb371fc-min.fdf        |  99 +++++++
+ .../BootLoaderDataDxe/BootLoaderDataDxe.c     | 213 ++++++++++++++
+ .../BootLoaderDataDxe/BootLoaderDataDxe.inf   |  39 +++
+ .../BootManagerLib/BootManagerLib.c           | 240 ++++++++++++++++
+ .../BootManagerLib/BootManagerLib.inf         |  41 +++
+ .../tb371fc-min/MemoryInitLib/MemoryInitLib.c | 198 +++++++++++++
+ .../MemoryInitLib/MemoryInitLib.inf           |  38 +++
+ .../Lenovo/sm8250/tb371fc-min/Tb371fcMin.dec  |  10 +
+ Platform/Lenovo/sm8250/tb371fc-min/shim.S     |  54 ++++
+ .../sm8250/tb371fc-min/stub/SimpleInit.dec    |  14 +
+ .../FrameBufferSerialPortLib.c                |  12 +
+ .../Library/PlatformPrePiLib/PlatformUtils.c  |   2 +
+ 13 files changed, 1221 insertions(+)
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min.dsc
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min.fdf
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.c
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.c
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.inf
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/Tb371fcMin.dec
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/shim.S
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/stub/SimpleInit.dec
+
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min.dsc b/Platform/Lenovo/sm8250/tb371fc-min.dsc
+new file mode 100644
+index 0000000..58943b2
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min.dsc
+@@ -0,0 +1,261 @@
++# TB371FC, small image for a first start. Only source code: nothing from
++# EFI_Binaries, no driver for UFS, SD card, USB, keys, PMIC, SCM or TrustZone.
++# It starts \EFI\BOOT\BOOTAA64.EFI from the ramdisk of the boot image.
++#
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++
++[Defines]
++  PLATFORM_NAME                  = tb371fc-min
++  PLATFORM_GUID                  = 5b8c4a1d-4d0a-4a0b-8a7e-6f1b2c3d4e05
++  PLATFORM_VERSION               = 0.1
++  DSC_SPECIFICATION              = 0x0001001A
++  OUTPUT_DIRECTORY               = Build/tb371fc-min
++  SUPPORTED_ARCHITECTURES        = AARCH64
++  BUILD_TARGETS                  = DEBUG|RELEASE
++  SKUID_IDENTIFIER               = DEFAULT
++  FLASH_DEFINITION               = Platform/Lenovo/sm8250/tb371fc-min.fdf
++
++  DEFINE FIRMWARE_VER            = unknown
++  DEFINE SECURE_BOOT_ENABLE      = FALSE
++  DEFINE DEFAULT_KEYS            = TRUE
++  # Debug output on the UART instead of the panel. Only for QEMU: on the tablet the
++  # clock of the UART may be off, and an access would hang.
++  DEFINE USE_UART                = 0
++
++!include MdePkg/MdeLibs.dsc.inc
++
++[BuildOptions.common]
++  GCC:*_*_AARCH64_CC_FLAGS = -mcpu=cortex-a55 -mstrict-align -fstack-protector -DTB371FC_KEEP_WATCHDOG -DFBCON_SHARED_POSITION
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  GCC:*_*_AARCH64_CC_FLAGS = -DTB371FC_SECURE_BOOT
++!endif
++
++[BuildOptions.common.EDKII.DXE_CORE,BuildOptions.common.EDKII.DXE_DRIVER,BuildOptions.common.EDKII.UEFI_DRIVER,BuildOptions.common.EDKII.UEFI_APPLICATION]
++  GCC:*_*_*_DLINK_FLAGS = -z common-page-size=0x1000
++
++[BuildOptions.common.EDKII.DXE_RUNTIME_DRIVER]
++  GCC:*_*_AARCH64_DLINK_FLAGS = -z common-page-size=0x10000
++
++[PcdsFeatureFlag.common]
++  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutGopSupport|TRUE
++  gEfiMdeModulePkgTokenSpaceGuid.PcdConOutUgaSupport|FALSE
++  gEmbeddedTokenSpaceGuid.PcdPrePiProduceMemoryTypeInformationHob|TRUE
++
++[PcdsFixedAtBuild.common]
++  gArmTokenSpaceGuid.PcdSystemMemoryBase|0x80000000
++  gArmTokenSpaceGuid.PcdSystemMemorySize|0x200000000
++  gArmTokenSpaceGuid.PcdCpuVectorBaseAddress|0x9FF8C000
++  gArmTokenSpaceGuid.PcdArmArchTimerFreqInHz|19200000
++  gArmTokenSpaceGuid.PcdArmArchTimerSecIntrNum|17
++  gArmTokenSpaceGuid.PcdArmArchTimerIntrNum|18
++  gArmTokenSpaceGuid.PcdGicDistributorBase|0x17a00000
++  gArmTokenSpaceGuid.PcdGicRedistributorsBase|0x17a60000
++  gEmbeddedTokenSpaceGuid.PcdPrePiStackBase|0x9ff90000
++  gEmbeddedTokenSpaceGuid.PcdPrePiStackSize|0x00040000
++  gEmbeddedTokenSpaceGuid.PcdPrePiCpuIoSize|44
++  gQcomTokenSpaceGuid.PcdUefiMemPoolBase|0xC0000000
++  gQcomTokenSpaceGuid.PcdUefiMemPoolSize|0x0E000000
++  gQcomTokenSpaceGuid.PcdMipiFrameBufferAddress|0x9c000000
++  gQcomTokenSpaceGuid.PcdMipiFrameBufferWidth|2944
++  gQcomTokenSpaceGuid.PcdMipiFrameBufferHeight|1840
++  gQcomTokenSpaceGuid.PcdDebugUartPortBase|0xa90000
++  gSimpleInitTokenSpaceGuid.PcdDeviceTreeStore|0x80650000
++
++  # Variables in memory only. Nothing is stored anywhere.
++  gEfiMdeModulePkgTokenSpaceGuid.PcdEmuVariableNvModeEnable|TRUE
++  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxVariableSize|0x2000
++  gEfiMdeModulePkgTokenSpaceGuid.PcdMaxAuthVariableSize|0x2800
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  # Whoever controls this image is "present"; needed to enrol the built-in keys.
++  gEfiSecurityPkgTokenSpaceGuid.PcdUserPhysicalPresence|TRUE
++!endif
++
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVendor|L"TB371FC, unlocked boot loader"
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString|L"$(FIRMWARE_VER)"
++  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|0
++  gEfiMdeModulePkgTokenSpaceGuid.PcdResetOnMemoryTypeInformationChange|FALSE
++  gEfiMdePkgTokenSpaceGuid.PcdReportStatusCodePropertyMask|0x06
++!if $(TARGET) == RELEASE
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x0e
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
++!else
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x0f
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000042
++!endif
++  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesData|600
++  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiRuntimeServicesCode|400
++  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiBootServicesCode|1500
++  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiBootServicesData|800
++  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiLoaderCode|10
++  gEmbeddedTokenSpaceGuid.PcdMemoryTypeEfiLoaderData|0
++
++[LibraryClasses.common]
++  PlatformMemoryMapLib|Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.inf
++  PlatformPeiLib|Silicon/Qualcomm/sm8250/Library/PlatformPeiLib/PlatformPeiLib.inf
++  PlatformPrePiLib|Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformPrePiLib.inf
++  MemoryInitPeiLib|Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.inf
++  MemoryMapHelperLib|Silicon/Qualcomm/QcomPkg/Library/MemoryMapHelperLib/MemoryMapHelperLib.inf
++  PlatformBootManagerLib|Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf
++  # PrePi names it, but only the memory set-up above reads the device tree
++  UfdtLib|EmbeddedPkg/Library/FdtLib/FdtLib.inf
++  FdtLib|EmbeddedPkg/Library/FdtLib/FdtLib.inf
++!if $(USE_UART) == 1
++  SerialPortLib|Silicon/Qualcomm/QcomPkg/Library/QcomGeniSerialPortLib/QcomGeniSerialPortLib.inf
++!else
++  SerialPortLib|Silicon/Qualcomm/QcomPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.inf
++!endif
++
++  ArmLib|ArmPkg/Library/ArmLib/ArmBaseLib.inf
++  ArmMmuLib|ArmPkg/Library/ArmMmuLib/ArmMmuBaseLib.inf
++  ArmGenericTimerCounterLib|ArmPkg/Library/ArmGenericTimerVirtCounterLib/ArmGenericTimerVirtCounterLib.inf
++  ArmDisassemblerLib|ArmPkg/Library/ArmDisassemblerLib/ArmDisassemblerLib.inf
++  ArmGicLib|ArmPkg/Drivers/ArmGic/ArmGicLib.inf
++  ArmGicArchLib|ArmPkg/Library/ArmGicArchLib/ArmGicArchLib.inf
++  ArmHvcLib|ArmPkg/Library/ArmHvcLib/ArmHvcLib.inf
++  ArmSmcLib|ArmPkg/Library/ArmSmcLib/ArmSmcLib.inf
++  TimerLib|ArmPkg/Library/ArmArchTimerLib/ArmArchTimerLib.inf
++  CacheMaintenanceLib|ArmPkg/Library/ArmCacheMaintenanceLib/ArmCacheMaintenanceLib.inf
++  CompilerIntrinsicsLib|ArmPkg/Library/CompilerIntrinsicsLib/CompilerIntrinsicsLib.inf
++  NULL|ArmPkg/Library/CompilerIntrinsicsLib/CompilerIntrinsicsLib.inf
++  NULL|MdePkg/Library/BaseStackCheckLib/BaseStackCheckLib.inf
++  CpuExceptionHandlerLib|ArmPkg/Library/ArmExceptionLib/ArmExceptionLib.inf
++  DefaultExceptionHandlerLib|ArmPkg/Library/DefaultExceptionHandlerLib/DefaultExceptionHandlerLib.inf
++  # PSCI, the only call into the secure world: restart and power off
++  ResetSystemLib|ArmPkg/Library/ArmSmcPsciResetSystemLib/ArmSmcPsciResetSystemLib.inf
++
++  BaseLib|MdePkg/Library/BaseLib/BaseLib.inf
++  BaseMemoryLib|MdePkg/Library/BaseMemoryLib/BaseMemoryLib.inf
++  SynchronizationLib|MdePkg/Library/BaseSynchronizationLib/BaseSynchronizationLib.inf
++  CpuLib|MdePkg/Library/BaseCpuLib/BaseCpuLib.inf
++  IoLib|MdePkg/Library/BaseIoLibIntrinsic/BaseIoLibIntrinsic.inf
++  PrintLib|MdePkg/Library/BasePrintLib/BasePrintLib.inf
++  SafeIntLib|MdePkg/Library/BaseSafeIntLib/BaseSafeIntLib.inf
++  OrderedCollectionLib|MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/BaseOrderedCollectionRedBlackTreeLib.inf
++  PeCoffLib|MdePkg/Library/BasePeCoffLib/BasePeCoffLib.inf
++  PeCoffGetEntryPointLib|MdePkg/Library/BasePeCoffGetEntryPointLib/BasePeCoffGetEntryPointLib.inf
++  PeCoffExtraActionLib|MdePkg/Library/BasePeCoffExtraActionLibNull/BasePeCoffExtraActionLibNull.inf
++  PerformanceLib|MdePkg/Library/BasePerformanceLibNull/BasePerformanceLibNull.inf
++  UefiDecompressLib|MdePkg/Library/BaseUefiDecompressLib/BaseUefiDecompressLib.inf
++  LzmaDecompressLib|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
++  DebugLib|MdePkg/Library/BaseDebugLibSerialPort/BaseDebugLibSerialPort.inf
++  DebugPrintErrorLevelLib|MdePkg/Library/BaseDebugPrintErrorLevelLib/BaseDebugPrintErrorLevelLib.inf
++  DebugAgentLib|MdeModulePkg/Library/DebugAgentLibNull/DebugAgentLibNull.inf
++  PcdLib|MdePkg/Library/DxePcdLib/DxePcdLib.inf
++  HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf
++  DxeServicesLib|MdePkg/Library/DxeServicesLib/DxeServicesLib.inf
++  DxeServicesTableLib|MdePkg/Library/DxeServicesTableLib/DxeServicesTableLib.inf
++  ExtractGuidedSectionLib|EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.inf
++  PrePiLib|EmbeddedPkg/Library/PrePiLib/PrePiLib.inf
++  PrePiHobListPointerLib|ArmPlatformPkg/Library/PrePiHobListPointerLib/PrePiHobListPointerLib.inf
++  PrePiMemoryAllocationLib|EmbeddedPkg/Library/PrePiMemoryAllocationLib/PrePiMemoryAllocationLib.inf
++  MemoryAllocationLib|MdePkg/Library/UefiMemoryAllocationLib/UefiMemoryAllocationLib.inf
++  DevicePathLib|MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.inf
++  UefiLib|MdePkg/Library/UefiLib/UefiLib.inf
++  UefiBootServicesTableLib|MdePkg/Library/UefiBootServicesTableLib/UefiBootServicesTableLib.inf
++  UefiRuntimeServicesTableLib|MdePkg/Library/UefiRuntimeServicesTableLib/UefiRuntimeServicesTableLib.inf
++  UefiRuntimeLib|MdePkg/Library/UefiRuntimeLib/UefiRuntimeLib.inf
++  UefiDriverEntryPoint|MdePkg/Library/UefiDriverEntryPoint/UefiDriverEntryPoint.inf
++  UefiApplicationEntryPoint|MdePkg/Library/UefiApplicationEntryPoint/UefiApplicationEntryPoint.inf
++  UefiBootManagerLib|MdeModulePkg/Library/UefiBootManagerLib/UefiBootManagerLib.inf
++  UefiHiiServicesLib|MdeModulePkg/Library/UefiHiiServicesLib/UefiHiiServicesLib.inf
++  HiiLib|MdeModulePkg/Library/UefiHiiLib/UefiHiiLib.inf
++  SortLib|MdeModulePkg/Library/UefiSortLib/UefiSortLib.inf
++  FrameBufferBltLib|MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.inf
++  CapsuleLib|MdeModulePkg/Library/DxeCapsuleLibNull/DxeCapsuleLibNull.inf
++  ReportStatusCodeLib|MdeModulePkg/Library/DxeReportStatusCodeLib/DxeReportStatusCodeLib.inf
++  SecurityManagementLib|MdeModulePkg/Library/DxeSecurityManagementLib/DxeSecurityManagementLib.inf
++  TimeBaseLib|EmbeddedPkg/Library/TimeBaseLib/TimeBaseLib.inf
++  RealTimeClockLib|EmbeddedPkg/Library/VirtualRealTimeClockLib/VirtualRealTimeClockLib.inf
++  TpmMeasurementLib|MdeModulePkg/Library/TpmMeasurementLibNull/TpmMeasurementLibNull.inf
++  VarCheckLib|MdeModulePkg/Library/VarCheckLib/VarCheckLib.inf
++  VariablePolicyLib|MdeModulePkg/Library/VariablePolicyLib/VariablePolicyLib.inf
++  VariablePolicyHelperLib|MdeModulePkg/Library/VariablePolicyHelperLib/VariablePolicyHelperLib.inf
++  VariableFlashInfoLib|MdeModulePkg/Library/BaseVariableFlashInfoLib/BaseVariableFlashInfoLib.inf
++  BaseCryptLib|CryptoPkg/Library/BaseCryptLib/BaseCryptLib.inf
++  IntrinsicLib|CryptoPkg/Library/IntrinsicLib/IntrinsicLib.inf
++  OpensslLib|CryptoPkg/Library/OpensslLib/OpensslLibCrypto.inf
++  RngLib|MdePkg/Library/BaseRngLibTimerLib/BaseRngLibTimerLib.inf
++  PlatformSecureLib|SecurityPkg/Library/PlatformSecureLibNull/PlatformSecureLibNull.inf
++  SecureBootVariableLib|SecurityPkg/Library/SecureBootVariableLib/SecureBootVariableLib.inf
++  PlatformPKProtectionLib|SecurityPkg/Library/PlatformPKProtectionLibVarPolicy/PlatformPKProtectionLibVarPolicy.inf
++  SecureBootVariableProvisionLib|SecurityPkg/Library/SecureBootVariableProvisionLib/SecureBootVariableProvisionLib.inf
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  AuthVariableLib|SecurityPkg/Library/AuthVariableLib/AuthVariableLib.inf
++!else
++  AuthVariableLib|MdeModulePkg/Library/AuthVariableLibNull/AuthVariableLibNull.inf
++!endif
++
++[LibraryClasses.common.SEC]
++  ArmGicArchLib|ArmPkg/Library/ArmGicArchSecLib/ArmGicArchSecLib.inf
++  HobLib|EmbeddedPkg/Library/PrePiHobLib/PrePiHobLib.inf
++  MemoryAllocationLib|EmbeddedPkg/Library/PrePiMemoryAllocationLib/PrePiMemoryAllocationLib.inf
++  PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
++
++[LibraryClasses.common.DXE_CORE]
++  HobLib|MdePkg/Library/DxeCoreHobLib/DxeCoreHobLib.inf
++  MemoryAllocationLib|MdeModulePkg/Library/DxeCoreMemoryAllocationLib/DxeCoreMemoryAllocationLib.inf
++  DxeCoreEntryPoint|MdePkg/Library/DxeCoreEntryPoint/DxeCoreEntryPoint.inf
++  ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf
++
++[LibraryClasses.common.DXE_DRIVER, LibraryClasses.common.UEFI_DRIVER, LibraryClasses.common.DXE_RUNTIME_DRIVER]
++  ExtractGuidedSectionLib|MdePkg/Library/DxeExtractGuidedSectionLib/DxeExtractGuidedSectionLib.inf
++
++[LibraryClasses.common.DXE_RUNTIME_DRIVER]
++  # Silent once the system runs: panel and UART are not mapped for UEFI then.
++  DebugLib|MdePkg/Library/DxeRuntimeDebugLibSerialPort/DxeRuntimeDebugLibSerialPort.inf
++  VariablePolicyLib|MdeModulePkg/Library/VariablePolicyLib/VariablePolicyLibRuntimeDxe.inf
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  BaseCryptLib|CryptoPkg/Library/BaseCryptLib/RuntimeCryptLib.inf
++!endif
++
++[Components.common]
++  Silicon/Qualcomm/QcomPkg/PrePi/PrePi.inf
++  MdeModulePkg/Core/Dxe/DxeMain.inf {
++    <LibraryClasses>
++      PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
++      NULL|MdeModulePkg/Library/LzmaCustomDecompressLib/LzmaCustomDecompressLib.inf
++  }
++  MdeModulePkg/Universal/PCD/Dxe/Pcd.inf {
++    <LibraryClasses>
++      PcdLib|MdePkg/Library/BasePcdLibNull/BasePcdLibNull.inf
++  }
++
++  # architecture
++  ArmPkg/Drivers/CpuDxe/CpuDxe.inf
++  ArmPkg/Drivers/ArmGic/ArmGicDxe.inf
++  ArmPkg/Drivers/TimerDxe/TimerDxe.inf
++  EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
++  MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
++  MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
++  MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
++  EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
++  EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
++  MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
++  MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
++  MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf {
++    <LibraryClasses>
++!if $(SECURE_BOOT_ENABLE) == TRUE
++      NULL|SecurityPkg/Library/DxeImageVerificationLib/DxeImageVerificationLib.inf
++!endif
++  }
++!if $(SECURE_BOOT_ENABLE) == TRUE
++  SecurityPkg/VariableAuthenticated/SecureBootDefaultKeysDxe/SecureBootDefaultKeysDxe.inf
++!endif
++
++  # panel and text
++  Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
++  MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
++  MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
++  MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
++  MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
++  MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
++  MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
++
++  # the ramdisk of the boot image as a disk
++  Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf
++  MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
++  MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
++  MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
++  FatPkg/EnhancedFatDxe/Fat.inf
++
++  MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min.fdf b/Platform/Lenovo/sm8250/tb371fc-min.fdf
+new file mode 100644
+index 0000000..f9c1baf
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min.fdf
+@@ -0,0 +1,99 @@
++# Flash image of tb371fc-min.dsc. No SECTION and no FILE from EFI_Binaries:
++# uefi/build.sh in tb371fc-mainline checks that.
++#
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++
++[FD.TB371FC_MIN_UEFI]
++BaseAddress   = 0xCE000000|gArmTokenSpaceGuid.PcdFdBaseAddress
++Size          = 0x00700000|gArmTokenSpaceGuid.PcdFdSize
++ErasePolarity = 1
++BlockSize     = 0x00001000
++NumBlocks     = 0x700
++
++0x00000000|0x00700000
++gArmTokenSpaceGuid.PcdFvBaseAddress|gArmTokenSpaceGuid.PcdFvSize
++FV = FVMAIN_COMPACT
++
++[FV.FvMain]
++BlockSize          = 0x40
++NumBlocks          = 0
++FvAlignment        = 8
++ERASE_POLARITY     = 1
++MEMORY_MAPPED      = TRUE
++STICKY_WRITE       = TRUE
++LOCK_CAP           = TRUE
++LOCK_STATUS        = TRUE
++WRITE_DISABLED_CAP = TRUE
++WRITE_ENABLED_CAP  = TRUE
++WRITE_STATUS       = TRUE
++WRITE_LOCK_CAP     = TRUE
++WRITE_LOCK_STATUS  = TRUE
++READ_DISABLED_CAP  = TRUE
++READ_ENABLED_CAP   = TRUE
++READ_STATUS        = TRUE
++READ_LOCK_CAP      = TRUE
++READ_LOCK_STATUS   = TRUE
++
++APRIORI DXE {
++  INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
++}
++
++  INF MdeModulePkg/Core/Dxe/DxeMain.inf
++  INF MdeModulePkg/Universal/PCD/Dxe/Pcd.inf
++  INF ArmPkg/Drivers/CpuDxe/CpuDxe.inf
++  INF ArmPkg/Drivers/ArmGic/ArmGicDxe.inf
++  INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
++  INF EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
++  INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
++  INF MdeModulePkg/Core/RuntimeDxe/RuntimeDxe.inf
++  INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
++  INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
++  INF EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
++  INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
++  INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
++  INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
++!if $(SECURE_BOOT_ENABLE) == TRUE
++!include ArmPlatformPkg/SecureBootDefaultKeys.fdf.inc
++  INF SecurityPkg/VariableAuthenticated/SecureBootDefaultKeysDxe/SecureBootDefaultKeysDxe.inf
++!endif
++  INF Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
++  INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
++  INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
++  INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
++  INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
++  INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
++  INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
++  INF Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf
++  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
++  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
++  INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
++  INF FatPkg/EnhancedFatDxe/Fat.inf
++  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
++
++[FV.FVMAIN_COMPACT]
++FvAlignment        = 8
++ERASE_POLARITY     = 1
++MEMORY_MAPPED      = TRUE
++STICKY_WRITE       = TRUE
++LOCK_CAP           = TRUE
++LOCK_STATUS        = TRUE
++WRITE_DISABLED_CAP = TRUE
++WRITE_ENABLED_CAP  = TRUE
++WRITE_STATUS       = TRUE
++WRITE_LOCK_CAP     = TRUE
++WRITE_LOCK_STATUS  = TRUE
++READ_DISABLED_CAP  = TRUE
++READ_ENABLED_CAP   = TRUE
++READ_STATUS        = TRUE
++READ_LOCK_CAP      = TRUE
++READ_LOCK_STATUS   = TRUE
++
++  INF Silicon/Qualcomm/QcomPkg/PrePi/PrePi.inf
++
++  FILE FV_IMAGE = 9E21FD93-9C72-4c15-8C4B-E77F1DB2D792 {
++    SECTION GUIDED EE4E5898-3914-4259-9D6E-DC7BD79403CF PROCESSING_REQUIRED = TRUE {
++      SECTION FV_IMAGE = FVMAIN
++    }
++  }
++
++!include Silicon/Qualcomm/QcomPkg/QcomCommonFdf.inc
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.c b/Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.c
+new file mode 100644
+index 0000000..44648ec
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.c
+@@ -0,0 +1,213 @@
++/** @file
++  Takes over what the Android boot loader left in memory.
++
++  - The ramdisk of the boot image is a FAT file system with the program to
++    start. It becomes a disk that can only be read, the only disk of this image.
++  - The device tree goes to the operating system, without the entries that
++    would make Linux take the FAT file system for its initramfs.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <PiDxe.h>
++#include <Guid/Fdt.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/HobLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Protocol/BlockIo.h>
++#include <Protocol/DevicePath.h>
++#include <libfdt.h>
++
++#define LOADER_BASE  0xA0000000ULL
++#define LOADER_END   0xB0000000ULL
++
++#define BLOCK  512
++
++#pragma pack (1)
++typedef struct {
++  MEDIA_RAM_DISK_DEVICE_PATH    RamDisk;
++  EFI_DEVICE_PATH_PROTOCOL      End;
++} DISK_PATH;
++#pragma pack ()
++
++STATIC UINT8               *mDisk;
++STATIC EFI_BLOCK_IO_MEDIA  mMedia = {
++  .MediaPresent = TRUE,
++  .ReadOnly     = TRUE,
++  .BlockSize    = BLOCK,
++};
++
++STATIC DISK_PATH  mPath = {
++  {
++    {
++      MEDIA_DEVICE_PATH, MEDIA_RAM_DISK_DP,
++      { (UINT8)sizeof (MEDIA_RAM_DISK_DEVICE_PATH), (UINT8)(sizeof (MEDIA_RAM_DISK_DEVICE_PATH) >> 8) }
++    }
++  },
++  {
++    END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE,
++    { sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 }
++  }
++};
++
++STATIC
++EFI_STATUS
++EFIAPI
++DiskReset (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN BOOLEAN                Extended
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++DiskRead (
++  IN  EFI_BLOCK_IO_PROTOCOL  *This,
++  IN  UINT32                 MediaId,
++  IN  EFI_LBA                Lba,
++  IN  UINTN                  Size,
++  OUT VOID                   *Buffer
++  )
++{
++  if (MediaId != mMedia.MediaId) {
++    return EFI_MEDIA_CHANGED;
++  }
++
++  if (Size % BLOCK != 0) {
++    return EFI_BAD_BUFFER_SIZE;
++  }
++
++  if ((Lba > mMedia.LastBlock) || (Size / BLOCK > mMedia.LastBlock + 1 - Lba) ||
++      ((Buffer == NULL) && (Size != 0)))
++  {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  CopyMem (Buffer, mDisk + Lba * BLOCK, Size);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++DiskWrite (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN UINT32                 MediaId,
++  IN EFI_LBA                Lba,
++  IN UINTN                  Size,
++  IN VOID                   *Buffer
++  )
++{
++  return EFI_WRITE_PROTECTED;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++DiskFlush (
++  IN EFI_BLOCK_IO_PROTOCOL  *This
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC EFI_BLOCK_IO_PROTOCOL  mBlockIo = {
++  EFI_BLOCK_IO_PROTOCOL_REVISION, &mMedia, DiskReset, DiskRead, DiskWrite, DiskFlush
++};
++
++STATIC
++UINT64
++ChosenAddress (
++  IN CONST VOID   *Fdt,
++  IN INT32        Node,
++  IN CONST CHAR8  *Name
++  )
++{
++  CONST VOID  *Prop;
++  INT32       Len;
++
++  Prop = fdt_getprop (Fdt, Node, Name, &Len);
++  if ((Prop != NULL) && (Len == 8)) {
++    return SwapBytes64 (ReadUnaligned64 (Prop));
++  }
++
++  if ((Prop != NULL) && (Len == 4)) {
++    return SwapBytes32 (ReadUnaligned32 (Prop));
++  }
++
++  return 0;
++}
++
++EFI_STATUS
++EFIAPI
++BootLoaderDataEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++  VOID        *Hob, *Old, *Fdt;
++  UINTN       Size;
++  INT32       Chosen;
++  UINT64      Start, End;
++  EFI_HANDLE  Handle;
++
++  Hob = GetFirstGuidHob (&gTb371fcFdtHobGuid);
++  if (Hob == NULL) {
++    return EFI_NOT_FOUND;
++  }
++
++  Old  = (VOID *)(UINTN)*(UINT64 *)GET_GUID_HOB_DATA (Hob);
++  Size = fdt_totalsize (Old) + SIZE_4KB;
++  Fdt  = AllocatePages (EFI_SIZE_TO_PAGES (Size));
++  if ((Fdt == NULL) || (fdt_open_into (Old, Fdt, (INT32)Size) != 0)) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Start  = End = 0;
++  Chosen = fdt_path_offset (Fdt, "/chosen");
++  if (Chosen >= 0) {
++    Start = ChosenAddress (Fdt, Chosen, "linux,initrd-start");
++    End   = ChosenAddress (Fdt, Chosen, "linux,initrd-end");
++    fdt_delprop (Fdt, Chosen, "linux,initrd-start");
++    fdt_delprop (Fdt, Chosen, "linux,initrd-end");
++ #ifdef TB371FC_SECURE_BOOT
++    /* Not signed. A signed kernel brings its own command line. */
++    fdt_delprop (Fdt, Chosen, "bootargs");
++ #endif
++  }
++
++  Status = gBS->InstallConfigurationTable (&gFdtTableGuid, Fdt);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  if ((Start < LOADER_BASE) || (End > LOADER_END) || (End < Start + BLOCK)) {
++    DEBUG ((DEBUG_ERROR, "Ramdisk 0x%lx-0x%lx: none, or not where it should be\n", Start, End));
++    return EFI_SUCCESS;
++  }
++
++  mDisk            = (UINT8 *)(UINTN)Start;
++  mMedia.LastBlock = (End - Start) / BLOCK - 1;
++  WriteUnaligned64 ((UINT64 *)mPath.RamDisk.StartingAddr, Start);
++  WriteUnaligned64 ((UINT64 *)mPath.RamDisk.EndingAddr, End - 1);
++  CopyGuid (&mPath.RamDisk.TypeGuid, &gEfiVirtualDiskGuid);
++
++  Handle = NULL;
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &Handle,
++                  &gEfiBlockIoProtocolGuid,
++                  &mBlockIo,
++                  &gEfiDevicePathProtocolGuid,
++                  &mPath,
++                  NULL
++                  );
++  DEBUG ((DEBUG_INFO, "Ramdisk 0x%lx-0x%lx: %r\n", Start, End - 1, Status));
++  return EFI_SUCCESS;
++}
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf b/Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf
+new file mode 100644
+index 0000000..cf12545
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf
+@@ -0,0 +1,39 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = BootLoaderDataDxe
++  FILE_GUID                      = 5d2f0c0b-52c6-4a5e-9c62-1d0b0f4e7a03
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = BootLoaderDataEntry
++
++[Sources]
++  BootLoaderDataDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  EmbeddedPkg/EmbeddedPkg.dec
++  Platform/Lenovo/sm8250/tb371fc-min/Tb371fcMin.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  FdtLib
++  HobLib
++  MemoryAllocationLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++
++[Protocols]
++  gEfiBlockIoProtocolGuid
++  gEfiDevicePathProtocolGuid
++
++[Guids]
++  gTb371fcFdtHobGuid
++  gFdtTableGuid
++  gEfiVirtualDiskGuid
++
++[Depex]
++  TRUE
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c
+new file mode 100644
+index 0000000..42080b5
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c
+@@ -0,0 +1,240 @@
++/** @file
++  Starts \EFI\BOOT\BOOTAA64.EFI from the RAM disk. There is no menu: this image
++  has no driver for keys, touch or USB, and none for UFS or the SD card.
++  If nothing starts, the tablet restarts by itself.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <PiDxe.h>
++#include <Guid/EventGroup.h>
++#include <Guid/GlobalVariable.h>
++#include <Guid/ImageAuthentication.h>
++#include <Library/BaseLib.h>
++#include <Library/DebugLib.h>
++#include <Library/DevicePathLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/PcdLib.h>
++#include <Library/PlatformBootManagerLib.h>
++#include <Library/UefiBootManagerLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Library/UefiRuntimeServicesTableLib.h>
++#include <Protocol/BlockIo.h>
++#include <Protocol/GraphicsOutput.h>
++#include <Protocol/SimpleFileSystem.h>
++#ifdef TB371FC_SECURE_BOOT
++#include <UefiSecureBoot.h>
++#include <Guid/AuthenticatedVariableFormat.h>
++#include <Library/SecureBootVariableLib.h>
++#include <Library/SecureBootVariableProvisionLib.h>
++#endif
++
++#define BOOT_FILE  L"\\EFI\\BOOT\\BOOTAA64.EFI"
++
++/* On the panel, and in the debug output as well. */
++#define SAY(Format, ...)  do {                       \
++  Print (L##Format, ##__VA_ARGS__);                  \
++  DEBUG ((DEBUG_ERROR, Format, ##__VA_ARGS__));      \
++} while (FALSE)
++
++STATIC
++VOID
++EFIAPI
++Nothing (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++}
++
++STATIC
++VOID
++Restart (
++  VOID
++  )
++{
++  SAY ("Restart in 20 s.\n");
++  gBS->Stall (20 * 1000 * 1000);
++  gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  CpuDeadLoop ();
++}
++
++/** TRUE only if the firmware itself reports that it checks signatures. */
++STATIC
++BOOLEAN
++SecureBootIsOn (
++  VOID
++  )
++{
++  UINT8  *Value;
++  UINTN  Size;
++
++  return !EFI_ERROR (GetEfiGlobalVariable2 (EFI_SECURE_BOOT_MODE_NAME, (VOID **)&Value, &Size)) &&
++         (Size == 1) && (*Value == SECURE_BOOT_MODE_ENABLE);
++}
++
++#ifdef TB371FC_SECURE_BOOT
++
++/** The variables live in memory only, so the keys go in at every start. */
++STATIC
++EFI_STATUS
++EnrollKeys (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  EFI_STATUS  Back;
++
++  Status = SetSecureBootMode (CUSTOM_SECURE_BOOT_MODE);
++  if (!EFI_ERROR (Status)) {
++    Status = EnrollDbFromDefault ();
++  }
++
++  if (!EFI_ERROR (Status)) {
++    Status = EnrollKEKFromDefault ();
++  }
++
++  if (!EFI_ERROR (Status)) {
++    Status = EnrollPKFromDefault ();
++  }
++
++  Back = SetSecureBootMode (STANDARD_SECURE_BOOT_MODE);
++  return EFI_ERROR (Status) ? Status : Back;
++}
++
++STATIC EFI_STATUS  mEnroll = EFI_NOT_STARTED;
++#endif
++
++VOID
++EFIAPI
++PlatformBootManagerBeforeConsole (
++  VOID
++  )
++{
++  EFI_EVENT                 Event;
++  EFI_HANDLE                *Handles;
++  UINTN                     Count;
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++
++ #ifdef TB371FC_SECURE_BOOT
++  mEnroll = EnrollKeys ();
++ #endif
++
++  if (!EFI_ERROR (gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, Nothing, NULL, &gEfiEndOfDxeEventGroupGuid, &Event))) {
++    gBS->SignalEvent (Event);
++    gBS->CloseEvent (Event);
++  }
++
++  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &Count, &Handles))) {
++    DevicePath = DevicePathFromHandle (Handles[0]);
++    if (DevicePath != NULL) {
++      EfiBootManagerUpdateConsoleVariable (ConOut, DevicePath, NULL);
++      EfiBootManagerUpdateConsoleVariable (ErrOut, DevicePath, NULL);
++    }
++
++    FreePool (Handles);
++  }
++}
++
++STATIC
++VOID
++TryFileSystem (
++  IN EFI_HANDLE  Handle
++  )
++{
++  EFI_STATUS                Status;
++  EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
++  EFI_HANDLE                Image;
++
++  DevicePath = FileDevicePath (Handle, BOOT_FILE);
++  if (DevicePath == NULL) {
++    return;
++  }
++
++  EfiSignalEventReadyToBoot ();
++
++  Image  = NULL;
++  Status = gBS->LoadImage (TRUE, gImageHandle, DevicePath, NULL, 0, &Image);
++  FreePool (DevicePath);
++  if ((Status == EFI_SECURITY_VIOLATION) || (Status == EFI_ACCESS_DENIED)) {
++    SAY ("Refused: BOOTAA64.EFI is not signed with a key of this image (%r).\n", Status);
++    if (Image != NULL) {
++      gBS->UnloadImage (Image);
++    }
++
++    return;
++  }
++
++  if (EFI_ERROR (Status)) {
++    SAY ("BOOTAA64.EFI: %r\n", Status);
++    return;
++  }
++
++  SAY ("Starting BOOTAA64.EFI\n");
++  Status = gBS->StartImage (Image, NULL, NULL);
++  SAY ("BOOTAA64.EFI came back: %r\n", Status);
++}
++
++VOID
++EFIAPI
++PlatformBootManagerAfterConsole (
++  VOID
++  )
++{
++  EFI_HANDLE  *Handles;
++  UINTN       Count;
++  UINTN       Index;
++
++  SAY ("TB371FC UEFI %s\n", (CHAR16 *)PcdGetPtr (PcdFirmwareVersionString));
++
++ #ifdef TB371FC_SECURE_BOOT
++  if (EFI_ERROR (mEnroll) || !SecureBootIsOn ()) {
++    SAY ("Secure Boot could not be switched on (%r). Nothing is started.\n", mEnroll);
++    Restart ();
++  }
++
++  SAY ("Secure Boot: on, for what this image starts.\n");
++  SAY ("This image itself is checked by nobody: the boot loader is unlocked.\n");
++ #else
++  SAY ("Secure Boot: %a\n", SecureBootIsOn () ? "on" : "off");
++ #endif
++  SAY ("TPM: none\n");
++
++  /* The RAM disk is the only block device here. */
++  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) {
++    for (Index = 0; Index < Count; Index++) {
++      gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
++    }
++
++    FreePool (Handles);
++  }
++
++  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles))) {
++    SAY ("No file system in the ramdisk of the boot image.\n");
++    Restart ();
++  }
++
++  for (Index = 0; Index < Count; Index++) {
++    TryFileSystem (Handles[Index]);
++  }
++
++  Restart ();
++}
++
++VOID
++EFIAPI
++PlatformBootManagerWaitCallback (
++  UINT16  TimeoutRemain
++  )
++{
++}
++
++VOID
++EFIAPI
++PlatformBootManagerUnableToBoot (
++  VOID
++  )
++{
++  Restart ();
++}
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf
+new file mode 100644
+index 0000000..8c4cc86
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf
+@@ -0,0 +1,41 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = Tb371fcBootManagerLib
++  FILE_GUID                      = 9a1c1a27-6a0b-4b53-8d0e-7f3b8c2e6d04
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = PlatformBootManagerLib|DXE_DRIVER
++
++[Sources]
++  BootManagerLib.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  SecurityPkg/SecurityPkg.dec
++  CryptoPkg/CryptoPkg.dec
++
++[LibraryClasses]
++  BaseLib
++  DebugLib
++  DevicePathLib
++  MemoryAllocationLib
++  SecureBootVariableLib
++  SecureBootVariableProvisionLib
++  UefiBootManagerLib
++  UefiBootServicesTableLib
++  UefiLib
++  UefiRuntimeServicesTableLib
++
++[Pcd]
++  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString
++
++[Protocols]
++  gEfiGraphicsOutputProtocolGuid
++  gEfiSimpleFileSystemProtocolGuid
++  gEfiBlockIoProtocolGuid
++
++[Guids]
++  gEfiEndOfDxeEventGroupGuid
++  gEfiGlobalVariableGuid
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.c b/Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.c
+new file mode 100644
+index 0000000..9750477
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.c
+@@ -0,0 +1,198 @@
++/** @file
++  Memory set-up of the small TB371FC image.
++
++  The boot loader reports the memory in the device tree. This compares it with
++  the fixed map before anything is mapped; if it does not fit, the tablet
++  restarts instead of touching memory that is not there.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <PiPei.h>
++#include <Library/ArmLib.h>
++#include <Library/ArmMmuLib.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/HobLib.h>
++#include <Library/PcdLib.h>
++#include <Library/PlatformMemoryMapLib.h>
++#include <Library/ResetSystemLib.h>
++#include <Library/TimerLib.h>
++#include <libfdt.h>
++
++VOID
++BuildMemoryTypeInformationHob (
++  VOID
++  );
++
++#define MAX_BANKS  8
++
++STATIC UINT64  mBase[MAX_BANKS];
++STATIC UINT64  mEnd[MAX_BANKS];
++STATIC UINTN   mBanks;
++
++STATIC
++VOID
++Refuse (
++  IN CONST CHAR8  *Why
++  )
++{
++  DEBUG ((DEBUG_ERROR, "\nSTOP: %a. Restart in 15 s.\n", Why));
++  MicroSecondDelay (15 * 1000 * 1000);
++  ResetCold ();
++  CpuDeadLoop ();
++}
++
++STATIC
++UINT64
++Cells (
++  IN CONST UINT32  *Cell,
++  IN INT32         Count
++  )
++{
++  UINT64  Value;
++
++  for (Value = 0; Count > 0; Count--, Cell++) {
++    Value = LShiftU64 (Value, 32) | SwapBytes32 (ReadUnaligned32 (Cell));
++  }
++
++  return Value;
++}
++
++STATIC
++VOID
++ReadBanks (
++  IN CONST VOID  *Fdt
++  )
++{
++  INT32         Node, Len, Ac, Sc;
++  CONST CHAR8   *Type;
++  CONST UINT32  *Reg;
++  UINT64        Base, Size;
++
++  Ac = fdt_address_cells (Fdt, 0);
++  Sc = fdt_size_cells (Fdt, 0);
++  if ((Ac < 1) || (Ac > 2) || (Sc < 1) || (Sc > 2)) {
++    Refuse ("the device tree has odd address cells");
++  }
++
++  for (Node = fdt_first_subnode (Fdt, 0); Node >= 0; Node = fdt_next_subnode (Fdt, Node)) {
++    Type = fdt_getprop (Fdt, Node, "device_type", &Len);
++    if ((Type == NULL) || (Len != 7) || (AsciiStrCmp (Type, "memory") != 0)) {
++      continue;
++    }
++
++    Reg = fdt_getprop (Fdt, Node, "reg", &Len);
++    for ( ; (Reg != NULL) && (Len >= (Ac + Sc) * 4); Len -= (Ac + Sc) * 4, Reg += Ac + Sc) {
++      Base = Cells (Reg, Ac);
++      Size = Cells (Reg + Ac, Sc);
++      if ((Size == 0) || (mBanks == MAX_BANKS)) {
++        continue;
++      }
++
++      DEBUG ((DEBUG_INFO, "Memory 0x%lx-0x%lx\n", Base, Base + Size - 1));
++      if ((mBanks > 0) && (mEnd[mBanks - 1] == Base)) {
++        mEnd[mBanks - 1] += Size;
++        continue;
++      }
++
++      mBase[mBanks] = Base;
++      mEnd[mBanks]  = Base + Size;
++      mBanks++;
++    }
++  }
++}
++
++STATIC
++BOOLEAN
++Present (
++  IN UINT64  Base,
++  IN UINT64  Length
++  )
++{
++  UINTN  Index;
++
++  for (Index = 0; Index < mBanks; Index++) {
++    if ((Base >= mBase[Index]) && (Base + Length <= mEnd[Index])) {
++      return TRUE;
++    }
++  }
++
++  return FALSE;
++}
++
++EFI_STATUS
++EFIAPI
++MemoryPeim (
++  IN EFI_PHYSICAL_ADDRESS  UefiMemoryBase,
++  IN UINT64                UefiMemorySize
++  )
++{
++  STATIC ARM_MEMORY_REGION_DESCRIPTOR  Table[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
++  ARM_MEMORY_REGION_DESCRIPTOR_EX      *Desc;
++  UINT64                               FdtAddress, LoaderBase, LoaderEnd;
++  UINTN                                Index;
++  VOID                                 *TableBase;
++  UINTN                                TableSize;
++  EFI_STATUS                           Status;
++
++  LoaderBase = LoaderEnd = 0;
++  for (Desc = GetPlatformMemoryMap (); Desc->Length != 0; Desc++) {
++    if (AsciiStrCmp (Desc->Name, "Boot loader data") == 0) {
++      LoaderBase = Desc->Address;
++      LoaderEnd  = Desc->Address + Desc->Length;
++    }
++  }
++
++  FdtAddress = *(UINT64 *)(UINTN)FixedPcdGet64 (PcdDeviceTreeStore);
++  if ((FdtAddress < LoaderBase) || (FdtAddress >= LoaderEnd) || ((FdtAddress & 7) != 0) ||
++      (fdt_check_header ((VOID *)(UINTN)FdtAddress) != 0) ||
++      (fdt_totalsize ((VOID *)(UINTN)FdtAddress) > LoaderEnd - FdtAddress))
++  {
++    DEBUG ((DEBUG_ERROR, "Device tree at 0x%lx\n", FdtAddress));
++    Refuse ("no device tree where the boot loader should have put it");
++  }
++
++  ReadBanks ((VOID *)(UINTN)FdtAddress);
++
++  Index = 0;
++  for (Desc = GetPlatformMemoryMap (); Desc->Length != 0; Desc++) {
++    if (Desc->HobOption != NoHob) {
++      if ((Desc->ResourceType != EFI_RESOURCE_MEMORY_MAPPED_IO) &&
++          !Present (Desc->Address, Desc->Length))
++      {
++        DEBUG ((DEBUG_ERROR, "%a: 0x%lx + 0x%lx is not in the memory above\n", Desc->Name, Desc->Address, Desc->Length));
++        Refuse ("the memory map is not the one of this tablet");
++      }
++
++      BuildResourceDescriptorHob (Desc->ResourceType, Desc->ResourceAttribute, Desc->Address, Desc->Length);
++      if (Desc->ResourceType == EFI_RESOURCE_SYSTEM_MEMORY) {
++        BuildMemoryAllocationHob (Desc->Address, Desc->Length, Desc->MemoryType);
++      }
++    }
++
++    if (Desc->HobOption == HobOnlyNoCacheSetting) {
++      continue;
++    }
++
++    ASSERT (Index < MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT - 1);
++    Table[Index].PhysicalBase = Desc->Address;
++    Table[Index].VirtualBase  = Desc->Address;
++    Table[Index].Length       = Desc->Length;
++    Table[Index].Attributes   = Desc->ArmAttributes;
++    Index++;
++  }
++
++  ZeroMem (&Table[Index], sizeof (Table[Index]));
++
++  Status = ArmConfigureMmu (Table, &TableBase, &TableSize);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "MMU: %r\n", Status));
++    Refuse ("the memory map could not be set up");
++  }
++
++  BuildGuidDataHob (&gTb371fcFdtHobGuid, &FdtAddress, sizeof (FdtAddress));
++  BuildMemoryTypeInformationHob ();
++  return EFI_SUCCESS;
++}
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.inf b/Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.inf
+new file mode 100644
+index 0000000..b543e7f
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/MemoryInitLib/MemoryInitLib.inf
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = Tb371fcMemoryInitLib
++  FILE_GUID                      = 0b1f5b0e-7c0e-4a55-8a39-5b7e1d1f6c02
++  MODULE_TYPE                    = SEC
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = MemoryInitPeiLib
++
++[Sources]
++  MemoryInitLib.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  EmbeddedPkg/EmbeddedPkg.dec
++  ArmPkg/ArmPkg.dec
++  Silicon/Qualcomm/QcomPkg/QcomPkg.dec
++  Platform/Lenovo/sm8250/tb371fc-min/Tb371fcMin.dec
++  SimpleInit.dec
++
++[LibraryClasses]
++  ArmLib
++  ArmMmuLib
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  FdtLib
++  HobLib
++  PlatformMemoryMapLib
++  ResetSystemLib
++  TimerLib
++
++[Guids]
++  gTb371fcFdtHobGuid
++
++[FixedPcd]
++  gSimpleInitTokenSpaceGuid.PcdDeviceTreeStore
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/Tb371fcMin.dec b/Platform/Lenovo/sm8250/tb371fc-min/Tb371fcMin.dec
+new file mode 100644
+index 0000000..dd799e9
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/Tb371fcMin.dec
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  DEC_SPECIFICATION              = 0x0001001A
++  PACKAGE_NAME                   = Tb371fcMin
++  PACKAGE_GUID                   = 6f0a3c0e-0f6a-4d0e-9f5b-2c5d1c8c7a11
++  PACKAGE_VERSION                = 1.0
++
++[Guids]
++  # HOB: physical address (UINT64) of the device tree of the boot loader
++  gTb371fcFdtHobGuid = { 0x3a5e0b57, 0x7a40, 0x4d1b, { 0x9e, 0x36, 0x52, 0x0c, 0x4e, 0x1f, 0x90, 0x6d } }
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/shim.S b/Platform/Lenovo/sm8250/tb371fc-min/shim.S
+new file mode 100644
+index 0000000..404b5ae
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/shim.S
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ *
++ * Header of an arm64 Linux image, for the boot loader. It loads this to
++ * 0xa0080000 and jumps here with x0 = device tree, MMU and caches off. The flash
++ * image behind the header is copied to its address and started.
++ * Assemble with -DUEFI_BASE= and -DUEFI_SIZE= .
++ */
++	.text
++_head:
++	b	start
++	.long	0
++	.quad	0x80000			/* text offset */
++	.quad	payload - _head + UEFI_SIZE	/* image size */
++	.quad	0xa			/* 4 KiB pages, anywhere in memory */
++	.quad	0, 0, 0
++	.ascii	"ARM\x64"
++	.long	0
++
++start:
++	adr	x4, payload
++	ldr	x5, =UEFI_BASE
++	ldr	x6, =UEFI_SIZE
++	mrs	x7, ctr_el0
++	ubfx	x7, x7, #16, #4
++	mov	x8, #4
++	lsl	x7, x8, x7		/* size of a cache line */
++
++	/* A line left over in a cache must not cover the copy, now or later. */
++	mov	x8, x5
++	add	x9, x5, x6
++1:	dc	civac, x8
++	add	x8, x8, x7
++	cmp	x8, x9
++	b.lo	1b
++	dsb	sy
++
++	mov	x8, x5
++2:	ldp	x2, x3, [x4], #16
++	stp	x2, x3, [x8], #16
++	subs	x6, x6, #16
++	b.ne	2b
++
++	dsb	sy
++	ic	iallu
++	dsb	sy
++	isb
++	mov	x1, xzr
++	mov	x2, xzr
++	mov	x3, xzr
++	br	x5
++
++	.ltorg
++	.balign	4096
++payload:
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/stub/SimpleInit.dec b/Platform/Lenovo/sm8250/tb371fc-min/stub/SimpleInit.dec
+new file mode 100644
+index 0000000..c32a2cb
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/stub/SimpleInit.dec
+@@ -0,0 +1,14 @@
++# PrePi needs one setting of the simple-init package. This stands in for the
++# package, so that the small image does not need its source.
++#
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  DEC_SPECIFICATION              = 0x00010005
++  PACKAGE_NAME                   = SimpleInit
++  PACKAGE_VERSION                = 0.01
++
++[PcdsFixedAtBuild.common]
++  gSimpleInitTokenSpaceGuid.PcdDeviceTreeStore | 0 | UINT64 | 0x0001b101
++
++[Guids.common]
++  gSimpleInitTokenSpaceGuid = { 0xabb5da8d, 0x994a, 0x425a, { 0x89, 0x05, 0xde, 0xcb, 0x4d, 0xcc, 0x73, 0x2f } }
+diff --git a/Silicon/Qualcomm/QcomPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c b/Silicon/Qualcomm/QcomPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+index 4039b75..88d5618 100644
+--- a/Silicon/Qualcomm/QcomPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
++++ b/Silicon/Qualcomm/QcomPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+@@ -13,7 +13,17 @@
+ #include <Library/TimerLib.h>
+ 
+ 
++#ifdef FBCON_SHARED_POSITION
++/* One position for all modules, behind the picture; PlatformInitialize() sets it to 0. */
++#define m_Position                                                             \
++  (*(volatile FBCON_POSITION *)(UINTN)(                                        \
++      FixedPcdGet32(PcdMipiFrameBufferAddress) +                               \
++      FixedPcdGet32(PcdMipiFrameBufferWidth) *                                 \
++          FixedPcdGet32(PcdMipiFrameBufferHeight) *                            \
++          FixedPcdGet32(PcdMipiFrameBufferPixelBpp) / 8))
++#else
+ FBCON_POSITION m_Position;
++#endif
+ FBCON_POSITION m_MaxPosition;
+ FBCON_COLOR    m_Color;
+ BOOLEAN        m_Initialized = FALSE;
+@@ -82,9 +92,11 @@ void ResetFb(void)
+ 
+ void FbConReset(void)
+ {
++#ifndef FBCON_SHARED_POSITION
+   // Reset position.
+   m_Position.x = 0;
+   m_Position.y = 0;
++#endif
+ 
+   // Calc max position.
+   m_MaxPosition.x = gWidth / (FONT_WIDTH + 1);
+diff --git a/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c b/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c
+index 1ef6e4a..f224483 100755
+--- a/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c
++++ b/Silicon/Qualcomm/sm8250/Library/PlatformPrePiLib/PlatformUtils.c
+@@ -46,6 +46,8 @@ VOID PlatformInitialize()
+ {
+   UartInit();
+ 
++#ifndef TB371FC_KEEP_WATCHDOG
+   // Disable WatchDog Timer
+   SetWatchdogState(FALSE);
++#endif
+ }

@@ -19,7 +19,7 @@ It takes about 20 minutes on the tablet, half of them for downloads. A newer fwu
 
 | Check | Shown | Can we change it |
 |---|---|---|
-| UEFI Secure Boot, TPM 2.0, supported CPU | not found, unknown | No. The tablet has none of them; its secure world is not visible to fwupd |
+| UEFI Secure Boot, TPM 2.0, supported CPU | not found, unknown | No. The tablet has none of them; its secure world is not visible to fwupd. With [our UEFI](uefi.md) Secure Boot would show as on. It would check the kernel, but nobody checks the UEFI |
 | Kernel lockdown | unknown | Yes, with the lockdown module in the kernel. It would also take away `/dev/mem` and parts of debugfs, which we need for debugging |
 | Kernel tainted | tainted | It was: a kernel warning of a fingerprint test in that boot. A fresh boot is clean |
 | Swap, fwupd plugins | fine | |

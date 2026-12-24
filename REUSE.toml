@@ -18,6 +18,12 @@ path = ["patches/**", "configs/tb371fc_defconfig", "configs/perf/*.config", "npu
 SPDX-FileCopyrightText = "The authors named in the files, and the Linux kernel contributors"
 SPDX-License-Identifier = "GPL-2.0-only"
 
+# UEFI: patches for edk2-msm, under its licence
+[[annotations]]
+path = "uefi/*.patch"
+SPDX-FileCopyrightText = "2026 cyjin-yl, and the edk2-msm contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
 # hexagonrpcd keeps its licence
 [[annotations]]
 path = "patches/hexagonrpc/**"
