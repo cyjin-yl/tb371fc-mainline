@@ -419,8 +419,8 @@ def dwconv(l, shape, rng, ch, values):
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
     if l.get('mult', 1) != 1: raise Unsupported('depth multiplier')
     D = up(d, 32); K, n = kh * kw, oh * ow
-    e = 2 if ow % 2 == 0 and sw == 1 else 1     # output columns made together
-    if ch.get('yt') and e == 2:                 # two only if the window fits then
+    e = ch.get('e') or (2 if ow % 2 == 0 and sw == 1 else 1)     # output columns made together
+    if ch.get('yt') and e == 2 and not ch.get('e'):      # two only if the window fits then
         yt = ch['yt']; Y = (yt - 1) * sh + kh
         if (up(Y, sh) * sh if yt < oh or kh < sh and up(Y, sh) * sh < h else Y) * W * 2 > 1024: e = 1
     X = ow // e
@@ -466,7 +466,7 @@ def pool(l, shape, rng, ch, average=False, out=None):
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1, average)
     P, oh2, part = my * Y * W, ny * yt, ow * yt
     nin, nout = min(16, 2048 // (Y * W)), min(16, 1024 // part)
-    first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); z = zero(rng); zo = zero(out or rng)
+    first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); first = ch.get('again', first); z = zero(rng); zo = zero(out or rng)
     e1, e2, m = requant(scale(rng), 1, out) if out else requant(scale(rng) / K, 1, rng) if average else (0, 1, 2)
     I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W, p0=hl(P * nx % 2048, P % 2048))
     I += level(0, 1, kw, kh, 1, ow, 9, tot=ow * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=1, p0=hl(1, W), p1=sw << 4, p2=0x80)
@@ -541,10 +541,14 @@ def edgepool(l, shape, rng, ch):
     return x
 
 def weight_pair(sa, sb):
-    """Two 16 bit weights in the ratio of the scales (own choice; the stock compiler uses other pairs)"""
+    """Two 16 bit weights in the ratio of the scales. The stock compiler takes the same pair in 170 of 178 samples"""
     big, small = max(sa, sb), min(sa, sb)
-    m = min(range(8192, 0, -1), key=lambda m: abs(rnd(m * small / big) / m - small / big)); n = rnd(m * small / big)
-    return (m, n) if sa >= sb else (n, m)
+    if big == small: return 1, 1
+    r = f32(small / big); top = 65535
+    while top * (1 + r) >= 16384: top = top * 7 // 8
+    n = lambda m: rnd(f32(f32(m * r) + .5) - .5) or 1
+    m = min(range(top, 0, -1), key=lambda m: abs(f32(n(m) / m) - r))         # the largest of the best
+    return (m, n(m)) if sa >= sb else (n(m), m)
 
 def slots(shape): return shape[0] * (shape[3] if len(shape) > 3 else shape[1]) * up(shape[2], 32)
 def add_parts(N, ch):
@@ -585,7 +589,7 @@ def tensor_bytes(x):
     if getattr(x, 'bytes', 0): return x.bytes
     shape = x.shape; return shape[0] * shape[3] * up(shape[2], 32) * 32
 
-CHUNK = 30720       # a longer chunk was never seen; the next layer begins a new one
+CHUNK = 30720       # own choice; the longest chunk of the stock compiler has 30848 bytes
 
 class Chunk:
     """Some layers with their code, blocks and commands"""
@@ -599,7 +603,7 @@ class Chunk:
         self.ncmd += len(x.cmds); self.nblk += len(x.blocks); self.count += 1; return blocks
     def size(self, x):
         """length with one more layer"""
-        words = len(self.code) // 4 + 12 + up(len(x.code), 2) * 8 + len(self.dma) + sum(len(b) for _, b, _ in x.blocks) + 16
+        words = len(self.code) // 4 + 12 + 4 * (len(x.code) | 1) + len(self.dma) + sum(len(b) for _, b, _ in x.blocks) + 16
         return up(up(words, 8) * 8 + len(self.cmds) + sum(2 if isinstance(y, tuple) else 1 for y in x.cmds), 8) * 32
     def pack(self, number, follow, length):
         self.dma_at = 64 + len(self.code); cmd_at = up(self.dma_at + 4 * len(self.dma), 32) * 32
@@ -640,11 +644,12 @@ def joint_ranges(spec, T, choices):
             if not c and k >= n and spec['layers'][k - n]['op'] in ('conv', 'dwconv') and sum(f.count(k) for f in froms) == 1: wide[k] = j
     return wide
 
-def network(spec, choices=None, values=None, order=None, inter=None):
+def network(spec, choices=None, values=None, order=None, inter=None, cuts=None):
     """order: order of the relocation records; inter: offsets of the intermediate tensors in their
     buffer (default: one after the other). Inputs of a layer: 'from', numbers of tensors: first the
     network inputs, then the results of the layers. add and concat first make copies of their inputs
-    where needed; choices of these: {'copies': [None or choices of the copy, ..], ...}"""
+    where needed; choices of these: {'copies': [None or choices of the copy, ..], ...}
+    cuts: how many layers each chunk has (default: as many as fit)"""
     if values is None: from htasample import values
     T = [Tensor(s, spec.get('in_ranges', {}).get(str(i), spec.get('in_range', [0, 1])), 'in%d' % i) for i, s in enumerate(spec['inputs'])]
     n = len(T); wide = joint_ranges(spec, T, choices); steps = []                      # steps: (layer, tensors read, tensor written)
@@ -699,7 +704,7 @@ def network(spec, choices=None, values=None, order=None, inter=None):
     names = ['in%d' % i for i in range(n)]; first = {}
     consts, use = b'', {k: [] for k in names + ['out', 'inter', 'const']}; chunks = []; c = Chunk()
     for x, src, out in steps:
-        if c.count and c.size(x) > CHUNK: chunks.append(c); c = Chunk()
+        if c.count == cuts[len(chunks)] if cuts else c.count and c.size(x) > CHUNK: chunks.append(c); c = Chunk()
         consts = consts.ljust(up(len(consts), 256) * 256, b'\0')
         for chn, loc, role in c.add(x):
             at = len(chunks), loc + 16

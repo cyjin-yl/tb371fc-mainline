@@ -67,7 +67,7 @@ def decisions(spec, net):
                 if n != 24: raise nf.Unsupported('other form of add')
                 a = b[1][17]
                 begin = [T[s] if q is None else spot(i, 5) for s, q, i in zip(src, copies, at)]; first = begin[1][1] < begin[0][1]
-                c.update(first=int(first), a=a, gap=b[1][15], nin=b[1][29] + 1, nout=b[5][19] + 1, e=code_steps(net, k), at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
+                c.update(first=int(first), a=a, gap=b[1][15], nin=b[1][29] + 1, nout=b[5][19] + 1, e=(code(net, k)[10][3] & 0x3ffff) >> 6, at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
             elif any(depth(spec, j, s) % 32 for s in src[:-1]):
                 mine.append((j, dict(op='conv', k=[1, 1]), k, False)); T.append(spot(k, 5)); k += 1
             elif j == len(spec['layers']) - 1:
@@ -98,7 +98,10 @@ def decisions(spec, net):
                            yt=(b[5][15] & 0xffff) + 1, ow=b[5][11], nx=b[5][14] + 1, nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
             if joint['op'] == 'concat': ch[_]['pack'] = x
             else: ch[_] = x
-        else: ch[_] = pooled(i, b[5])
+        else:
+            ch[_] = pooled(i, b[5])
+            if l['op'] == 'dwconv' and not wide.get(_ - 1): ch[_]['e'] = 1 + (inp[2] >> 19 & 1)
+            if n == 26 and ch[_]['yt'] <= l.get('k', [2, 2])[0]: ch[_]['again'] = code(net, i)[3][3] & 0x3fff0 != 0
     # which record is for which tensor
     kind = {}
     for i, (n, b, at) in enumerate(layers):
@@ -109,19 +112,21 @@ def decisions(spec, net):
     for j in range(len(recs)):
         if kind[j] == {'in'}: order.append('in%d' % seen); seen += 1
         else: order.append('inter' if len(kind[j]) == 2 else next(iter(kind[j])))
-    info = nf.network(spec, ch, values=lambda w, n, bits=8: [0] * n, order=order)[2]
+    info = nf.network(spec, ch, values=lambda w, n, bits=8: [0] * n, order=order, cuts=cuts(net))[2]
     if seen != ni: raise nf.Unsupported('unused input')
     mids = [place[loc][1] - o for loc, o in info['first'] if loc in place]
     return ch, order, mids if len(mids) == len(info['first']) else None
 
-def code_steps(net, k):
-    """slots at once of an add layer: from the stride of its output loop"""
+def code(net, k):
+    """instructions of layer k"""
     for _, c in chunks(net):
         if k < c[3] >> 16: break
         k -= c[3] >> 16
     at = 16
     for _ in range(k): at += c[at] // 4
-    return (c[at + 12 + 4 * 10 + 3] & 0x3ffff) >> 6
+    return [c[j:j + 4] for j in range(at + 12, at + c[at] // 4, 4)]
+
+def cuts(net): return [c[3] >> 16 for _, c in chunks(net)]
 
 def planar(l, b, c):
     """decisions of a convolution with few channels, from the blocks of its two layers"""
@@ -145,7 +150,7 @@ def compare(spec, net, consts, load, patches):
     ch, order, mids = decisions(spec, net)
     for c in ch:        # the weights of an add are a free decision too
         if c and 'at' in c and consts: v = struct.unpack_from('<64h', consts, c['at']); c['w'] = v[0], v[32]
-    mine, c, info = nf.network(spec, ch, order=order, inter=mids)
+    mine, c, info = nf.network(spec, ch, order=order, inter=mids, cuts=cuts(net))
     # the sample has the constants (and intermediate) addresses filled in: do the same
     a = bytearray(mine); u = info['use']
     for k in ('const', 'inter'):
