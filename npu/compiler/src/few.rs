@@ -119,6 +119,8 @@ fn sizes(s: &Shape, p: &LayerPlan) -> Result<Sizes> {
     if top > 63 || bottom > 63 {
         fail!("too much padding");
     }
+    // The part before the last one would read behind the tensor. One sample does that; as long as
+    // it is not known what the hardware reads then, we do not.
     if ny > 1 && bottom > p.yt * s.sh {
         fail!("the padding at the bottom reaches into two parts of {} rows", p.yt);
     }

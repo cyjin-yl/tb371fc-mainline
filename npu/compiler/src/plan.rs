@@ -151,7 +151,8 @@ pub fn geometry(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             fail!("too much padding at the top for parts of {} rows", p.yt);
         }
         // Only the last part knows about the padding at the end, so the one before it would
-        // read behind the tensor. No sample does that, or has a part that is only padding.
+        // read behind the tensor. No sample does that in this form, or
+        // has a part that is only padding.
         if bottom > step || bottom >= rows {
             fail!("the padding at the bottom reaches into two parts of {} rows", p.yt);
         }
@@ -435,6 +436,10 @@ pub fn choose(s: &Shape, exact: bool) -> Result<LayerPlan> {
     // The best plan with one part in x, and with more: (work, cost, plan).
     let mut best: [Option<(u64, u64, LayerPlan)>; 2] = [None; 2];
     shapes(s, exact, &mut |p, z| {
+        // All 29 samples with one group of channels on both sides have schedule C.
+        if p.schedule == Schedule::D && s.groups_out() == 1 {
+            return;
+        }
         let parts = u64::from(p.nt * p.nx * z.ny.max(z.my));
         let loaded = u64::from(p.nt * p.nx * z.my) * u64::from(z.rows * z.window);
         let work = 1000 * parts + 8 * loaded;
