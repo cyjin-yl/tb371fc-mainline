@@ -3,7 +3,7 @@
 """Reference encoder for networks of the NPU230 (SM8250). It follows docs/npu-network-format.md.
 
 network(spec, choices) returns (network file, constants, info) for one operation or a chain of
-operations: conv, dwconv and maxpool. A spec looks like the ones of htasample.py. choices holds
+network of operations: conv, dwconv, maxpool, avgpool, add and concat. A spec looks like the ones of htasample.py. choices holds
 one dictionary per layer and overrides the free decisions of a compiler (see choose_conv).
 This file was derived only by comparing inputs and outputs of the stock compiler. It has never
 been run on the NPU."""
@@ -116,7 +116,8 @@ def columns(l, shape, ch):
     ow = need(l, shape)
     for nx in range(1, ow + 1):
         c = {**ch, 'nx': nx, 'ow': up(ch.get('ow', ow), nx) * nx}
-        _, _, _, kh, _, sh, sw, _, _, xt, W, _, _ = head(l, shape, c)
+        _, _, _, kh, _, sh, sw, _, _, xt, W, pads, _ = head(l, shape, c)
+        if nx > 1 and xt * sw < pads[2]: break
         e = 2 if l['op'] == 'dwconv' and xt % 2 == 0 and sw == 1 else 1
         if xt <= 504 and up(kh, sh) * sh * W * e <= 1024: return c
     return ch
@@ -149,17 +150,19 @@ def bias_ints(l, si, sw, values, n, O):
     v = [rnd(x * f) for x in values(l.get('bias', 'random:6'), n, 32)]
     return struct.pack('<%di' % (up(O * 128, 256) * 64), *v + [0] * (up(O * 128, 256) * 64 - n))
 
-def choose_conv(K, D, O, oh, ow, kh, kw, sh, sw, only=None):
+def choose_conv(K, D, O, oh, ow, kh, kw, sh, sw, only=None, top=0, left=0):
     """A choice that keeps inside the limits seen in samples. It is often not the one of the stock
-    compiler. The fewest input slots read, then the fewest output parts."""
+    compiler. The fewest input slots read, then the fewest output parts. The first part must reach
+    real rows and columns: with several parts, a part is not smaller than the padding before it."""
     g = 2 if D == 2 else 1; Dn = D // g; best = None
     for nx in [only] if only else range(1, ow + 1):
         xt = up(ow, nx)
         if nx > 1 and not only and xt == up(ow, nx - 1): continue
+        if nx > 1 and xt * sw < left: break
         W = (xt - 1) * sw + kw
         for yt in range(oh, 0, -1):
             ny = up(oh, yt)
-            if yt < oh and ny == up(oh, yt + 1): continue
+            if yt < oh and (ny == up(oh, yt + 1) or yt * sh < top): continue
             P = ((yt - 1) * sh + kh) * W; n = yt * xt; cost = nx * ny * P
             if best and cost >= best[0]: continue
             for nt in range(1, O + 1):
@@ -178,7 +181,7 @@ def conv(l, shape, rng, ch, values):
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
     o = l['out']; D, O = up(d, 32), up(o, 32); K = kh * kw; c = ch
     if not ch.get('schedule'):
-        c = {**choose_conv(K, D, O, oh, ow * nx, kh, kw, sh, sw, ch.get('nx')), **ch}
+        c = {**choose_conv(K, D, O, oh, ow * nx, kh, kw, sh, sw, ch.get('nx'), pads[0], pads[2]), **ch}
         h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, c)
     # several windows: each makes yt output rows and has its own copy of the shared input rows
     yt = c.get('yt') or oh; ny = up(oh, yt); n = yt * ow; full, H = H, (yt - 1) * sh + kh
