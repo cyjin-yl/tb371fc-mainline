@@ -24,7 +24,7 @@ State of 2026-12-24, 15:00. Read this first when you take over. How each point w
 
 ## Open, in this order
 
-1. **Fingerprint reader.** Studied, no code yet: the stock secure program is on the tablet, and the secure world answers the interface of mainline's QSEECOM driver. Plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** Loading the secure program is written, not run: the stock secure program is on the tablet, and the secure world answers the interface of mainline's QSEECOM driver. Plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.

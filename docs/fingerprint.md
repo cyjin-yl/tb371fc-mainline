@@ -1,6 +1,6 @@
 # Fingerprint reader
 
-Study of 2026-12-24. No code yet. Only file names, sizes, plain-text configuration, the device tree and the kernel log were read; no vendor program was taken apart.
+Study of 2026-12-24. Only file names, sizes, plain-text configuration, the device tree and the kernel log were read; no vendor program was taken apart.
 
 ## What is known
 
@@ -10,6 +10,11 @@ Study of 2026-12-24. No code yet. Only file names, sizes, plain-text configurati
 - **Mainline's driver** can look up a secure program that is already loaded and send it requests. It cannot load one, and it has no listener services.
 
 From this it follows, but is not shown: the sensor's data bus belongs to the secure world, `goodixfp` reads and matches there, and Linux only gets results.
+
+## State
+
+- Patch 0061 adds the calls to load and unload a secure program and to serve its listeners, from the interface in the GPL vendor kernel (`qseecom.c`, `qseecomi.h`, msm-4.19). It builds without warnings. The image `qsee1` with it (sha256 `4f04fb62…d69db6`) is on the tablet as a file, **not flashed**.
+- [`fingerprint/qsee-app-test.c`](../fingerprint/) loads `goodixfp`, logs the services that it asks for, refuses them, and unloads it. **Not run yet.**
 
 ## Plan
 
