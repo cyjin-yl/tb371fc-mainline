@@ -27,6 +27,8 @@ int ioctl(int fd, int req, void *arg)
 {
 	if (fd == dev && dev >= 0) {
 		dprintf(2, "SHIM goodix ioctl %08x arg %lx\n", req, (long)arg);
+		if (req == 0x6702 && getenv("FP_FD"))	/* reset */
+			return syscall(SYS_ioctl, atoi(getenv("FP_FD")), 0x4670, 0);
 		return 0;
 	}
 	if (fd == ui && ui >= 0)
