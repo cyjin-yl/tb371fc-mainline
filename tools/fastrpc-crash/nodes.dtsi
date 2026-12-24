@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Goes into the root node of QEMU's own device tree; SMMU is replaced by its phandle */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		heap@ff800000 { reg = <0x0 0xff800000 0x0 0x800000>; no-map; };
+	};
+	frtest {
+		compatible = "test,rpmsg-host";
+		fastrpc {
+			compatible = "qcom,fastrpc";
+			label = "sdsp";
+			qcom,non-secure-domain;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			compute-cb@1 { compatible = "qcom,fastrpc-compute-cb"; reg = <1>; iommus = <SMMU 0x541>; };
+			compute-cb@2 { compatible = "qcom,fastrpc-compute-cb"; reg = <2>; iommus = <SMMU 0x542>; };
+			compute-cb@3 { compatible = "qcom,fastrpc-compute-cb"; reg = <3>; iommus = <SMMU 0x543>; };
+		};
+	};

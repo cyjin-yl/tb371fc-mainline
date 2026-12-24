@@ -1,0 +1,76 @@
+From c66837a3d683b8b885026f13d8e8a5502cbbd152 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 00:34:22 +0000
+Subject: [PATCH] misc: fastrpc: initialise the channel before registering its
+ nodes
+
+fastrpc_rpmsg_probe() registers the device nodes first, and then sets up
+the reference count, the lists and the locks of the channel. After a DSP
+crash the node disappears and comes back, and a service that waits for it
+opens it immediately. If that happens before the setup is done, the open
+takes a reference that kref_init() then overwrites, so the channel is
+freed while it is in use. If there is no session yet, the error message
+uses the rpmsg device, which is not set either.
+
+A test that opens the node in a loop, while a simulated DSP crashes and
+comes back, shows it in a kernel with KASAN: "refcount_t: saturated" in
+fastrpc_device_open(), then a use-after-free in fastrpc_cb_remove().
+
+Set everything up first.
+
+Fixes: f6f9279f2bf0 ("misc: fastrpc: Add Qualcomm fastrpc basic driver model")
+Cc: stable@vger.kernel.org
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/misc/fastrpc.c | 27 ++++++++++++++-------------
+ 1 file changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 940383a..67b750c 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2774,6 +2774,20 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	data->poll_mode_supported = soc_data->poll_mode_supported ||
+ 		of_machine_get_match(fastrpc_poll_supported_machines);
+ 
++	/* User space can open the device nodes as soon as they are registered */
++	kref_init(&data->refcount);
++	atomic_set(&data->ctx_seq, 0);
++
++	rdev->dma_mask = &data->dma_mask;
++	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
++	INIT_LIST_HEAD(&data->users);
++	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
++	spin_lock_init(&data->lock);
++	idr_init(&data->ctx_idr);
++	data->domain_id = domain_id;
++	data->rpdev = rpdev;
++	dev_set_drvdata(&rpdev->dev, data);
++
+ 	switch (domain_id) {
+ 	case ADSP_DOMAIN_ID:
+ 	case MDSP_DOMAIN_ID:
+@@ -2801,19 +2815,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		goto err_free_data;
+ 	}
+ 
+-	kref_init(&data->refcount);
+-	atomic_set(&data->ctx_seq, 0);
+-
+-	rdev->dma_mask = &data->dma_mask;
+-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+-	INIT_LIST_HEAD(&data->users);
+-	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
+-	spin_lock_init(&data->lock);
+-	idr_init(&data->ctx_idr);
+-	data->domain_id = domain_id;
+-	data->rpdev = rpdev;
+-	dev_set_drvdata(&rpdev->dev, data);
+-
+ 	err = of_platform_populate(rdev->of_node, NULL, NULL, rdev);
+ 	if (err)
+ 		goto err_deregister_fdev;
+-- 
+2.43.0
+
