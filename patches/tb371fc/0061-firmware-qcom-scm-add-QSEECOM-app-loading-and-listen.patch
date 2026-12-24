@@ -1,0 +1,304 @@
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:35:00 +0000
+Subject: [PATCH] firmware: qcom: scm: add QSEECOM app loading and listener calls
+
+The QSEECOM interface can so far look up a secure-world app that firmware
+has loaded, and send it requests. Apps that the operating system has to
+load, such as the one behind a fingerprint reader, are out of reach, and so
+are apps that need services ("listeners") of the operating system.
+
+Add the calls to load and unload an app, to register and withdraw a
+listener, and to continue a call that waits for one. The caller gets the raw
+answer and runs the sequence, as only it knows the services.
+
+The call numbers and arguments are those of the GPL-2.0 vendor driver
+(drivers/misc/qseecom.c and include/soc/qcom/qseecomi.h in the public
+msm-4.19 kernel). Nothing uses the new calls yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/firmware/qcom/qcom_scm.c       |  197 ++++++++++++++++++++++++++++----
+ include/linux/firmware/qcom/qcom_scm.h |   36 ++++++
+ 2 files changed, 209 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/firmware/qcom/qcom_scm.c b/drivers/firmware/qcom/qcom_scm.c
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -78,30 +78,6 @@
+ 	__le64 mem_size;
+ };
+ 
+-/**
+- * struct qcom_scm_qseecom_resp - QSEECOM SCM call response.
+- * @result:    Result or status of the SCM call. See &enum qcom_scm_qseecom_result.
+- * @resp_type: Type of the response. See &enum qcom_scm_qseecom_resp_type.
+- * @data:      Response data. The type of this data is given in @resp_type.
+- */
+-struct qcom_scm_qseecom_resp {
+-	u64 result;
+-	u64 resp_type;
+-	u64 data;
+-};
+-
+-enum qcom_scm_qseecom_result {
+-	QSEECOM_RESULT_SUCCESS			= 0,
+-	QSEECOM_RESULT_INCOMPLETE		= 1,
+-	QSEECOM_RESULT_BLOCKED_ON_LISTENER	= 2,
+-	QSEECOM_RESULT_FAILURE			= 0xFFFFFFFF,
+-};
+-
+-enum qcom_scm_qseecom_resp_type {
+-	QSEECOM_SCM_RES_APP_ID			= 0xEE01,
+-	QSEECOM_SCM_RES_QSEOS_LISTENER_ID	= 0xEE02,
+-};
+-
+ enum qcom_scm_qseecom_tz_owner {
+ 	QSEECOM_TZ_OWNER_SIP			= 2,
+ 	QSEECOM_TZ_OWNER_TZ_APPS		= 48,
+@@ -111,14 +87,26 @@
+ enum qcom_scm_qseecom_tz_svc {
+ 	QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER	= 0,
+ 	QSEECOM_TZ_SVC_APP_MGR			= 1,
++	QSEECOM_TZ_SVC_LISTENER			= 2,
+ 	QSEECOM_TZ_SVC_INFO			= 6,
+ };
+ 
+ enum qcom_scm_qseecom_tz_cmd_app {
++	/* QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER */
+ 	QSEECOM_TZ_CMD_APP_SEND			= 1,
++	QSEECOM_TZ_CMD_APP_SEND_TABLE		= 6,
++	/* QSEECOM_TZ_SVC_APP_MGR */
++	QSEECOM_TZ_CMD_APP_START		= 1,
++	QSEECOM_TZ_CMD_APP_SHUTDOWN		= 2,
+ 	QSEECOM_TZ_CMD_APP_LOOKUP		= 3,
+ };
+ 
++enum qcom_scm_qseecom_tz_cmd_listener {
++	QSEECOM_TZ_CMD_LISTENER_REGISTER	= 1,
++	QSEECOM_TZ_CMD_LISTENER_DEREGISTER	= 2,
++	QSEECOM_TZ_CMD_LISTENER_RESPOND		= 3,
++};
++
+ enum qcom_scm_qseecom_tz_cmd_info {
+ 	QSEECOM_TZ_CMD_INFO_VERSION		= 3,
+ };
+@@ -2306,6 +2294,167 @@
+ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
+ 
+ /*
++ * The calls below can end with QSEECOM_RESULT_INCOMPLETE: the secure world
++ * then waits for the listener in @res->data and goes on when the caller sends
++ * qcom_scm_qseecom_listener_respond(), which can end the same way. Until the
++ * sequence is finished the caller must not start another one.
++ *
++ * They return 0 if the secure world answered, whatever the answer is.
++ */
++static int qcom_scm_qseecom_request(const struct qcom_scm_desc *desc,
++				    struct qcom_scm_qseecom_resp *res)
++{
++	guard(mutex)(&qcom_scm_qseecom_call_lock);
++
++	return __qcom_scm_qseecom_call(desc, res);
++}
++
++/**
++ * qcom_scm_qseecom_app_start() - Load a QSEE app.
++ * @image:    Physical address of the image: the .mdt file, then all segments.
++ * @mdt_len:  Length of the .mdt file.
++ * @img_len:  Length of the whole image.
++ * @res:      The answer; on success @res->data is the app ID.
++ */
++int qcom_scm_qseecom_app_start(phys_addr_t image, u32 mdt_len, u32 img_len,
++			       struct qcom_scm_qseecom_resp *res)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_APP_MGR,
++		.cmd = QSEECOM_TZ_CMD_APP_START,
++		.arginfo = QCOM_SCM_ARGS(3),
++		.args = { mdt_len, img_len, image },
++	};
++
++	return qcom_scm_qseecom_request(&desc, res);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_start);
++
++/**
++ * qcom_scm_qseecom_app_shutdown() - Unload a QSEE app.
++ * @app_id: The ID of the app.
++ * @res:    The answer.
++ */
++int qcom_scm_qseecom_app_shutdown(u32 app_id, struct qcom_scm_qseecom_resp *res)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_APP_MGR,
++		.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN,
++		.arginfo = QCOM_SCM_ARGS(1),
++		.args = { app_id },
++	};
++
++	return qcom_scm_qseecom_request(&desc, res);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_shutdown);
++
++/**
++ * qcom_scm_qseecom_app_request() - Send a request that listeners may serve.
++ * @app_id:     The ID of the app.
++ * @req:        Physical address of the request.
++ * @req_size:   Size of the request.
++ * @rsp:        Physical address of the response buffer.
++ * @rsp_size:   Size of the response buffer.
++ * @table:      Physical address of the table of the addresses in the request,
++ *              or 0 if there is none.
++ * @table_size: Size of the table.
++ * @res:        The answer.
++ */
++int qcom_scm_qseecom_app_request(u32 app_id, phys_addr_t req, size_t req_size,
++				 phys_addr_t rsp, size_t rsp_size,
++				 phys_addr_t table, size_t table_size,
++				 struct qcom_scm_qseecom_resp *res)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_TZ_APPS,
++		.svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER,
++		.cmd = QSEECOM_TZ_CMD_APP_SEND,
++		.arginfo = QCOM_SCM_ARGS(5, QCOM_SCM_VAL,
++					 QCOM_SCM_RW, QCOM_SCM_VAL,
++					 QCOM_SCM_RW, QCOM_SCM_VAL),
++		.args = { app_id, req, req_size, rsp, rsp_size },
++	};
++
++	if (table) {
++		desc.cmd = QSEECOM_TZ_CMD_APP_SEND_TABLE;
++		desc.arginfo = QCOM_SCM_ARGS(7, QCOM_SCM_VAL,
++					     QCOM_SCM_RW, QCOM_SCM_VAL,
++					     QCOM_SCM_RW, QCOM_SCM_VAL,
++					     QCOM_SCM_RW, QCOM_SCM_VAL);
++		desc.args[5] = table;
++		desc.args[6] = table_size;
++	}
++
++	return qcom_scm_qseecom_request(&desc, res);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_request);
++
++/**
++ * qcom_scm_qseecom_listener_register() - Offer a service to the secure world.
++ * @listener_id: The ID of the service.
++ * @buf:         Physical address of the buffer for its requests and answers.
++ * @size:        Size of the buffer.
++ * @res:         The answer.
++ */
++int qcom_scm_qseecom_listener_register(u32 listener_id, phys_addr_t buf, size_t size,
++				       struct qcom_scm_qseecom_resp *res)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_LISTENER,
++		.cmd = QSEECOM_TZ_CMD_LISTENER_REGISTER,
++		.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL),
++		.args = { listener_id, buf, size },
++	};
++
++	return qcom_scm_qseecom_request(&desc, res);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_register);
++
++/**
++ * qcom_scm_qseecom_listener_deregister() - Withdraw a service.
++ * @listener_id: The ID of the service.
++ * @res:         The answer.
++ */
++int qcom_scm_qseecom_listener_deregister(u32 listener_id, struct qcom_scm_qseecom_resp *res)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_LISTENER,
++		.cmd = QSEECOM_TZ_CMD_LISTENER_DEREGISTER,
++		.arginfo = QCOM_SCM_ARGS(1),
++		.args = { listener_id },
++	};
++
++	return qcom_scm_qseecom_request(&desc, res);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_deregister);
++
++/**
++ * qcom_scm_qseecom_listener_respond() - Continue an incomplete call.
++ * @listener_id: The ID that the secure world waits for.
++ * @status:      QSEECOM_RESULT_SUCCESS if the answer is in the buffer of the
++ *               service, QSEECOM_RESULT_FAILURE if there is no such service.
++ * @res:         The answer to the call that was incomplete.
++ */
++int qcom_scm_qseecom_listener_respond(u32 listener_id, u32 status,
++				      struct qcom_scm_qseecom_resp *res)
++{
++	struct qcom_scm_desc desc = {
++		.owner = QSEECOM_TZ_OWNER_QSEE_OS,
++		.svc = QSEECOM_TZ_SVC_LISTENER,
++		.cmd = QSEECOM_TZ_CMD_LISTENER_RESPOND,
++		.arginfo = QCOM_SCM_ARGS(2),
++		.args = { listener_id, status },
++	};
++
++	return qcom_scm_qseecom_request(&desc, res);
++}
++EXPORT_SYMBOL_GPL(qcom_scm_qseecom_listener_respond);
++
++/*
+  * We do not yet support re-entrant calls via the qseecom interface. To prevent
+  + any potential issues with this, only allow validated machines for now.
+  */
+diff --git a/include/linux/firmware/qcom/qcom_scm.h b/include/linux/firmware/qcom/qcom_scm.h
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -167,11 +167,47 @@
+ 			       u64 ns_vmids, u64 *handle);
+ int qcom_scm_shm_bridge_delete(u64 handle);
+ 
++/**
++ * struct qcom_scm_qseecom_resp - QSEECOM SCM call response.
++ * @result:    Result or status of the SCM call. See &enum qcom_scm_qseecom_result.
++ * @resp_type: Type of the response. See &enum qcom_scm_qseecom_resp_type.
++ * @data:      Response data. The type of this data is given in @resp_type.
++ */
++struct qcom_scm_qseecom_resp {
++	u64 result;
++	u64 resp_type;
++	u64 data;
++};
++
++enum qcom_scm_qseecom_result {
++	QSEECOM_RESULT_SUCCESS			= 0,
++	QSEECOM_RESULT_INCOMPLETE		= 1,
++	QSEECOM_RESULT_BLOCKED_ON_LISTENER	= 2,
++	QSEECOM_RESULT_FAILURE			= 0xFFFFFFFF,
++};
++
++enum qcom_scm_qseecom_resp_type {
++	QSEECOM_SCM_RES_APP_ID			= 0xEE01,
++	QSEECOM_SCM_RES_QSEOS_LISTENER_ID	= 0xEE02,
++};
++
+ #ifdef CONFIG_QCOM_QSEECOM
+ 
+ int qcom_scm_qseecom_app_get_id(const char *app_name, u32 *app_id);
+ int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size,
+ 			      void *rsp, size_t rsp_size);
++int qcom_scm_qseecom_app_start(phys_addr_t image, u32 mdt_len, u32 img_len,
++			       struct qcom_scm_qseecom_resp *res);
++int qcom_scm_qseecom_app_shutdown(u32 app_id, struct qcom_scm_qseecom_resp *res);
++int qcom_scm_qseecom_app_request(u32 app_id, phys_addr_t req, size_t req_size,
++				 phys_addr_t rsp, size_t rsp_size,
++				 phys_addr_t table, size_t table_size,
++				 struct qcom_scm_qseecom_resp *res);
++int qcom_scm_qseecom_listener_register(u32 listener_id, phys_addr_t buf, size_t size,
++				       struct qcom_scm_qseecom_resp *res);
++int qcom_scm_qseecom_listener_deregister(u32 listener_id, struct qcom_scm_qseecom_resp *res);
++int qcom_scm_qseecom_listener_respond(u32 listener_id, u32 status,
++				      struct qcom_scm_qseecom_resp *res);
+ 
+ #else /* CONFIG_QCOM_QSEECOM */
+ 
