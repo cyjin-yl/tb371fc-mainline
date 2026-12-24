@@ -55,6 +55,10 @@ static void serve(uint32_t id, unsigned char *b)
 	else dprintf(2, " not known\n");
 	memset(b, 0, 0x110);
 	w[0] = cmd; w[1] = ret;
-	if (id == 0x7000 && cmd == 0 && ret > 0) memcpy(b + data, contents, ret);
+	if (id == 10 && cmd == 0x21c) w[1] = 2;	/* errno */
+	if (id == 0x7000 && cmd == 0 && ret > 0) {
+		if (data >= 0) memcpy(b + data, contents, ret);
+		else for (int i = -data; i + ret < 0x8000; i += ret) memcpy(b + i, contents, ret);	/* everywhere */
+	}
 	dprintf(2, " answered %d\n", ret);
 }
