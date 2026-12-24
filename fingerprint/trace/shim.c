@@ -13,7 +13,7 @@ int open(const char *path, int flags, ...)
 {
 	va_list a; va_start(a, flags); int mode = va_arg(a, int); va_end(a);
 	int fd;
-	if (strstr(path, "goodix_fp") || strstr(path, "/gf")) {
+	if (strstr(path, "goodix_fp")) {
 		fd = dev = memfd_create("goodix", 0);
 	} else if (strstr(path, "/dev/uinput")) {
 		fd = ui = memfd_create("uinput", 0);
