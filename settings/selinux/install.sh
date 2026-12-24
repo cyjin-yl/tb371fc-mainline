@@ -39,6 +39,9 @@ on)
 	systemctl daemon-reload
 	systemctl enable tb-boot-ok.timer
 	mode permissive
+	# Every start without SELinux leaves this mark, and the next start with it would
+	# label the whole root again (minutes, without network) and restart
+	rm -f /.autorelabel
 	echo "restart, use the tablet for a while, then: $0 check"
 	;;
 check)

@@ -164,6 +164,7 @@ boot_options() {
 	fi
 	mode=
 	[ "$tries" -ge 2 ] && mode=permissive
+	[ "$tries" -ge 4 ] && mode=disabled
 	case " $1 " in *" selinux=0 "*) mode=disabled ;; *" enforcing=0 "*) mode=permissive ;; esac
 	c=/newroot/etc/selinux/config
 	# never switch on what the system has switched off

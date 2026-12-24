@@ -8,6 +8,7 @@ On a root that was set up without SELinux ([`settings/selinux/install.sh`](../se
 
 1. `install.sh label` writes the labels. It takes some minutes and works on an old kernel too.
 2. `install.sh on` sets *permissive* and installs the start counter. Restart.
+   If the next start shows text about *Relabeling*, wait: Fedora labels the whole root again without network or desktop, and restarts by itself. Every start with SELinux off asks for this with the file `/.autorelabel`. `on` removes it, because the labels are fresh; a later start with SELinux off brings it back.
 3. Use the tablet: sound, cameras, fingerprint, suspend, containers. *Permissive* refuses nothing, it only writes down what it would refuse. `install.sh check` lists that.
 4. `install.sh enforce` when the list is empty. It refuses if not.
 
@@ -19,7 +20,7 @@ In this order, the mildest first:
 
 | What | How | What it changes |
 |---|---|---|
-| Nothing, wait | Two starts in a row that did not get as far as the login screen for a minute: the third one is *permissive* by itself | only this start |
+| Nothing, wait | Two starts in a row that did not get as far as the login screen for a minute: the third one is *permissive* by itself. After four, SELinux is off | only this start |
 | Relax SELinux by hand | On the card, in `tb371fc-linux/entries/fedora.conf`: `options enforcing=0`, or `options selinux=0` | every start while the line is there |
 | Kernel options for systemd | The same line, for example `options systemd.unit=multi-user.target` | the same |
 | Repair from outside | Card in another computer, or "Shell" in the boot menu and the USB console; edit `/etc/selinux/config` on the root | the root |
