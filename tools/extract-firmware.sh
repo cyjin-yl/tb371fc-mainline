@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Assemble the firmware the boot ramdisk needs, from your own tablet and linux-firmware.
 #
 #   tools/extract-firmware.sh LINUX_FIRMWARE DEST

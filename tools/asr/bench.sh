@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # 测速: ./bench.sh            三个模型全跑
 #       ./bench.sh stream     只跑一个: stream | offline | sense
 #       ./bench.sh offline 我的.wav    转写自己的 16 位 WAV（建议 30 秒以内）

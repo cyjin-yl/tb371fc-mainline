@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Firmware in the boot ramdisk: <path under /lib/firmware> <source> [path on the tablet]
 # linux-firmware: identical to the public linux-firmware files (released with the kernel).
 # device: signed or panel-specific vendor files, read from your own tablet. Never commit them.

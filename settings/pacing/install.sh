@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
 # Keep the GNOME shell on the big cores at a high clock while it runs (docs/frame-pacing.md).
 # Needs CONFIG_UCLAMP_TASK_GROUP; other kernels ignore it. Run with sudo, then log in again.
 # Remove: install.sh -r

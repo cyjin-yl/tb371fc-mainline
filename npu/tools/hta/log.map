@@ -1,1 +1,2 @@
+# SPDX-License-Identifier: GPL-2.0-only
 LIBLOG { global: __android_log_print; local: *; };

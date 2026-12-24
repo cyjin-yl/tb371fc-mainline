@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # rust-lld and the self-contained musl target: no C cross compiler or sysroot is needed.
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"

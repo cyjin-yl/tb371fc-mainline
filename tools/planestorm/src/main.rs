@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! planestorm: DRM atomic plane-churn stress for the TB371FC display hang hunt.
 //!
 //! Every frame it allocates fresh dumb buffers of random size, enables a random

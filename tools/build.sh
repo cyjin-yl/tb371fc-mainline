@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Build the TB371FC kernel from a plain upstream checkout.
 #
 #   tools/build.sh LINUX_SRC OUT

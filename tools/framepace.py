@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Measure desktop frame pacing from the presentation times of page flips.
 
 Opens and closes the GNOME overview over D-Bus and compares settings by the

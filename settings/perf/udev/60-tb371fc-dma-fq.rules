@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # TEST: batch the SMMU TLB invalidations of the SD controller and of Wi-Fi
 # instead of one sync for each unmap. A device can reach a buffer for up to
 # about 10 ms after the unmap. Other devices stay strict. Undo: reboot without

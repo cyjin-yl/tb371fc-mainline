@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """fftabs: drive Firefox through Marionette to restore the last session and
 cycle tabs as fast as holding Ctrl+Tab, for the display-hang repro.
 

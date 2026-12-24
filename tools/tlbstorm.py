@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Broadcast TLB-invalidate storm for the TB371FC hang, without memory pressure.
 
 One process per CPU, each with two threads, loops: mmap a small anonymous

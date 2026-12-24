@@ -78,3 +78,13 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **2026-12-23**: 3 A charging. **The NPU runs networks**: recordings from stock Android give the same bytes on Linux ([docs/npu.md](docs/npu.md)). Suspend works, with the root on the SD card too ([docs/debugging.md](docs/debugging.md)). Current state, next step and how to debug: the end of [docs/hang-handoff.md](docs/hang-handoff.md).
 - **2026-12-24**: sensors and the cover switch are written and built, but not yet tried on the tablet ([docs/sensors.md](docs/sensors.md)).
 - **Next**: the devices still switched off, then graphics performance, in the order of [docs/next-steps.md](docs/next-steps.md).
+
+## Licence
+
+Our own work (tools, settings, documentation, the NPU compiler) is **AGPL-3.0-only**, see [LICENSE](LICENSE). Kernel code is not:
+
+- **Kernel patches, drivers, device trees and the kernel configuration** (`patches/`, `npu/*.c`, `npu/*.h`, `npu/tools/capture/`, `configs/tb371fc_defconfig`) keep the licence that each file names, and GPL-2.0-only where none is named. Where the imported drivers come from is in [docs/import-log.md](docs/import-log.md#where-the-code-comes-from).
+- **The ioctl definitions** of the NPU driver (`npu/qcom_npu_accel.h`, `npu/compiler/src/uapi.rs`) are MIT, so any program can use them.
+- **The keyword spotter** in `tools/asr/npu/` is from Alibaba, Apache-2.0 ([NOTICE](tools/asr/npu/NOTICE)).
+
+An SPDX line in a file always wins; [REUSE.toml](REUSE.toml) covers the files without one, and the texts are in [LICENSES](LICENSES). Firmware and tables read from the tablet belong to their makers and are not in this repository.

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # sd-suspend-test.sh: does the SD card with the root file system survive s2idle?
 # Six sleeps of 12 s and one of 60 s, each ended by an RTC alarm; after each one
 # an uncached read and a durable write. Everything runs from RAM, so a lost card

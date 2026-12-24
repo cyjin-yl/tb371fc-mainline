@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 # Derive the ml13 "Android-aligned" DTS from the decompiled ml12z DTS.
 # Usage: dts-android-align.py in.dts out.dts  (phandles are those of the ml12u build)
 import re, sys

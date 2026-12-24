@@ -1,4 +1,5 @@
 #!/bin/busybox sh
+# SPDX-License-Identifier: AGPL-3.0-only
 # TB371FC Linux 6.12 r7 minimal diagnostic init (2026-12-16).
 # Writes only new files under tb371fc-log/ on the microSD card. Paints the inherited framebuffer, brings up a USB2
 # CDC-ACM root shell, and reboots by itself after 100 s unless /run/stay exists.

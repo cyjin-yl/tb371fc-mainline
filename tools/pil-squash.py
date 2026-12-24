@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Join a split Qualcomm PIL image (NAME.mdt + NAME.bNN) into one ELF (.mbn).
 
 Android keeps DSP and video firmware split: an .mdt (ELF header, program

@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Pack the boot image for recovery_a (AOSP boot image header v2, as the stock ABL expects).
 #
 #   tools/mkimage.sh OUT RAMDISK IMAGE

@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
 # Pin the SM8250 config NoC (BCM CN0) high through the interconnect debugfs
 # test client, by voting on the CPU -> SDCC2 register path.
 # Needs a kernel with INTERCONNECT_ALLOW_WRITE_DEBUGFS (debug only).

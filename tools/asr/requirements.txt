@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # 官方 PyPI 轮子，固定版本和 SHA-256（aarch64 与 x86_64，Python 3.12-3.15）
 sherpa-onnx==2.0.4 \
     --hash=sha256:8ec2a24f41c9a7d2f0d46ceb063d2d79e001bd395b1268f748b47f3bafa1589a \

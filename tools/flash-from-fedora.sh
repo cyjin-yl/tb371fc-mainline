@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # flash-from-fedora.sh IMAGE SHA256: write a boot image into recovery_a from the
 # running Fedora, without a PC, and boot it once. Run it with sudo.
 #

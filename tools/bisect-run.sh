@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # bisect-run.sh: unattended bisect of the hang between GOOD and BAD (defaults:
 # v6.12..v7.3; the 2026-12-21 run used GOOD=v7.3 BAD=v7.3.9). Run as the build
 # user; tests run through sudo. Endpoints are confirmed first unless CONFIRMED=1.

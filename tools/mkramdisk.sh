@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Build the boot ramdisk (boot menu + init) from parts, with nothing device-local in the repo.
 #
 #   tools/mkramdisk.sh OUT RAMDISK

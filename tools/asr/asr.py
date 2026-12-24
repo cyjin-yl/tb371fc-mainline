@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 """由 bench.sh / listen.sh 调用。"""
 import os, queue, re, resource, shutil, signal, subprocess, sys, threading, time, unicodedata, wave
 import numpy as np, sherpa_onnx as so

@@ -1,0 +1,25 @@
+# Licences of the files that have no SPDX line of their own (https://reuse.software).
+# A line in the file itself always wins. The last entry that matches a path counts.
+version = 1
+
+# Our own documentation, lists, kernel command lines and ignore files
+[[annotations]]
+path = ["README.md", "docs/**", "**/README.md", "**/.gitignore", "KERNEL_BASE", "REUSE.toml",
+        "configs/*.txt", "configs/perf/*.cmdline", "tools/variants.txt", "tools/**/Cargo.lock",
+        "npu/compiler/**"]
+SPDX-FileCopyrightText = "2026 cyjin-yl"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+# Kernel code. A patch adds or changes files that name their own licence; what
+# names none is GPL-2.0-only like the kernel around it.
+[[annotations]]
+path = ["patches/**", "configs/tb371fc_defconfig", "configs/perf/*.config", "npu/tools/capture/**",
+        "npu/tools/hta/README.md", "npu/tools/hta/.gitignore"]
+SPDX-FileCopyrightText = "The authors named in the files, and the Linux kernel contributors"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# Keyword spotter from Alibaba, see tools/asr/npu/NOTICE
+[[annotations]]
+path = "tools/asr/npu/**"
+SPDX-FileCopyrightText = "Alibaba"
+SPDX-License-Identifier = "Apache-2.0"

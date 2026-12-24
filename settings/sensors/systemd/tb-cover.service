@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 [Unit]
 Description=TB371FC cover: hall sensor of the sensor DSP as a lid switch
 Documentation=https://github.com/cyjin-yl/tb371fc-mainline/blob/main/docs/sensors.md

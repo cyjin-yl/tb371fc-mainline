@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """All-core memory-traffic load for the TB371FC hang, without memory pressure.
 
 Starts one worker per CPU. Each worker owns a private anonymous buffer and

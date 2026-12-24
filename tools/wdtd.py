@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Liveness-checked hardware watchdog feeder (test rig only).
 
 systemd feeds /dev/watchdog0 from PID 1, which keeps running during the

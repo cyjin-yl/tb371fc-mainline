@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Lenovo TB371FC: sensors behind the sensor DSP (docs/sensors.md). After 80-iio-sensor-proxy.rules.
 #
 # The matrix turns the hub's axes (Android's: x right and y up in portrait) into those of the

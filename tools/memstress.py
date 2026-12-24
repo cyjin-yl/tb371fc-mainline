@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Pure memory-pressure control for the TB371FC hang.
 
 Allocates anonymous memory in 64 MiB chunks until MemFree falls below a

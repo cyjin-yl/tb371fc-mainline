@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # 麦克风实时字幕。只在你运行时才听，Ctrl-C 停止；声音和文字都不写入磁盘。
 # ./listen.sh                 用系统默认麦克风
 # ./listen.sh --test 文件.wav  用录音文件按实时速度模拟，不开麦克风

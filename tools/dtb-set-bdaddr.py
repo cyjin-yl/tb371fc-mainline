@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Write a Bluetooth address into a DTB's local-bd-address placeholder.
 
     tools/dtb-set-bdaddr.py DTB ADDRESS_FILE OUT_DTB

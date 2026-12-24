@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # bisect-step.sh [NAME]: build the vanilla commit checked out in linux-bisect
 # (no patches: the series' SD patches are inert with this DTB) and pack it
 # with the ml19 DTB (cpu-debug off) and the ml12u cmdline, trimmed config.

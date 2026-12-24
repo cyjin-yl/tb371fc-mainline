@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # bisect-test.sh NAME: live-boot img-NAME, run split B, and print
 #   RESULT good   heartbeat alive 150 s after membw (board rebooted to Android by sysrq)
 #   RESULT bad    heartbeat stopped (wdtd stops feeding; qcom_wdt resets to Android)

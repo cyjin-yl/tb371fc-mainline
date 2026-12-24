@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Check that every enabled device-tree node has a driver in a kernel build.
 
 A rebase can drop a driver without any build error: a config symbol is

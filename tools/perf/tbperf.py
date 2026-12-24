@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """tbperf: a performance check of about one minute for the TB371FC (docs/performance.md).
 
     tbperf.py run [-o OUT.json] [--label TEXT] [--only cpu,mem,sd,gpu,pacing]

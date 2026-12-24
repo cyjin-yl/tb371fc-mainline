@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """tb: fast access to the tablet's USB-serial root shell (DEBUG ONLY).
 
   tb sh  'command' [timeout]      run a command, print its output

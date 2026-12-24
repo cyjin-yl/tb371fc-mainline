@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """Find flag macros that share a bit with a sibling flag.
 
 A board patch that adds `#define PREFIX_FOO BIT(n)` beside upstream flags

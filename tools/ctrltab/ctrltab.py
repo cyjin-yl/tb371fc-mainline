@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+# SPDX-License-Identifier: AGPL-3.0-only
 """ctrltab: hold Ctrl and tap Tab through a uinput keyboard, to automate the
 "hold Ctrl+Tab in Firefox" display-hang repro without a person.
 

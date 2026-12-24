@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # 安装语音识别到 ~/asr。普通用户运行，不需要 root，可重复运行（断点续传）。
 # 用法: ./install.sh [-y] [--no-sensevoice]
 set -euo pipefail

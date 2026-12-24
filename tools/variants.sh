@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # variants.sh: build and test config variants of the checked-out bisect tree, one
 # per line of variants.txt ("name|NOTRIM|EXTRA[|REF]"). A survival is repeated once.
 set -u

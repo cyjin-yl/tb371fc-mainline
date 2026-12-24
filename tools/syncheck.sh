@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
 # Static API check of a ported kernel series, without a build.
 #
 # Every .c file the series adds or changes goes through the kernel's own compiler

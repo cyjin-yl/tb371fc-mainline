@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """One-time conversion: the 6.12 source DTS plus every change the device's
 running DT (r50) carried, written as source for the 7.3 sm8250.dtsi.
 
