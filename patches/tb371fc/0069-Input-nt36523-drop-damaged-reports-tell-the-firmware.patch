@@ -11,15 +11,23 @@ filters only when it knows; it forgets with every download.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
- drivers/input/touchscreen/nt36523/nt36xxx.c | 94 ++++++++++++++++++---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 95 ++++++++++++++++++---
  drivers/input/touchscreen/nt36523/nt36xxx.h |  4 +
- 2 files changed, 87 insertions(+), 11 deletions(-)
+ 2 files changed, 88 insertions(+), 11 deletions(-)
 
 diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
-index 7d7681a53..8ff9c2fb2 100644
+index 7d7681a53..69b2ffe86 100644
 --- a/drivers/input/touchscreen/nt36523/nt36xxx.c
 +++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
-@@ -1062,6 +1062,8 @@ static void nvt_recover_after_fault(void)
+@@ -47,6 +47,7 @@ struct nvt_ts_data *ts;
+ static int32_t nvt_ts_suspend(struct device *dev);
+ static int32_t nvt_ts_resume(struct device *dev);
+ static int32_t disable_pen_input_device(bool disable);
++static int nvt_tb371fc_tell_charger(bool on);
+ 
+ /* Spinel's userspace interface selects the generation, not the controller ID. */
+ static int tb371fc_pen_version = -1;
+@@ -1062,6 +1063,8 @@ static void nvt_recover_after_fault(void)
  		ret = nvt_check_fw_reset_state(RESET_STATE_REK);
  		if (!ret)
  			ret = disable_pen_input_device(false);
@@ -28,7 +36,7 @@ index 7d7681a53..8ff9c2fb2 100644
  	}
  	if (ret)
  		NVT_ERR("fault recovery failed: %d\n", ret);
-@@ -1206,26 +1208,31 @@ static struct attribute *nvt_tb371fc_attrs[] = {
+@@ -1206,26 +1209,31 @@ static struct attribute *nvt_tb371fc_attrs[] = {
  };
  ATTRIBUTE_GROUPS(nvt_tb371fc);
  
@@ -71,7 +79,7 @@ index 7d7681a53..8ff9c2fb2 100644
  	if (report[3] <= 2 && report[3] != ts->tb371fc_pen_mode) {
  		ts->tb371fc_pen_mode = report[3];
  		sysfs_notify(&ts->client->dev.kobj, NULL, "pen_mode");
-@@ -1340,6 +1347,9 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+@@ -1340,6 +1348,9 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
  		goto XFER_ERROR;
  	}
  
@@ -81,7 +89,7 @@ index 7d7681a53..8ff9c2fb2 100644
  	if (ts->tb371fc_pen && nvt_tb371fc_pen_control(point_data))
  		goto XFER_ERROR;
  
-@@ -1640,6 +1650,46 @@ nvt_set_pen_enable_out:
+@@ -1640,6 +1651,46 @@ nvt_set_pen_enable_out:
  	return ret;
  }
  
@@ -128,7 +136,7 @@ index 7d7681a53..8ff9c2fb2 100644
  static void nvt_suspend_work(struct work_struct *work)
  {
  	struct nvt_ts_data *ts_core = container_of(work, struct nvt_ts_data, suspend_work);
-@@ -2025,6 +2075,15 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+@@ -2025,6 +2076,15 @@ static int32_t nvt_ts_probe(struct spi_device *client)
  			ts->is_panel_follower = true;
  	}
  
@@ -144,7 +152,7 @@ index 7d7681a53..8ff9c2fb2 100644
  	return 0;
  err_alloc_work_thread_failed:
  
-@@ -2097,6 +2156,9 @@ static void nvt_ts_remove(struct spi_device *client)
+@@ -2097,6 +2157,9 @@ static void nvt_ts_remove(struct spi_device *client)
  {
  	NVT_LOG("Removing driver...\n");
  
@@ -154,7 +162,7 @@ index 7d7681a53..8ff9c2fb2 100644
  	if (ts->is_panel_follower) {
  		drm_panel_remove_follower(&ts->panel_follower);
  		ts->is_panel_follower = false;
-@@ -2154,6 +2216,11 @@ static void nvt_ts_shutdown(struct spi_device *client)
+@@ -2154,6 +2217,11 @@ static void nvt_ts_shutdown(struct spi_device *client)
  {
  	NVT_LOG("Shutdown driver...\n");
  
@@ -166,7 +174,7 @@ index 7d7681a53..8ff9c2fb2 100644
  	if (ts->event_wq) {
  		destroy_workqueue(ts->event_wq);
  		ts->event_wq = NULL;
-@@ -2319,6 +2386,11 @@ static int32_t nvt_ts_resume(struct device *dev)
+@@ -2319,6 +2387,11 @@ static int32_t nvt_ts_resume(struct device *dev)
  		if (ret)
  			goto failed;
  	}
