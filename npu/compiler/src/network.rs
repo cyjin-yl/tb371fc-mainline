@@ -63,6 +63,8 @@ pub struct Compiled {
     pub intermediate_size: usize,
     /// of the tensors between layers in that buffer, in the order in which they are written
     pub places: Vec<usize>,
+    /// The tensors that are still in it after a run: step that wrote them, and place.
+    pub left: Vec<(usize, usize)>,
     /// Bytes of the output buffer. Can be more than the tensor has.
     pub output_size: usize,
     pub inputs: Vec<(u32, u32, u32)>,
@@ -611,6 +613,19 @@ pub fn compile_order(
     };
     check_places(&places, &between)?;
     let ends = places.iter().zip(&between).map(|(p, b)| p + b.room);
+    let left = (0..between.len()).filter(|&n| {
+        // Written over by nobody later.
+        let (at, b) = (places[n], &between[n]);
+        (0..between.len()).all(|k| {
+            let c = &between[k];
+            c.from <= b.from || places[k] >= at + b.written || places[k] + c.room <= at
+        })
+    });
+    let left = left.filter_map(|n| {
+        let t = number.iter().position(|&x| x == Some(n))?;
+        Some((l.steps.iter().rposition(|s| s.to == t)?, places[n]))
+    });
+    let left = left.collect();
     let intermediate_size = ends.max().unwrap_or(0).next_multiple_of(4096);
 
     // An add reads both tensors from the address of the first one in memory.
@@ -840,6 +855,7 @@ pub fn compile_order(
         chunks: chunk_places.into_iter().zip(sizes).collect(),
         constants: data,
         intermediate_size,
+        left,
         places,
         output_size,
         inputs: l.tensors[..inputs.len()].iter().map(|t| t.size).collect(),

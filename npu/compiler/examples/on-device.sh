@@ -41,7 +41,7 @@ pack() {
              END { if (places != "") print "places at=" places }' \
             "$from/$name/checked.txt" "$from/$name/graph.txt" > "$tmp/ntc/cases/$name/graph.txt"
         # Weights and biases of our own networks; pooling has none.
-        find "$from/$name" -maxdepth 1 -name '[wb][0-9]' -exec cp -t "$tmp/ntc/cases/$name" {} +
+        find "$from/$name" -maxdepth 1 -name '[wb][0-9]*' -exec cp -t "$tmp/ntc/cases/$name" {} +
     done
     tar -C "$tmp" --owner=0 --group=0 -czf "$out" ntc
     echo "$out"

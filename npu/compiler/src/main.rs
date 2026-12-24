@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use npuc::reference::{Rounding, run_layers, run_plans};
+use npuc::reference::{Rounding, run_layers, run_plans, run_tensors};
 use npuc::text::{Parsed, Part, form_texts, parse, plan_texts};
 use npuc::{Compiled, Error, Lowered, Range, Result, drm, fail};
 
@@ -18,6 +18,8 @@ npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
                                     with the result of each layer in LAYERS-DIR
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash; several
                                     parts: hashes with commas
+npuc trace GRAPH HASH INPUT         run on the NPU and compare the tensors between layers that are
+                                    still in memory, and the output
 npuc check GRAPH HASH [INPUT...]    run on the NPU with these or five other test inputs, compare
                                     with software; fails if a byte differs by more than 1";
 
@@ -132,6 +134,45 @@ fn check(l: &Lowered, c: &Compiled, hash: &str, given: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// Compare the tensors that a run leaves behind with the software.
+fn trace(l: &Lowered, c: &Compiled, hash: &str, input: Vec<Vec<u8>>) -> Result<()> {
+    let (want, bytes) = run_tensors(l, &c.plans, &input, Rounding::default())?;
+    let mut npu = device(c, hash)?;
+    let output = npu.run(&input)?;
+    let memory = npu.intermediate(c.intermediate_size);
+    let show = |i: usize, got: Vec<u16>| {
+        let want = &want[l.steps[i].to];
+        let pairs = || got.iter().zip(want);
+        let differ = pairs().filter(|(a, b)| a != b).count();
+        let worst = pairs().map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        println!("step {i}: {differ} of {} differ, by up to {worst}", want.len());
+        for (k, (a, b)) in pairs().enumerate().filter(|(_, (a, b))| a != b).take(6) {
+            println!("    value {k}: NPU {a}, software {b}");
+        }
+    };
+    for &(i, at) in &c.left {
+        let (h, w, d) = l.tensors[l.steps[i].to].size;
+        // A tensor with extra columns in memory looks different here.
+        let ow = w as usize;
+        let slot = 32 * bytes[l.steps[i].to] as usize;
+        let mut got = Vec::new();
+        for (y, x, k) in (0..h).flat_map(|y| (0..w).flat_map(move |x| (0..d).map(move |k| (y, x, k)))) {
+            let (y, x, k) = (y as usize, x as usize, k as usize);
+            let groups = d.div_ceil(32) as usize;
+            if slot == 64 {
+                // [y][x][group][32]
+                let p = at + ((y * ow + x) * groups + k / 32) * 64 + k % 32 * 2;
+                got.push(u16::from_le_bytes([memory[p], memory[p + 1]]));
+            } else {
+                got.push(memory[at + ((y * groups + k / 32) * ow + x) * 32 + k % 32].into());
+            }
+        }
+        show(i, got);
+    }
+    show(l.steps.len() - 1, output.iter().map(|&x| x.into()).collect());
+    Ok(())
+}
+
 fn compile_part(part: &Parsed, out: &Path) -> Result<()> {
     std::fs::create_dir_all(out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
     let (l, _) = part.steps()?;
@@ -240,6 +281,12 @@ fn main_() -> Result<()> {
             for (p, hash) in parts {
                 let (l, _) = p.parsed.steps()?;
                 check(&l, &p.parsed.compile()?, &hash, inputs)?;
+            }
+        }
+        ["trace", graph, hash, input] => {
+            for (p, hash) in with_hashes(load(graph)?, hash)?.into_iter().take(1) {
+                let (l, _) = p.parsed.steps()?;
+                trace(&l, &p.parsed.compile()?, &hash, read_all(input)?)?;
             }
         }
         _ => fail!("{USAGE}"),

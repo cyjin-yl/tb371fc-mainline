@@ -57,6 +57,24 @@ pub fn run_layers(
     inputs: &[Vec<u8>],
     rounding: Rounding,
 ) -> Result<Vec<Vec<u8>>> {
+    let (data, bytes) = run_tensors(l, plans, inputs, rounding)?;
+    let mut layers: Vec<Vec<u8>> = Vec::new();
+    for s in &l.steps {
+        layers.resize(s.layer + 1, vec![]);
+        if bytes[s.to] == 1 {
+            layers[s.layer] = data[s.to].iter().map(|&x| x as u8).collect();
+        }
+    }
+    Ok(layers)
+}
+
+/// The values of every tensor, and how many bytes each value has.
+pub fn run_tensors(
+    l: &Lowered,
+    plans: &[LayerPlan],
+    inputs: &[Vec<u8>],
+    rounding: Rounding,
+) -> Result<(Vec<Vec<u16>>, Vec<u32>)> {
     // Tensors as `[y][x][channel]`; 16 bits hold every value there is.
     let mut data: Vec<Vec<u16>> = Vec::new();
     let mut bytes = vec![1; l.tensors.len()];
@@ -87,14 +105,7 @@ pub fn run_layers(
             to[first..first + o].copy_from_slice(from);
         }
     }
-    let mut layers: Vec<Vec<u8>> = Vec::new();
-    for s in &l.steps {
-        layers.resize(s.layer + 1, vec![]);
-        if bytes[s.to] == 1 {
-            layers[s.layer] = data[s.to].iter().map(|&x| x as u8).collect();
-        }
-    }
-    Ok(layers)
+    Ok((data, bytes))
 }
 
 /// Softmax of the bytes of a tensor in each point, as real numbers.
