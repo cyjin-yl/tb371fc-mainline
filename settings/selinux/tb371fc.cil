@@ -1,0 +1,14 @@
+; SPDX-License-Identifier: AGPL-3.0-only
+; What Fedora's policy (45.34) lacks for this tablet. Each block says what broke; delete it when Fedora has it.
+
+; udev runs `alsactl restore` before alsa-state.service runs its daemon. Both lock
+; /run/lock/*.lock. The file from udev got LVM's label, so the daemon could not lock.
+(typetransition udev_t var_lock_t file "asound.state.lock" alsa_lock_t)
+(typetransition udev_t var_lock_t file "card0.lock" alsa_lock_t)
+(allow udev_t alsa_lock_t (file (create ioctl read write open getattr setattr lock unlink)))
+
+; iio-sensor-proxy with the sensor hub (libssc): GLib looks up its user, and writes warnings to the journal.
+(allow iiosensorproxy_t passwd_file_t (file (read open getattr map)))
+(allow iiosensorproxy_t syslogd_t (unix_dgram_socket (sendto)))
+; The same lookup tries a home directory that the unit hides. Nothing needs it.
+(dontaudit iiosensorproxy_t self (capability (dac_read_search)))

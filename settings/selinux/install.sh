@@ -36,6 +36,9 @@ on)
 	install -m 644 tb-boot-ok.service tb-boot-ok.timer /etc/systemd/system/
 	. $CONF
 	setfiles -F "/etc/selinux/$SELINUXTYPE/contexts/files/file_contexts" /etc/systemd/system/tb-boot-ok.*
+	install -D -m 644 -t /etc/systemd/system/selinux-autorelabel.service.d 50-tb371fc-relabel.conf
+	setfiles -F "/etc/selinux/$SELINUXTYPE/contexts/files/file_contexts" /etc/systemd/system/selinux-autorelabel.service.d
+	semodule -i tb371fc.cil
 	systemctl daemon-reload
 	systemctl enable tb-boot-ok.timer
 	mode permissive
