@@ -201,12 +201,11 @@ pub fn form_texts(l: &Lowered, plans: &[LayerPlan]) -> Result<Vec<String>> {
     let mut memory = crate::network::Memory::new(l);
     let one = |(i, p): (usize, &LayerPlan)| {
         let j = crate::network::job(l, &mut memory, i, *p)?;
-        let (s, z) = (&j.shape, &j.geo);
+        let s = &j.shape;
         // Channels count in groups of 32, but not in the form for few.
         let (d, o) = if p.few.is_some() { (s.d, s.o) } else { (s.groups_in(), s.groups_out()) };
-        let empty = if z.my > 1 && z.bottom >= z.rows { " padding-part" } else { "" };
         Ok(format!(
-            "{:?} in={}x{}x{d} out={}x{}x{o} kernel={},{} stride={},{} pad={},{} memory={},{},{} plan={}{empty}",
+            "{:?} in={}x{}x{d} out={}x{}x{o} kernel={},{} stride={},{} pad={},{} memory={},{},{} plan={}",
             s.kind, s.h, s.w, s.oh, s.ow, s.kh, s.kw, s.sh, s.sw, s.top, s.left, s.stride, s.bytes, j.groups,
             plan_text(p)
         ))

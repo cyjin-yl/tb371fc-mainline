@@ -109,15 +109,11 @@ impl Block {
             let start = if i == 0 { 0 } else { first + (i - 1) * step } / stride;
             let mut length = size;
             for pad in [(i == 0).then_some(pads.0), (i + 1 == count).then_some(pads.1)] {
-                // The last part can be only padding: pooling and depthwise read the image in
-                // parts that do not overlap. Samples have that too.
-                let Some(rest) = length.checked_sub(pad.unwrap_or(0)).filter(|&n| n > 0 || i > 0) else {
-                    fail!("check: part {i} of {count} has {length} rows or columns and more padding");
+                // No sample has a part that is only padding, and what the hardware would read is not known.
+                let Some(rest) = length.checked_sub(pad.unwrap_or(0)).filter(|&n| n > 0) else {
+                    fail!("check: part {i} of {count} is only padding");
                 };
                 length = rest;
-            }
-            if length == 0 {
-                continue;
             }
             end = end.max(start + length);
         }
@@ -295,18 +291,19 @@ fn one(
             if !first.is_multiple_of(32) || first + end * 32 > region.size.into() {
                 fail!("check: layer {layer} writes behind its output: {first:#x} + {:#x} of {:#x}", end * 32, region.size);
             }
+            // The format for few channels describes whole slots of 32 columns: a row can run into the
+            // next one, which is written later, and the last one into the room after the tensor.
+            let runs_over = block.0[2] == 0x38609 && loops[1].0 * loops[1].1 > loops[4].1;
+            let most = u64::from(region.size / 32) * if runs_over { 32 } else { 1 };
             // Go through all of them: each slot must be written once.
             let map = written.entry(tensor).or_insert_with(|| vec![false; region.size as usize / 32]);
             let mut slots = vec![first / 32];
             for (n, step) in loops.into_iter().filter(|l| l.0 > 1) {
-                if n * slots.len() as u64 > map.len() as u64 {
+                if n * slots.len() as u64 > most {
                     fail!("check: layer {layer} writes a slot twice");
                 }
                 slots = (0..n).flat_map(|i| slots.iter().map(move |s| s + i * step)).collect();
             }
-            // The format for few channels describes whole slots of 32 columns: a row can run into the
-            // next one, which is written later, and the last one into the room after the tensor.
-            let runs_over = block.0[2] == 0x38609 && loops[1].0 * loops[1].1 > loops[4].1;
             for s in slots {
                 if std::mem::replace(&mut map[s as usize], true) && !runs_over {
                     fail!("check: layer {layer} writes a slot twice");
