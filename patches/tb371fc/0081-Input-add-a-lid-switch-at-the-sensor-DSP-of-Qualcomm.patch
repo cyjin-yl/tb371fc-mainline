@@ -16,9 +16,9 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
  drivers/input/misc/Kconfig             |  21 +
  drivers/input/misc/Makefile            |   1 +
- drivers/input/misc/qcom-ssc-lid-test.c | 199 +++++++
+ drivers/input/misc/qcom-ssc-lid-test.c | 200 +++++++
  drivers/input/misc/qcom-ssc-lid.c      | 775 +++++++++++++++++++++++++
- 4 files changed, 996 insertions(+)
+ 4 files changed, 997 insertions(+)
  create mode 100644 drivers/input/misc/qcom-ssc-lid-test.c
  create mode 100644 drivers/input/misc/qcom-ssc-lid.c
 
@@ -68,10 +68,10 @@ index 5eecda326..015190855 100644
  obj-$(CONFIG_INPUT_RB532_BUTTON)	+= rb532_button.o
 diff --git a/drivers/input/misc/qcom-ssc-lid-test.c b/drivers/input/misc/qcom-ssc-lid-test.c
 new file mode 100644
-index 000000000..d88a5c804
+index 000000000..c9a5f8079
 --- /dev/null
 +++ b/drivers/input/misc/qcom-ssc-lid-test.c
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,200 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* KUnit tests for the messages in qcom-ssc-lid.c, which includes this file. */
 +
@@ -244,9 +244,10 @@ index 000000000..d88a5c804
 +	KUNIT_ASSERT_NOT_NULL(test, copy);
 +
 +	for (i = 0; i < len; i++) {
-+		u8 *cut = kunit_kmemdup(test, buf, i, GFP_KERNEL);
++		u8 *cut = kunit_kmalloc(test, i, GFP_KERNEL);
 +
 +		KUNIT_ASSERT_NOT_NULL(test, cut);
++		memcpy(cut, buf, i);
 +		KUNIT_EXPECT_EQ(test, -EBADMSG, ssc_decode(cut, i, NULL, &msg));
 +	}
 +

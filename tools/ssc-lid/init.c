@@ -5,7 +5,6 @@
  */
 #include <linux/input.h>
 #include <linux/qrtr.h>
-#include <poll.h>
 
 #define DEV "/sys/bus/platform/devices/cover-switch"
 #define DRV "/sys/bus/platform/drivers/qcom-ssc-lid/"
@@ -139,7 +138,7 @@ static int lid(void)
 static int wakeups(void)
 {
 	char b[16] = "";
-	int f = open(DEV "/power/wakeup_count", O_RDONLY);
+	int f = open(DEV "/power/wakeup_active_count", O_RDONLY);
 
 	read(f, b, 15);
 	close(f);

@@ -24,6 +24,12 @@ path = "uefi/*.patch"
 SPDX-FileCopyrightText = "2026 cyjin-yl, and the edk2-msm contributors"
 SPDX-License-Identifier = "BSD-2-Clause-Patent"
 
+# The boot menu is ours
+[[annotations]]
+path = "patches/tb-bootmenu/**"
+SPDX-FileCopyrightText = "2026 cyjin-yl"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
 # hexagonrpcd keeps its licence
 [[annotations]]
 path = "patches/hexagonrpc/**"

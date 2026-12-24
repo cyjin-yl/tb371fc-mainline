@@ -10,7 +10,7 @@ Stock was read on 2026-12-24 from `dumpsys sensorservice`, the hub's registry an
 
 | Sensor | Part | On stock | On Linux |
 |---|---|---|---|
-| Hall, cover | ROHM BU52053NVX, GPIO 175 of the DSP | Wake-up sensor. Closing the cover puts the tablet to sleep, opening it wakes it | `tb-cover` makes it a lid switch. Closed: screen off, and locked if the lock screen is on. Open: screen on. No suspend for now. Waking from suspend needs patch 0050 |
+| Hall, cover | ROHM BU52053NVX, GPIO 175 of the DSP | Wake-up sensor. Closing the cover puts the tablet to sleep, opening it wakes it | The kernel driver `qcom-ssc-lid` (patch 0081) reports a lid switch. Closed: locked, screen off. Open: screen on. No suspend for now. **Not run on the tablet yet**, only [in QEMU](../tools/ssc-lid/run.sh) |
 | Accelerometer | TDK ICM-4x6xx, SPI, 1–400 Hz | Automatic rotation | iio-sensor-proxy, GNOME rotates the screen, [with one limit](#rotation) |
 | Gyroscope | same part | Games, camera, rotation vectors | Readable with `ssccli`. GNOME has no use for it |
 | Magnetometer | QST QMC630x, I2C, 1–100 Hz | Compass | Compass in iio-sensor-proxy, only for GeoClue |
@@ -26,10 +26,10 @@ Stock was read on 2026-12-24 from `dumpsys sensorservice`, the hub's registry an
 | Part | From | Task |
 |---|---|---|
 | `slpi` node, FastRPC, QRTR, `qcom_pd_mapper` | mainline, enabled by patch 0018 and the defconfig | Run the DSP. **No device tree or config change was needed.** Seen on the tablet: the DSP is running, `/dev/fastrpc-sdsp` exists, and the sensor service (QMI 400) is announced |
-| `hexagonrpcd` 0.5.0 with [three patches](../patches/hexagonrpc/) | this repository; user and unit from Fedora Mobility | Serves the DSP its files. Without a registry that it can write the DSP knows no sensors |
+| `hexagonrpcd` 0.5.0 with [three patches](../patches/hexagonrpc/) | this repository, [as a package](../userspace/hexagonrpc-tb371fc/build.sh) on top of Fedora Mobility's | Serves the DSP its files. Without a registry that it can write the DSP knows no sensors |
 | `libssc` 0.4.4 | Fedora Mobility | Client for accelerometer, gyroscope, magnetometer and light; brings `ssccli` for tests |
 | `iio-sensor-proxy` 3.9 with SSC | Fedora Mobility | D-Bus service that GNOME uses |
-| [`tools/tb-sensors`](../tools/tb-sensors/) | this repository | `lid`: hall sensor to lid switch. `screen`: screen off and on. `wait`: until the hub has its sensors |
+| [`tools/tb-sensors`](../tools/tb-sensors/) | this repository | `wait`: until the hub has its sensors. `lid --print`: shows the hall sensor. The rest of `lid`, and `screen`, are replaced and go once the driver has run on the tablet |
 | [`settings/sensors`](../settings/sensors/) | this repository | Installer, udev rules, units, logind setting |
 
 ### Files of the tablet
@@ -98,14 +98,16 @@ One cost remains: a buffer that a client has exported as a dma-buf is leaked in 
 
 - **Hall through the DSP, not `gpio-keys`.** GPIO 175 belongs to the DSP, and it has no entry in the SM8250 table of GPIOs that can wake the CPUs. A `gpio-keys` node would take the pin from the DSP and still not wake the tablet. The 6.12 work saw no change on this pin either.
 - **A lid switch (`SW_LID`), not a private signal.** logind, UPower and GNOME know it, and libinput switches the cover's touchpad off while the cover is closed.
-- **No suspend when the cover closes.** logind would suspend by default, so the installer changes that first and checks it. Stock does sleep. That needs opening the cover to wake the tablet, so it stays off until patch 0050 has been tested. Then set both lines in `/etc/systemd/logind.conf.d/50-tb371fc-cover.conf` to `suspend`.
-- **The lid counts as open whenever it is unknown.** The switch appears with the first valid reading, reads "open" when the DSP stops, and disappears with the daemon. The power key works in every case.
+- **No suspend when the cover closes.** logind would suspend by default, so the installer changes that and checks it. Stock does sleep. That needs opening the cover to wake the tablet, so it stays off until that has been tested. Then set both lines in `/etc/systemd/logind.conf.d/50-tb371fc-cover.conf` to `suspend`.
+- **The lid counts as open whenever it is unknown.** The switch reads "open" until the first valid reading and while the DSP is away. The power key works in every case.
+- **The switch is a kernel driver.** Nothing upstream reports the hall sensor: the kernel has no client for this hub, and libssc has none for this sensor. Posted, not merged: "QRTR bus and Qualcomm Sensor Manager IIO drivers" (v2, July 2025), for the older hub with another protocol; our driver needs no DT node once that bus exists. Until then it follows `pmic-glink`: a node without address for a function behind a DSP's firmware, and the kernel's QMI helpers.
+- **`HandleLidSwitch=lock`, no own screen helper.** Read in logind 262, GNOME Shell, Mutter and gnome-settings-daemon 51, not tried: logind sends `Lock`; the shell shows the lock screen; gnome-settings-daemon then switches the screen off. On opening Mutter resets the idle time, and that switches it on. **This locks even with GNOME's automatic screen lock switched off.** With an external display connected logind does nothing, and Mutter moves everything there.
 - **Own tool in Rust without dependencies.** libssc has no hall sensor. The binary is static, 400 kB, sleeps until a message arrives and polls nothing.
 - **Packages from Fedora Mobility, except the `hexagonrpcd` program.** Fedora 45 builds iio-sensor-proxy without SSC and lacks the other two. Their signatures were checked. The libssc and hexagonrpc sources are the same as in Debian; iio-sensor-proxy is 3.9 plus one patch that keeps it running without sensors. The repository file is limited to the three packages.
 
 ### Waking up (patch 0050)
 
-In suspend-to-idle the DSP's message arrives, because the GLINK interrupt stays on. But nothing reports a wakeup, so the tablet goes back to sleep and reads the message later. Patch 0050 makes the message channel a wakeup source, off by default. The udev rule turns it on for the sensor DSP only.
+In suspend-to-idle the DSP's message arrives, because the GLINK interrupt stays on. But nothing reports a wakeup, so the tablet goes back to sleep and reads the message later. The driver of the switch reports one, for opening only. Patch 0050 makes the whole message channel a wakeup source, off by default; it should not be needed any more, and the udev rule no longer turns it on. If the cover does not wake the tablet, try that.
 
 Two things are open. Does the interrupt reach the CPUs in the deepest idle state? And does something else keep the DSP talking during suspend, and wake the tablet over and over? GNOME releases the accelerometer when the screen goes off, and the light sensor when the session goes idle or suspends.
 
@@ -128,7 +130,7 @@ cargo test
 cargo build --release --target aarch64-unknown-linux-musl
 ```
 
-`hexagonrpcd`, on the tablet or with a cross compiler. The source is release 0.5.0 (Debian's `hexagonrpc_0.5.0.orig.tar`, sha256 `07c9b660b4351821ea88f704a50be0f97f2f63c4e1006d165e12af28193880ee`), licence GPL-3.0-or-later. The patches are written so that they can go upstream:
+`hexagonrpcd`: [`build.sh`](../userspace/hexagonrpc-tb371fc/build.sh) builds the package in a container on the tablet. Upstream (November 2026) has our second patch in another form (`78e2a94`, after 0.5.0), but no writable registry and no `sns_reg_version`. Without a container: the source is release 0.5.0 (Debian's `hexagonrpc_0.5.0.orig.tar`, sha256 `07c9b660b4351821ea88f704a50be0f97f2f63c4e1006d165e12af28193880ee`), licence GPL-3.0-or-later. The patches are written so that they can go upstream:
 
 ```sh
 for p in REPO/patches/hexagonrpc/*.patch; do patch -p1 < $p; done
@@ -139,16 +141,16 @@ cc -O2 -Wall -D_GNU_SOURCE -Iinclude -o hexagonrpcd hexagonrpcd/*.c libhexagonrp
 
 **Only with 0051 and 0052 in the running kernel.** Then undo the mask that protects the tablet until that time: `sudo systemctl unmask hexagonrpcd-sdsp iio-sensor-proxy`.
 
-`D` is the directory from `extract-sensors.sh`, `B` and `H` are the built `tb-sensors` and `hexagonrpcd`. Stop at the first step that fails. Steps 1 to 5 change nothing about the lid or power. Steps 1 and 2 have worked on the tablet; repeat step 2 with the new kernel.
+`D` is the directory from `extract-sensors.sh`, `B` is the built `tb-sensors`, `H` our hexagonrpc package. Stop at the first step that fails. Steps 1 to 5 change nothing about the lid or power. Steps 1 and 2 have worked on the tablet; repeat step 2 with the new kernel.
 
 1. **Files and packages:** `sudo settings/sensors/install.sh files D`, then `sudo settings/sensors/install.sh packages`.
 2. **Hub:** `sudo settings/sensors/install.sh hub B H`. It ends with "the sensor hub has all sensors". If not: `journalctl -u hexagonrpcd-sdsp`, and `journalctl -k | grep -i 5c00000` for crashes of the DSP. More than one crash: stop the service.
 3. **Raw values:** `sudo ssccli --help` lists the sensors. Flat on the table the accelerometer shows about 9.8 on z. Then turn the tablet for the gyroscope and cover the light sensor.
 4. **Proxy:** `monitor-sensor`. Upright in landscape it must say `normal`. Turn the tablet a quarter each way and compare with the picture.
 5. **Hall, print only:** `sudo tb-sensors lid --print`. Close and open the cover with a hand on the power key, and note whether *closed* is `near` or `far`. On this tablet it is `near`. Start the recording before the cover moves: nothing else logs it.
-6. **Cover switch:** `sudo settings/sensors/install.sh cover near` (or `far`), then the two `systemctl --user` commands that it prints. Close: the screen goes off. Open: it comes on. `journalctl -b -u systemd-logind` must not show a suspend.
+6. **Cover switch, with 0081 and 0082 in the kernel:** `sudo settings/sensors/install.sh cover`, then the `systemctl --user` commands that it prints. `libinput list-devices` shows one lid switch. Close: the screen goes off. Open: the lock screen. `journalctl -b -u systemd-logind` must not show a suspend.
 7. **GNOME:** automatic brightness in the power settings. Rotation after a boot without the cover.
 8. **Restart:** reboot, repeat 4 and 6.
-9. **Waking, last, with patch 0050 in the kernel:** `cat /sys/bus/rpmsg/devices/5c00000*IPCRTR*/power/wakeup` says `enabled`. `systemctl suspend`, leave it for a minute, and check that it stayed asleep. Close and open the cover: it must wake. If it wakes by itself, write `disabled` to that file and keep the rule out.
+9. **Waking, last:** `cat /sys/devices/platform/cover-switch/power/wakeup` says `enabled`. `systemctl suspend`, leave it for a minute, and check that it stayed asleep. Close and open the cover: it must wake. If it wakes by itself, write `disabled` to that file.
 
 Undo: `sudo settings/sensors/install.sh -r`.
