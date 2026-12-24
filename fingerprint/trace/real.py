@@ -18,5 +18,6 @@ os.setgroups([]); os.setgid(gid); os.setuid(uid)
 env = {"PATH": "/usr/bin", "FP_FD": str(fd), "FP_ALLOW": "," + sys.argv[1] + ","}
 if os.environ.get("STORE"):
     env["STORE"] = os.path.realpath(os.environ["STORE"])
+env["FP_ANSWER"] = os.environ.get("FP_ANSWER", "8")
 go = os.path.join(os.path.dirname(os.path.realpath(__file__)), "go.sh")
 os.execve("/bin/sh", ["sh", go] + sys.argv[2:], env)

@@ -19,5 +19,5 @@ int gettid(void); void exit(int) __attribute__((noreturn)); void _exit(int) __at
 int *__errno(void); int socketpair(int, int, int, int *);
 long read(int, void *, size_t); long write(int, const void *, size_t);
 int open(const char *, int, ...); int rename(const char *, const char *); int unlink(const char *); int access(const char *, int);
-size_t strlen(const char *); int memcmp(const void *, const void *, size_t);
+long lseek(int, long, int); size_t strlen(const char *); int memcmp(const void *, const void *, size_t);
 int pthread_create(long *, const void *, void *(*)(void *), void *);
