@@ -197,7 +197,7 @@ impl Device {
 
         let patch = |p: crate::network::Patch| sys::LoadPatch {
             value: p.tensor,
-            chunk_id: 1,
+            chunk_id: p.chunk,
             instruction_size_in_bytes: 4,
             variable_size_in_bits: 32,
             shift_value_in_bits: 0,

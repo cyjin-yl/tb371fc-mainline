@@ -6,8 +6,8 @@
 //! patch list. [`reference`] computes the same graph in software and `drm` runs
 //! it through the kernel driver.
 
-pub mod drm;
 pub mod check;
+pub mod drm;
 pub mod emit;
 pub mod few;
 pub mod graph;

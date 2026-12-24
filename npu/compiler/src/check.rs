@@ -17,8 +17,6 @@ use crate::{Result, fail};
 /// What a block may touch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Region {
-    /// place of the address word, relative to the chunk
-    pub place: u32,
     pub what: Use,
     /// First byte, relative to the buffer, and bytes. For the output of a layer this is the
     /// whole tensor with the room that is reserved after it.
@@ -187,22 +185,34 @@ impl Block {
 
 /// Check a compiled network. The result has one entry for each block.
 pub fn check(c: &Compiled) -> Result<Vec<Touched>> {
-    let word = |at: usize| Chunk(&c.file).word(at as u32);
-    let (chunk_size, records) = (word(0x14)?, word(0x20)?);
-    if chunk_size != c.chunk_size || word(0x28)? != 0x40 + chunk_size || word(0x1c)? as usize != c.file.len() {
-        fail!("check: the header does not fit the file");
+    let file = Chunk(&c.file);
+    let (count, table_at, records) = (file.word(0x10)?, file.word(0x28)?, file.word(0x20)?);
+    // Follow the list of chunks. They must lie one after the other.
+    let (mut chunks, mut next, mut size) = (Vec::new(), 0x40u32, file.word(0x14)?);
+    let largest = file.word(0x18)?;
+    while chunks.len() < count as usize {
+        let (at, end) = (next, next.checked_add(size));
+        let Some(end) = end.filter(|&e| size >= 0x40 && e <= table_at && table_at as usize <= c.file.len()) else {
+            fail!("check: a chunk outside the file");
+        };
+        let data = Chunk(&c.file[at as usize..end as usize]);
+        chunks.push((at, size));
+        let after = data.word(8)?.checked_sub(0x30000);
+        let last = chunks.len() == count as usize;
+        let link = if last { (0, 0) } else { (end, after.unwrap_or(0)) };
+        if data.word(0)? != chunks.len() as u32 || (data.word(4)?, after) != (link.0, Some(link.1)) || size > largest {
+            fail!("check: the list of the chunks is wrong");
+        }
+        (next, size) = link;
     }
-    let chunk = Chunk(&c.file[0x40..0x40 + chunk_size as usize]);
-    let sections = [3, 5, 7].map(|i| Ok((chunk.word(4 * i)? >> 16, chunk.word(4 * i + 4)?)));
-    let [layers, blocks, commands] = sections;
-    let ((layers, code_at), (n_blocks, blocks_at), (n_commands, commands_at)) = (layers?, blocks?, commands?);
-    if layers != c.layers || !(code_at <= blocks_at && blocks_at <= commands_at && commands_at <= chunk_size) {
-        fail!("check: the sections do not fit");
+    let end = chunks.last().map(|c| c.0 + c.1);
+    if chunks != c.chunks || end != Some(table_at) || file.word(0x1c)? as usize != c.file.len() {
+        fail!("check: the header does not fit the file");
     }
 
     // The addresses that the relocation table fills in: exactly those that we know.
     let mut table = Vec::new();
-    let mut at = 0x40 + chunk_size as usize;
+    let mut at = table_at as usize;
     let half = |at: usize| match c.file.get(at..at + 2) {
         Some(b) => Ok(u16::from_le_bytes([b[0], b[1]])),
         None => fail!("check: the relocation table is cut off"),
@@ -210,11 +220,11 @@ pub fn check(c: &Compiled) -> Result<Vec<Touched>> {
     let long = |at: usize| Ok::<u32, crate::Error>(u32::from(half(at)?) | u32::from(half(at + 2)?) << 16);
     for _ in 0..records {
         for i in 0..usize::from(half(at + 8)?) {
-            table.push((long(at + 20 + 18 * i)?, long(at + 24 + 18 * i)?));
+            table.push((long(at + 10 + 18 * i)?, long(at + 20 + 18 * i)?, long(at + 24 + 18 * i)?));
         }
         at += usize::from(half(at)?);
     }
-    let mut ours: Vec<_> = c.relocations.iter().map(|r| (r.place, r.value)).collect();
+    let mut ours: Vec<_> = c.relocations.iter().map(|r| (r.chunk, r.place, r.value)).collect();
     table.sort_unstable();
     ours.sort_unstable();
     if table != ours || c.regions.len() != ours.len() {
@@ -223,36 +233,49 @@ pub fn check(c: &Compiled) -> Result<Vec<Touched>> {
 
     // For each tensor the slots that are written so far.
     let mut written: HashMap<Option<usize>, Vec<bool>> = HashMap::new();
-    // Follow the commands of each layer to its blocks.
     let mut all = Vec::new();
-    let mut at = commands_at;
-    let (mut layer, mut seen, mut next) = (0, 0, blocks_at);
-    for _ in 0..n_commands {
-        let command = chunk.word(at)?;
-        at += 4;
-        match command {
-            0x480 => layer += 1,
-            0x801 => {
-                let start = code_at + chunk.word(at)?;
-                at += 4;
-                if start + chunk.word(start)? > blocks_at {
-                    fail!("check: code outside its section");
+    let mut layer = 0;
+    for (number, &(at, size)) in (1..).zip(&chunks) {
+        let chunk = Chunk(&c.file[at as usize..(at + size) as usize]);
+        let sections = [3, 5, 7].map(|i| Ok((chunk.word(4 * i)? >> 16, chunk.word(4 * i + 4)?)));
+        let [layers, blocks, commands] = sections;
+        let ((layers, code_at), (n_blocks, blocks_at), (n_commands, commands_at)) = (layers?, blocks?, commands?);
+        if !(code_at <= blocks_at && blocks_at <= commands_at && commands_at <= chunk.0.len() as u32) {
+            fail!("check: the sections do not fit");
+        }
+        // Follow the commands of each layer to its blocks.
+        let mut at = commands_at;
+        let (first, mut seen, mut next) = (layer, 0, blocks_at);
+        for _ in 0..n_commands {
+            let command = chunk.word(at)?;
+            at += 4;
+            match command {
+                0x480 => layer += 1,
+                0x801 => {
+                    let start = code_at + chunk.word(at)?;
+                    at += 4;
+                    if start + chunk.word(start)? > blocks_at {
+                        fail!("check: code outside its section");
+                    }
                 }
-            }
-            x if x & 0xffff == 0x803 => {
-                let start = blocks_at + chunk.word(at)?;
-                at += 4;
-                let size = chunk.word(start)?;
-                if start != next || start + size > commands_at || size < 0x58 {
-                    fail!("check: a block is not where the one before it ends");
+                x if x & 0xffff == 0x803 => {
+                    let start = blocks_at + chunk.word(at)?;
+                    at += 4;
+                    let size = chunk.word(start)?;
+                    if start != next || start + size > commands_at || size < 0x58 {
+                        fail!("check: a block is not where the one before it ends");
+                    }
+                    next = start + size;
+                    seen += 1;
+                    let words = (0..size / 4).map(|i| Ok(u64::from(chunk.word(start + 4 * i)?)));
+                    let block = Block(words.collect::<Result<_>>()?);
+                    all.push(one(c, layer - 1, x >> 16, (number, start + 16), &block, &mut written)?);
                 }
-                next = start + size;
-                seen += 1;
-                let words = (0..size / 4).map(|i| Ok(u64::from(chunk.word(start + 4 * i)?)));
-                let block = Block(words.collect::<Result<_>>()?);
-                all.push(one(c, layer - 1, x >> 16, start + 16, &block, &mut written)?);
+                _ => {}
             }
-            _ => {}
+        }
+        if seen != n_blocks || layer - first != layers as usize {
+            fail!("check: {seen} blocks in {} layers, expected {n_blocks} in {layers}", layer - first);
         }
     }
     // Each tensor is full, up to the last slot that anybody writes.
@@ -263,8 +286,8 @@ pub fn check(c: &Compiled) -> Result<Vec<Touched>> {
             fail!("check: nobody writes {gaps} slots of the tensor {tensor:?}");
         }
     }
-    if seen != n_blocks || layer != layers as usize || all.len() != c.regions.len() {
-        fail!("check: {seen} blocks in {layer} layers, expected {n_blocks} in {layers}");
+    if layer != c.layers as usize || all.len() != c.regions.len() {
+        fail!("check: {layer} layers and {} blocks, expected {} and {}", all.len(), c.layers, c.regions.len());
     }
     Ok(all)
 }
@@ -273,13 +296,13 @@ fn one(
     c: &Compiled,
     layer: usize,
     channel: u32,
-    place: u32,
+    (chunk, place): (u32, u32),
     block: &Block,
     written: &mut HashMap<Option<usize>, Vec<bool>>,
 ) -> Result<Touched> {
-    let known = c.relocations.iter().zip(&c.regions).find(|(r, _)| r.place == place);
+    let known = c.relocations.iter().zip(&c.regions).find(|(r, _)| (r.chunk, r.place) == (chunk, place));
     let Some((r, region)) = known else { fail!("check: a block without a relocation record") };
-    if region.place != place || block.0[4] != 0 && block.0[4] != u64::from(r.value) {
+    if block.0[4] != 0 && block.0[4] != u64::from(r.value) {
         fail!("check: an address is not the one of its record");
     }
     let mut starts = vec![region.start];

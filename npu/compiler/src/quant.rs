@@ -130,15 +130,21 @@ impl Means {
                 fail!("average pooling with padding: the windows have too many different sizes");
             }
         }
-        let (unit, zw) = if common / u64::from(least) <= 255 {
+        let whole = common / u64::from(least) <= 255;
+        let (unit, zw) = if whole {
             (common as f64, 0)
         } else {
-            let low = 1.0 / f64::from(most);
-            let unit = 255.0 / (1.0 / f64::from(least) - low);
-            (unit, -rnd(unit * low) as i32)
+            (255.0 / (1.0 / f64::from(least) - 1.0 / f64::from(most)), 0)
         };
-        let weights =
-            counts.iter().map(|&c| (rnd(unit / f64::from(c)) as i32 + zw) as u8).collect();
+        // Single precision matters: some values end in exactly one half.
+        let one = |c: u32| 1.0 / c as f32;
+        let step = ((f64::from(one(least)) - f64::from(one(most))) / 255.0) as f32;
+        let zw = if whole { zw } else { -rnd(f64::from(one(most) / step)) as i32 };
+        let weight = |&c: &u32| {
+            let w = if whole { rnd(unit / f64::from(c)) } else { rnd(f64::from(one(c) / step)) };
+            (w as i32 + zw) as u8
+        };
+        let weights = counts.iter().map(weight).collect();
         let m = rnd(32768.0 / unit) as u32;
         let out = Output { zi: q.zero, zw, zo: q.zero, e1: 0, e2: 15, m }.halved();
         Ok(Means { out, weights })

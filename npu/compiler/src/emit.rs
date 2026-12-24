@@ -141,9 +141,12 @@ impl Code {
 
     pub fn quant(&mut self, o: &Output, k: u32) {
         self.op(
+            // Zero points have 17 bits, that of the input with the other sign.
             (o.zi.wrapping_neg() as u32 & 0xffff) << 16 | k,
-            (o.zo as u32) << 18 | (o.zw.wrapping_mul(-2) as u32 & 0x3ffff) | u32::from(o.zi > 0),
-            0x8_0000 | o.m << 3,
+            (o.zo as u32) << 18
+                | (o.zw.wrapping_mul(-2) as u32 & 0x3ffff)
+                | (o.zi.wrapping_neg() >> 16) as u32 & 1,
+            0x8_0000 | o.m << 3 | (o.zo as u32 & 0x1_ffff) >> 14,
             0x2b00_0000,
         );
     }

@@ -68,8 +68,11 @@ fn refuses_what_is_not_covered() {
     refused((8, 225, 32), vec![layer(conv(32, 32, 9), (3, 3), (1, 1), same)], "width of the input");
     refused((8, 8, 32), vec![layer(conv(16, 32, 9), (3, 3), (1, 1), same)], "weights, expected");
     refused((8, 8, 32), vec![layer(Op::MaxPool, (2, 2), (0, 1), same)], "is not in 1 to");
-    refused((8, 8, 288), vec![layer(Op::MaxPool, (2, 2), (2, 2), same)], "depth groups");
+    refused((8, 8, 1056), vec![layer(Op::MaxPool, (2, 2), (2, 2), same)], "depth groups");
     refused((1, 1, 32), vec![layer(Op::MaxPool, (2, 2), (1, 1), Padding::Valid)], "larger than the");
+    // Without 0 in the range the zero point does not fit into the byte for the padding.
+    let g = Graph::chain((8, 8, 32), Range { min: 1.0, max: 2.0 }, vec![layer(conv(32, 32, 1), (1, 1), (1, 1), same)]);
+    assert!(compile(&g).unwrap_err().0.contains("must include 0"));
 }
 
 /// Any shape gives a file or an error, never an overflow, and the addresses
@@ -100,7 +103,7 @@ fn any_shape() {
         good += 1;
         assert_eq!(c.first_block_size() % 32, 0);
         for r in &c.relocations {
-            assert!(r.place + 4 <= c.chunk_size);
+            assert!(r.place + 4 <= c.chunks[0].1);
             assert!(r.value == 0 || (r.value as usize) < c.constants.len());
         }
         let (oh, ow, o) = c.output;
@@ -404,7 +407,7 @@ fn tflite() {
 #[test]
 fn long_networks() {
     let mut text = String::from("input size=8,8,32 range=0,255\n");
-    for _ in 0..12 {
+    for _ in 0..72 {
         text += "avgpool kernel=2,2 stride=1,1 padding=same\n";
     }
     let whole = parse(&text, Path::new(".")).unwrap();
@@ -412,7 +415,12 @@ fn long_networks() {
     let input: Vec<u8> = (0..8 * 8 * 32u32).map(|i| ((i * i) >> 3) as u8).collect();
     let expected = run(&whole.graph, std::slice::from_ref(&input), Rounding::default()).unwrap();
     let parts = whole.parts().unwrap();
-    assert_eq!(parts.iter().map(|p| p.first).collect::<Vec<_>>(), [0, 10]);
+    assert_eq!(parts.iter().map(|p| p.first).collect::<Vec<_>>(), [0, 70]);
+    // The first part has several chunks; compile has checked its blocks.
+    let c = parts[0].parsed.compile().unwrap();
+    assert!(c.chunks.len() > 1 && c.chunks.iter().all(|x| x.1 <= 30720), "{:?}", c.chunks);
+    assert_eq!(c.chunks.windows(2).filter(|w| w[0].0 + w[0].1 != w[1].0).count(), 0);
+    assert_eq!((c.input_patches[0].chunk, c.output_patch.chunk), (1, c.chunks.len() as u32));
     let data = parts.iter().fold(input, |x, p| {
         let (l, plans) = p.parsed.steps().unwrap();
         run_plans(&l, &plans, &[x], Rounding::default()).unwrap()
@@ -433,7 +441,7 @@ fn bounds() {
     let blocks = check(&c).unwrap();
     assert_eq!(blocks.len(), 10);
     for (r, region) in c.relocations.iter().zip(&c.regions) {
-        let at = |word: usize| 0x40 + r.place as usize - 16 + 4 * word;
+        let at = |word: usize| c.at(r.chunk, r.place) - 16 + 4 * word;
         // Counts, stored twice in a word or less one.
         let (pairs, counts): (&[usize], &[usize]) = match region.what {
             // Between layers there can be rows that nobody needs, so only the input of the network.

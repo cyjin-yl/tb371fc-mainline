@@ -127,7 +127,7 @@ fn compile_part(part: &Parsed, out: &Path) -> Result<()> {
         c.output_size
     );
     for r in &c.relocations {
-        text += &format!("{:?} place {:#x} value {:#x}\n", r.buffer, r.place, r.value);
+        text += &format!("{:?} chunk {} place {:#x} value {:#x}\n", r.buffer, r.chunk, r.place, r.value);
     }
     write(out.join("patches.txt"), text.as_bytes())?;
     let bounds = npuc::check::check(&c)?;

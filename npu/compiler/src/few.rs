@@ -119,11 +119,6 @@ fn sizes(s: &Shape, p: &LayerPlan) -> Result<Sizes> {
     if top > 63 || bottom > 63 {
         fail!("too much padding");
     }
-    // The part before the last one would read behind the tensor. One sample does that; as long as
-    // it is not known what the hardware reads then, we do not.
-    if ny > 1 && bottom > p.yt * s.sh {
-        fail!("the padding at the bottom reaches into two parts of {} rows", p.yt);
-    }
     let wm = match few {
         Few { unit: true, .. } => up(s.w, 32),
         Few { xt, .. } if xt % 32 != 0 => up(used, 32).max(up(s.w, 32)),
@@ -304,9 +299,6 @@ fn first(j: &Job, z: &Sizes) -> Result<Piece> {
     c.op(0x5400, 0xffff_abfe, 0x4003, 0x2900_0000);
     c.op(0x15_0061, 0xffea_ff80, 0xff, 0x2a00_0000);
     c.quant(out, 0x111);
-    // The zero point has 16 bits here and does not fit into one word.
-    let at = c.words.len() - 2;
-    c.words[at] |= (out.zo as u32 & 0xffff) >> 14;
     c.op(u32::MAX, 0, 0, 0x2b08_0000);
 
     let mut i = vec![0u32; 32];
@@ -436,7 +428,10 @@ pub fn choose(s: &Shape, raw: bool) -> Result<LayerPlan> {
     let few = Some(Few { xt: 32, raw, ..NONE });
     let one = LayerPlan { schedule: Schedule::Few, nx, few, ..ONE };
     check(s, &one)?;
-    let ok = |p: LayerPlan| check(s, &p).is_ok().then_some(p);
+    // The part before the last one may not reach behind the image: what the hardware reads there
+    // is not known. Some samples do that all the same.
+    let inside = |p: &LayerPlan| sizes(s, p).is_ok_and(|z| z.ny == 1 || z.bottom <= p.yt * s.sh);
+    let ok = |p: LayerPlan| (check(s, &p).is_ok() && inside(&p)).then_some(p);
     let rank = |yt: u32, nin: u32, nout: u32| (up(s.oh, yt), nin < 2, nout < 2, yt, 32 - nin - nout);
     let first = (1..=s.oh.min(30))
         .flat_map(|yt| (1..=8).flat_map(move |nin| (1..=4).map(move |nout| (yt, nin, nout))))
