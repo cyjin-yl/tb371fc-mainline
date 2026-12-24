@@ -119,6 +119,9 @@ fn sizes(s: &Shape, p: &LayerPlan) -> Result<Sizes> {
     if top > 63 || bottom > 63 {
         fail!("too much padding");
     }
+    if ny > 1 && bottom > p.yt * s.sh {
+        fail!("the padding at the bottom reaches into two parts of {} rows", p.yt);
+    }
     let wm = match few {
         Few { unit: true, .. } => up(s.w, 32),
         Few { xt, .. } if xt % 32 != 0 => up(used, 32).max(up(s.w, 32)),

@@ -150,10 +150,18 @@ pub fn geometry(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
         if s.top > step || s.top >= rows {
             fail!("too much padding at the top for parts of {} rows", p.yt);
         }
+        // Only the last part knows about the padding at the end, so the one before it would
+        // read behind the tensor. No sample does that.
+        if bottom > step {
+            fail!("the padding at the bottom reaches into two parts of {} rows", p.yt);
+        }
     }
     // The same in x.
     if p.nx > 1 && (s.left > ow * s.sw || s.left >= window || right >= window) {
         fail!("too much padding at the side for parts of {ow} columns");
+    }
+    if p.nx > 1 && right > ow * s.sw {
+        fail!("the padding on the right reaches into two parts of {ow} columns");
     }
     Ok(Geometry { ow, ox, ny, my, rows, written: ny * p.yt, window, bottom, right, e })
 }
