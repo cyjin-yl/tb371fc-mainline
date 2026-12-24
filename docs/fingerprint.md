@@ -33,7 +33,7 @@ From this it follows, but is not shown: the sensor's data bus belongs to the sec
 
 Patches 0062 to 0064, `drivers/misc/tb371fc-fp.c`, interface in `include/uapi/linux/tb371fc-fp.h`.
 
-- **Opening `/dev/tb371fc-fp`** (root only, one user at a time) switches the supply on and releases the reset. Closing it switches the sensor off. The program is loaded once, when the driver starts, and stays loaded; it holds about 3 MB of Linux's memory.
+- **Opening `/dev/tb371fc-fp`** (root only, one user at a time) switches the supply on and releases the reset. Closing it switches the sensor off. The program is loaded when the driver starts, and since patch 0077 again for every next user. For that the driver keeps the image: with it, it holds about 15 MB of memory.
 - **`poll()` and `read()`** report the sensor's interrupts, an ioctl resets the sensor, another passes one request to the program and returns its answer.
 - **Services that the program asks for:** since patch 0076 user space can answer the two file services, 10 and 0x7000. The driver passes the question on and continues the request with the answer. All others are refused, and the number of the first one is returned. **RPMB (0x2000) is never offered.**
 - **Firmware:** `goodixfp.mdt` and `goodixfp.b00` to `.b07` from the directory `image` of the tablet's modem partition, in `/usr/lib/firmware/lenovo/tb371fc/`.
@@ -54,16 +54,22 @@ Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`f
 | 1000 | 0x220 | first one: finds the sensor, returns its parameters |
 | 1001 | 0x158 | start of the sensor, returns its factory data (**a unique number, do not publish**) |
 | 1005 | 0x64 | end of the start |
-| 1111 | 0xc3568 | parameters of the matching algorithm, from the library |
+| 1111 | 0xc3568 | parameters of the matching algorithm, from the library; the same in every session |
 | 1109 | 0xb4 | last one of the start |
 | 1002 | 0x60 | before the program is unloaded |
-| 1014 | 0x64 | choose the group |
+| 1014 | 0x64 | choose the group; loads the stored fingers |
 | 1006, 1007 | 0x68, 0xb0 | before enrolment: returns a challenge; enrol, with the authentication token |
-| 1012 | 0x6c | after the last sample of an enrolment, with the number of the finger: stores it |
+| 1008 | 0x60 | end of an enrolment |
+| 1009 | 0x64 | cancel |
+| 1012 | 0x6c | after the last sample of an enrolment, with the number of the finger at 0x64: stores it |
+| 1013 | 0xc0 | remove the finger with the number at 0x64 |
+| 1015 | 0xb4 | list: count at 0x60, numbers of the fingers from 0x8c |
 | 1010 | 0x78 | authenticate |
-| 1016 | 0x4ffa8 | after every interrupt of the sensor: returns its reason |
+| 1016 | 0x4ffa8 | after every interrupt of the sensor: returns its reason at 0x60: 2 finger down, 4 finger up. After "down" the library sends the answer back as it is, and the program takes and uses the image (0x80) |
 | 1101 | 0xc87c | about 0.1 s after a request has started |
 
+- **Data:** a header of 0x60 bytes, then the contents. Word 3 of the header is the error number in the answer. For the image: 0 sample accepted or finger recognised, 1045 same place as before, 1064 no match but try once more, 1006 no match, 1094 finger lifted too early.
+- **Number of an enrolled finger:** in the name of the file `asp_template_features_0_NUMBER.so`, which the program writes with the last sample.
 - **Kernel interface of the vendor's driver** (GPL, `gf_spi.c`): 0x6702 reset, 0x6703 and 0x6704 interrupt on and off, 0x40046705 and 0x6706 SPI clock on and off. Interrupts arrive as netlink messages with a first byte of 1. Our driver needs no clock call: the program works without it.
 - **`NOTIFY 1` with 1001 is not an error.** Type 1 is "acquired", and 1001 comes also when every answer is faked as success. We take it for "waiting for the finger".
 
@@ -104,15 +110,63 @@ Question: word 0 is the command, then 256 bytes of path, offset at 0x104, length
 | Loading refused in about half of the tries: -22, code -1 | The image did not start at a multiple of 2 MB, and the secure world seems to map blocks of 2 MB: the start of the first block was not shared with it. Since patch 0076 whole blocks are shared; 8 loads in a row worked |
 | `Cannot allocate memory` while a large build ran | 10 MB of contiguous memory were not to be had. The program is now loaded when the driver starts and stays loaded; opening the device only powers the sensor |
 
+## Desktop
+
+A driver for `libfprint` and what belongs to it are in [`userspace/libfprint-tb371fc/`](../userspace/libfprint-tb371fc/). It speaks the protocol itself: no vendor library runs. For `libfprint` this is a reader with storage of its own that matches by itself; a record of `fprintd` holds only the number that the program gave the finger.
+
+**No finger has touched the sensor through this driver yet.** State of 2026-12-24, on the tablet:
+
+| Test | Result |
+|---|---|
+| **Real sensor, no finger** | |
+| `fprintd` finds the reader, inside the sandbox of its unit | works |
+| 20 sessions through `fprintd`: 10 times start and cancel enrolling, 10 times comparing | 20 good, no error |
+| Finger that was enrolled with the stock library | the program lists it, `tb371fc-fp-adopt` makes a record, `fprintd-list` shows it |
+| `fprintd-delete`, on a copy | the program removes its file and lists no finger any more |
+| Empty directory | the program calibrates itself and starts |
+| **Simulated sensor** (`tests/fake-sensor.c` in place of the device) | |
+| Enrol through `fprintd`: 20 samples and one refused | `enroll-completed` |
+| Same finger, other finger, touch too short | `verify-match`, `verify-no-match`, `verify-swipe-too-short` |
+
+The simulation answers as we understand the program, so it shows only that our side is consistent.
+
+**Not tested, because it needs a finger:**
+
+- Enrolling and recognising through this driver. The commands are those of the stock library, with which both worked.
+- Where the number of the recognised finger is in the answer. The recordings with a finger hold only its first 192 bytes. The driver looks for the numbers that the program lists. If it finds none or two, the result is an error, never a match.
+- Whether the whole answer of 1016 goes back unchanged for the image. This is seen for the first 192 bytes only.
+- Recognition without the parameters of 1111.
+- Suspend while the reader waits, and GNOME's own dialogs.
+
+### To switch it on
+
+Nothing of this was done: login works as before.
+
+1. **Kernel with patch 0077.** Image `hap3` has 0076. There the program fails after about 15 starts of the sensor, until the module is loaded again.
+2. **Take over the enrolled finger** instead of enrolling again. `fprintd` wants a name for it, and only its owner knows which one it is:
+
+   ```sh
+   sudo systemctl stop fprintd
+   sudo tb371fc-fp-adopt USER right-index-finger   # or left-thumb, right-middle-finger, ...
+   ```
+3. **Try it:** `fprintd-verify`, first with this finger, then with another one.
+4. **Login and `sudo`:** `sudo authselect enable-feature with-fingerprint`, and for the login screen the setting `org.gnome.login-screen enable-fingerprint-authentication`, which is off on this tablet.
+
+### The program loses memory
+
+| Seen | Cause |
+|---|---|
+| After 14 or 15 starts, 1007 returns `EINVAL`, and then every command | With every start sequence the program seems to lose memory: 40 times enrol and cancel after a single start work, 14 rounds with a start each do not. Loading the program again helps. Patch 0077 does that whenever the device is opened after use, which takes about 0.1 s |
+
 ## Can a test touch the fingerprints enrolled in Android?
 
 No, as far as we can see. The stock library keeps its files below `/data`, which is encrypted and not mounted here, and in the sandbox `/data` is an empty memory file system. The program itself can store something only through a service in Linux. The driver never offers RPMB, and the files of the other services go to a directory of our own.
 
 ## Plan
 
-1. **Backend for the desktop:** a driver for `libfprint` on top of `/dev/tb371fc-fp`, so that `fprintd`, GNOME's settings and the login screen work as with any other reader. It is to speak the protocol itself, so that no vendor library has to run. No Android container (the user's decision, 2026-12-24: too heavy).
+1. With a finger: the list under [Desktop](#desktop), then switch it on.
 2. **Test after a restart,** and count false refusals.
-3. The kernel driver goes on refusing RPMB.
+3. The kernel driver goes on refusing RPMB. No Android container (the user's decision, 2026-12-24: too heavy).
 
 ## Open questions
 

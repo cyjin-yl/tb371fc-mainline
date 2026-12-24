@@ -37,6 +37,18 @@ int main(int argc, char **argv, char **envp)
 		t.type = 1u << 24;	/* password, big endian */
 		dprintf(2, "enroll = %d\n", d->enroll(d, &t, 0, 600));
 	}
+	if (argc > 4) {	/* steps after that: cN cancel and wait N s, a auth, e enumerate, rN remove finger N */
+		for (int i = 4; i < argc; i++) {
+			sleep(2); dprintf(2, "STEP %s\n", argv[i]);
+			if (argv[i][0] == 'c') dprintf(2, "cancel = %d\n", d->cancel(d));
+			if (argv[i][0] == 'a') dprintf(2, "authenticate = %d\n", d->authenticate(d, 1, 0));
+			if (argv[i][0] == 'g') dprintf(2, "set_group = %d\n", d->set_group(d, 0, "/data"));
+			if (argv[i][0] == 'p') dprintf(2, "post_enroll = %d\n", d->post_enroll(d));
+			if (argv[i][0] == 'i') dprintf(2, "auth_id %s\n", d->auth_id(d) ? "not 0" : "0");
+			if (argv[i][0] == 'e') dprintf(2, "enumerate = %d\n", d->enumerate(d));
+			if (argv[i][0] == 'r') dprintf(2, "remove = %d\n", d->remove(d, 0, atoi(argv[i] + 1)));
+		}
+	}
 	sleep(argc > 2 ? atoi(argv[2]) : 2);
 	dprintf(2, "close = %d\n", d->close(d));
 	return 0;

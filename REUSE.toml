@@ -29,3 +29,9 @@ SPDX-License-Identifier = "GPL-3.0-or-later"
 path = "tools/asr/npu/**"
 SPDX-FileCopyrightText = "Alibaba"
 SPDX-License-Identifier = "Apache-2.0"
+
+# Driver for libfprint, under the licence of libfprint
+[[annotations]]
+path = "userspace/libfprint-tb371fc/**"
+SPDX-FileCopyrightText = "2026 cyjin-yl, and the libfprint contributors for the lines in the patch"
+SPDX-License-Identifier = "LGPL-2.1-or-later"

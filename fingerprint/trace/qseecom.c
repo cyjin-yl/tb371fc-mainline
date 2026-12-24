@@ -16,6 +16,13 @@ static int allowed(uint32_t id)
 	snprintf(t, sizeof(t), ",%u,", id);
 	return e && strstr(e, t);
 }
+static int rec_n;
+static void rec(const char *k, uint32_t id, const void *p, unsigned n)
+{
+	char f[200]; if (!getenv("FP_REC")) return;
+	snprintf(f, sizeof(f), "/rec/%04d-%u-%s", rec_n, id, k);
+	int fd = open(f, 01101, 0600); if (fd < 0) return; write(fd, p, n); close(fd);
+}
 struct handle { unsigned char *buf; };
 struct fd_info { struct { int32_t fd; uint32_t off; } d[4]; };
 static void dump(const char *t, const unsigned char *p, unsigned n)
@@ -43,7 +50,10 @@ int QSEECom_send_modified_cmd(struct handle *h, void *s, uint32_t sl, void *r, u
 	uint32_t *m = mmap(0, DATA_LEN, 3, 1, f->d[0].fd, 0);	/* PROT_READ | PROT_WRITE, MAP_SHARED */
 	if (m == (void *)-1) return -1;
 	dump(" send", s, sl); dump(" buffer", (void *)m, 192);
-	int ret = 0;
+	int ret = 0; uint32_t dl = ((uint32_t *)s)[9]; if (dl > DATA_LEN) dl = DATA_LEN; rec_n++;
+	uint32_t z = DATA_LEN / 4; while (z && !m[z - 1]) z--;
+	dprintf(2, "QSEE last word in buffer that is not 0: %x, length %x\n", z * 4, dl);
+	rec("req", id, s, sl); rec("in", id, m, dl);
 	if (device() < 0) {
 		memset(r, 0, rl);
 	} else if (!allowed(id)) {
@@ -54,7 +64,7 @@ int QSEECom_send_modified_cmd(struct handle *h, void *s, uint32_t sl, void *r, u
 		if (getenv("FP_STORE")) { x.service = (uintptr_t)service; x.service_len = SERVICE_LEN; }
 		while ((ret = ioctl(device(), FP_XFER, &x)) == 1) serve(x.service_id, service);
 		dprintf(2, "QSEE command %u = %d errno %d service %x\n", id, ret, ret ? *__errno() : 0, x.service_id);
-		dump(" answer", r, rl); dump(" buffer", (void *)m, 192);
+		rec("rsp", id, r, rl); rec("out", id, m, dl); dump(" answer", r, rl); dump(" buffer", (void *)m, 192);
 	}
 	munmap(m, DATA_LEN); return ret;
 }

@@ -87,7 +87,7 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 | Stability | The memory-load freeze of 7.3.4 to 7.3.9 is gone; five kernel warnings per boot |
 | Pen charging | Driver runs; needs a recheck on the current image |
 | USB 3, USB host, DisplayPort | Enabled. USB 3 links at high speed only; the other two are untested |
-| Fingerprint reader | Not usable for login yet. Enrolling and recognising a finger work with a test tool; the `libfprint` driver for the desktop is next: [state and plan](docs/fingerprint.md) |
+| Fingerprint reader | Not switched on for login yet. `fprintd` finds the reader through our `libfprint` driver, and everything that needs no finger is tested. Enrolling and recognising a finger are proven only with a test tool: [state](docs/fingerprint.md#desktop) |
 
 ## Licence
 
@@ -96,6 +96,7 @@ Our own work (tools, settings, documentation, the NPU compiler) is **AGPL-3.0-on
 - **Kernel patches, drivers, device trees and the kernel configuration** (`patches/`, `npu/*.c`, `npu/*.h`, `npu/tools/capture/`, `configs/tb371fc_defconfig`) keep the licence that each file names, and GPL-2.0-only where none is named. Where the imported drivers come from is in [docs/import-log.md](docs/import-log.md#where-the-code-comes-from).
 - **The `hexagonrpcd` patches** (`patches/hexagonrpc/`) are GPL-3.0-or-later, like the program.
 - **The ioctl definitions** of the NPU driver (`npu/qcom_npu_accel.h`, `npu/compiler/src/uapi.rs`) are MIT, so any program can use them.
+- **The `libfprint` driver** (`userspace/libfprint-tb371fc/`) is LGPL-2.1-or-later, like `libfprint`.
 - **The keyword spotter** in `tools/asr/npu/` is from Alibaba, Apache-2.0 ([NOTICE](tools/asr/npu/NOTICE)).
 
 An SPDX line in a file always wins; [REUSE.toml](REUSE.toml) covers the files without one, and the texts are in [LICENSES](LICENSES). Firmware and tables read from the tablet belong to their makers and are not in this repository.
