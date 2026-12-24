@@ -26,7 +26,7 @@ def requant(si, sw, out, so=None):
     while math.floor(big / 2 ** e1) > 32767: e1 += 1
     while m * 2 ** (e1 + e2) >= 32767.5: e2 -= 1
     m = rnd(m * 2 ** (e1 + e2))
-    while m and m % 2 == 0 and e2 > 0: m //= 2; e2 -= 1
+    while m and m % 2 == 0 and e2 > 1: m //= 2; e2 -= 1
     return e1, e2, m
 
 def window(n, k, s, same):
@@ -91,7 +91,7 @@ class Layer:
 # ---- operations -------------------------------------------------------------------------------
 def head(l, shape, ch):
     """ow, W: columns of one part (output and input window); ch['ow']: columns of all nx parts"""
-    h, w, d = shape[:3]; pool = l['op'] == 'maxpool'
+    h, w, d = shape[:3]; pool = l['op'] in ('maxpool', 'avgpool')
     kh, kw = l.get('k', [2, 2] if pool else [3, 3]); sh, sw = l.get('stride', [2, 2] if pool else [1, 1])
     pad = l.get('pad', 'same')
     if pad not in ('same', 'valid', 'na', 'same_caffe'): raise Unsupported('padding ' + pad)
@@ -105,10 +105,10 @@ def head(l, shape, ch):
     pitch = shape[3] if len(shape) > 3 else w
     return h, pitch, d, kh, kw, sh, sw, oh, H, ow, W, (pt, pb, pl, pr), nx
 
-def again(I, count):
-    """14 bits of the count are in instruction 3, the rest runs over into the next instruction"""
-    I[3] = I[3][:3] + (I[3][3] | (count & 0x3fff) << 4,)
-    I[4] = (I[4][0] | count >> 14,) + I[4][1:]
+def again(I, count, at=3):
+    """14 bits of the count are in the first instruction of the level, the rest runs over into the next"""
+    I[at] = I[at][:3] + (I[at][3] | (count & 0x3fff) << 4,)
+    I[at + 1] = (I[at + 1][0] | count >> 14,) + I[at + 1][1:]
 
 def columns(l, shape, ch):
     """fewest parts in x, so that the input ring holds two windows of one output row (own choice)"""
@@ -121,7 +121,7 @@ def columns(l, shape, ch):
         if xt <= 504 and up(kh, sh) * sh * W * e <= 1024: return c
     return ch
 
-def rows(ch, h, H, W, kh, sh, oh, ow, pads, e):
+def rows(ch, h, H, W, kh, sh, oh, ow, pads, e, exact=False):
     """Split the work into output parts of yt rows and input parts of Y rows (depthwise and pooling)"""
     yt = ch.get('yt') or oh
     if not ch.get('yt'):            # one part when it fits, else at least two window buffers
@@ -129,7 +129,7 @@ def rows(ch, h, H, W, kh, sh, oh, ow, pads, e):
             while yt > 1 and (yt * ow > 504 or up((yt - 1) * sh + kh, sh) * sh * W * e > 1024): yt -= 1
     ny = up(oh, yt); Y = (yt - 1) * sh + kh
     # several parts: whole steps
-    if ny > 1 or kh < sh and up(Y, sh) * sh < h: Y = up(Y, sh) * sh
+    if ny > 1 or kh < sh and up(Y, sh) * sh < h and not exact: Y = up(Y, sh) * sh
     my = up(H, Y)
     # all output parts that fit in the rounded input are computed, also when they are not needed
     ny = max(ny, ((my * Y - kh) // sh + 1) // yt)
@@ -396,31 +396,87 @@ def dwconv(l, shape, rng, ch, values):
     x.shape, x.range, x.choice = (oh, need(l, shape), d, ow * nx), outr, dict(nout=nout, yt=yt, nx=nx)
     return x
 
-def maxpool(l, shape, rng, ch, values):
+def pool(l, shape, rng, ch, average=False, out=None):
+    """Max pooling; average pooling without padding; with a 1x1 window a copy, to another range if out is given"""
     ch = columns(l, shape, ch)
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
+    if average and any(pads): raise Unsupported('average pooling with padding')
     D = up(d, 32); K, n = kh * kw, oh * ow
-    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1)
+    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1, average)
     P, oh2, part = my * Y * W, ny * yt, ow * yt
     nin, nout = min(16, 2048 // (Y * W)), min(16, 1024 // part)
-    first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); z = zero(rng)
+    first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); z = zero(rng); zo = zero(out or rng)
+    e1, e2, m = requant(scale(rng), 1, out) if out else requant(scale(rng) / K, 1, rng) if average else (0, 1, 2)
     I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W, p0=hl(P * nx % 2048, P % 2048))
     I += level(0, 1, kw, kh, 1, ow, 9, tot=ow * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=1, p0=hl(1, W), p1=sw << 4, p2=0x80)
     if first: again(I, part * K)
+    if average:                 # here the last count is only in the second place
+        all_ = K * D * nx * ow * oh2 - 1; U = level(1, 0, K, D * nx * ow, oh2, 1, 0, ctl=0x47400000, p2=0x80)
+        I += [U[0], (0, all_ << 18 & NONE, U[1][2] | all_ >> 14, U[1][3]), U[2]]
     I += level(3, 0, D, 1, 1, 1, 2, s0=ow * oh2 * nx % 1024, s1=1)
     I += level(3, 1, 1, ow, oh2, nx, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s0=1, s1=1, p0=hl(ow, 1), p1=ow * oh2 % 1024 << 4, p2=0x80)
-    I += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x14c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x144420ff, 0x27040008),
-          (0x50021, 0xfffaff80, 0xc0ff, 0x28000000), (0x11000000, 0x70020, 0, 0x28200000), (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
-          ((-z & 0xffff) << 16 | 0x1001, (z << 18 | (z > 0)) & NONE, 0x80010, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
+    shift = (0x51000000 if average else 0x11000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000)
+    if average:
+        I += [(0x7a1, 0xffffff80, 0x1064ff, 0x24000000), (0x7a1, 0xffffff80, 0x1010ff, 0x25000000), (0x28021, 0xfffd7f80, 0xc4610ff, 0x27000008), (0x28061, 0xfffd7f80, 0xcc610ff, 0x27040008), (0x50021, 0xfffaff80, 0x1080ff, 0x28000000)]
+    else:
+        I += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x14c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x144420ff, 0x27040008), (0x50021, 0xfffaff80, 0xc0ff, 0x28000000)]
+    I += [shift, (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
+          ((-z & 0xffff) << 16 | (0x1011 if average else 0x1001), (zo << 18 | (z > 0)) & NONE, 0x80000 | m << 3, 0x2b000000), (NONE if average else 1, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     bo = store(0xa601, ow, yt, D, 1, part, 0x20000000, nout, nx); bo[12] = D - 1
-    x.blocks = [(1, load_input(0x0810a601, w, D, Y, W, pads, nin, 0, 1, nx, ow * sw), 'in'), (5, bo, 'out')]
+    x.blocks = [(1, load_input(0x0810a641 if average else 0x0810a601, w, D, Y, W, pads, nin, z if average else 0, 1, nx, ow * sw), 'in')] + ([(0, load_const(0x8401, 1, 8), 'bias')] if average else []) + [(5, bo, 'out')]
     split(x.blocks[0][1], bo, w, D, Y, my, ny, pads[0])
-    x.cmds = START + [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
-    x.consts, x.shape, x.range, x.choice = None, (oh, need(l, shape), d, ow * nx), rng, dict(yt=yt, nx=nx)
+    x.cmds = START + ([BLK(1), BLK(0), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x408, 0x50408, 0x402, 0x80404, 0x40404] if average else [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404]) + TAIL
+    x.consts, x.shape, x.range, x.choice = ((b'\1' + bytes(31), b'') if average else None), (oh, need(l, shape), d, ow * nx), out or rng, dict(yt=yt, nx=nx)
     return x
 
-OPS = {'conv': conv, 'dwconv': dwconv, 'maxpool': maxpool}
+def maxpool(l, shape, rng, ch, values): return pool(l, shape, rng, ch)
+def avgpool(l, shape, rng, ch, values):
+    return edgepool(l, shape, rng, ch) if any(head(l, shape, {})[11]) else pool(l, shape, rng, ch, True)
+
+def edgepool(l, shape, rng, ch):
+    """Average pooling with padding: the mean of the real values in the window. A depthwise convolution
+    with a weight of its own for each output place and no bias"""
+    ch = columns(l, shape, ch); same = l.get('pad', 'same') == 'same'
+    h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
+    D = up(d, 32); K = kh * kw; cols = need(l, shape)
+    pt, pl = window(shape[0], kh, sh, same)[2], window(shape[1], kw, sw, same)[2]; real = shape[1]
+    yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1, True)
+    P, oh2, part = my * Y * W, ny * yt, ow * yt; R = lambda x: x % 1024
+    nin, nout = min(16, 1024 // (Y * W)), min(16, 1024 // part); size = up(part * K, 32); row = ow * K
+    span = lambda i, k, s, p, n: max(min(i * s - p + k, n) - max(i * s - p, 0), 0)
+    count = lambda y, x: span(y, kh, sh, pt, h) * span(x, kw, sw, pl, real)
+    seen = {count(y, x) for y in range(oh) for x in range(cols)}; L = math.lcm(*seen); lo = 0
+    if L // min(seen) > 255: lo = 1 / max(seen); L = 255 / (1 / min(seen) - lo)
+    zw = -rnd(lo * L); z = zero(rng); m, e2 = rnd(32768 / L), 15
+    while m % 2 == 0 and e2 > 1: m //= 2; e2 -= 1
+    weight = lambda y, x: (rnd(L / count(y, x)) if y < oh and x < cols else 0) + zw & 255
+    I = level(0, 0, nx, D, 1, 1, 2, s0=R(P), p0=hl(0, R(P * nx)))
+    I += level(0, 1, ow, 1, yt, ny, 11, ctl=0x200000, s0=sw, p0=hl(W * sh, 0), p1=W * sh * yt << 4)
+    more = sh < kh and ny > 1
+    I += level(0, 2, kw, kh, 1, 1, 9, tot=ow * K * (yt + (kh - 1) // sh if more else yt) - 1, ctl=0x40400000 | nin - 1 << 24, s0=1, p0=hl(1, W), p2=0x80)
+    I += level(1, 0, nx, D, 1, 1, 2, ctl=0x80000000, s0=size * ny, p0=hl(0, size * ny * nx))
+    # strides of the weights are in bytes here; 16 bits each, one after the other from bit 1 of s
+    I += level(1, 1, ow, 1, yt, ny, 11, ctl=0x80100000, s1=2 * K | (row & 1) << 17, p0=row >> 1 | (row & 1) << 15 | row >> 1 << 16, p1=size << 4)
+    I += level(1, 2, kw, kh, 1, 1, 9, tot=part * K - 1, ctl=0xc1800000, s1=2 | (kw & 1) << 17, p0=kw >> 1 | (K & 1) << 31, p1=K >> 1, p2=0x80)
+    if more: again(I, part * K, 6); again(I, part * K, 15)
+    I += level(3, 0, D, 1, 1, 1, 2, s0=R(ow * oh2 * nx), s1=1)
+    I += level(3, 1, 1, ow, oh2, nx, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s0=1, s1=1, p0=hl(ow, 1), p1=R(ow * oh2) << 4, p2=0x80)
+    I += [(0x7a1, 0xffffff80, 0x1018ff, 0x24000000), (0x7a1, 0xffffff80, 0x1068ff, 0x25000000), (0x2800021, 0xfd7fff80, 0x44610ff, 0x27000008), (0x2800061, 0xfd7fff80, 0x4c610ff, 0x27040008),
+          (0x5000021, 0xfaffff80, 0xc0ff, 0x28000000), (0x11000000, 0x70000 | e2 << 5, 0, 0x28200000), (0x140000, 0xffebfffe, 0x4013, 0x29000000), (0x5000061, 0xfaffff80, 0xff, 0x2a000000),
+          ((-z & 0xffff) << 16 | 0x1011, (z << 18 | -2 * zw & 0x3ffff | (z > 0)) & NONE, 0x80000 | m << 3, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
+    x = Layer(); x.code = I
+    bw = load_const(0xa601, size, 2); bw[9] = bw[10] = 0; bw[15] = bw[17] = size; bw[18] = D - 1; bw[22] = nx * ny - 1
+    if nx * ny > 1: bw[13] = bw[14] = size
+    bo = store(0xa601, ow, yt, D, 1, part, 0x20000000, nout, nx); bo[12] = D - 1
+    x.blocks = [(0, load_input(0x0810a641, w, D, Y, W, pads, nin, z, 1, nx, ow * sw), 'in'), (1, bw, 'weights'), (5, bo, 'out')]
+    split(x.blocks[0][1], bo, w, D, Y, my, ny, pads[0])
+    x.cmds = START + [BLK(0), BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x408, 0x10408, 0x50408, 0x402, 0x40404, 0x80404] + TAIL
+    table = b''.join(b''.join(bytes([weight(b * yt + y, a * ow + i)]) * K for y in range(yt) for i in range(ow)).ljust(size * 32, b'\0') for b in range(ny) for a in range(nx))
+    x.consts, x.shape, x.range, x.choice = (b'', table), (oh, cols, d, ow * nx), rng, dict(yt=yt, nx=nx)
+    return x
+
+OPS = {'conv': conv, 'dwconv': dwconv, 'maxpool': maxpool, 'avgpool': avgpool}
 
 # ---- container --------------------------------------------------------------------------------
 def tensor_bytes(x):

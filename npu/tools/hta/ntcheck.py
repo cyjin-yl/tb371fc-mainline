@@ -54,7 +54,7 @@ def decisions(spec, net):
                     first = b is layers[0][1]; last = b is layers[-1][1]
                     where[o + 16] = 'const' if c in (0, 2) else 'in' if c == 1 and first else 'out' if c == 5 and last else 'inter'
             continue
-        inp = b[1 if l['op'] in ('dwconv', 'maxpool') else 2]
+        inp = b[0 if n == 35 else 1 if l['op'] in ('dwconv', 'maxpool', 'avgpool') else 2]
         if len(inp) < 35: raise nf.Unsupported('other input block')
         if inp[20] != b[5][14]: raise nf.Unsupported('parts in x differ')
         if l['op'] == 'conv':
