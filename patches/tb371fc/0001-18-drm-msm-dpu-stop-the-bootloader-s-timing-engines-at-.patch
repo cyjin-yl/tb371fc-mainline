@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] drm/msm/dpu: stop the bootloader's timing engines at start
+
+The bootloader leaves its splash running. A DSI host set up with other
+timings gets pixels that do not match, never signals video done, and the
+init commands of the panel time out. Stop such interfaces before the
+first modeset.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c | 35 +++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index da3556eb6..8a3103172 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -1135,6 +1135,39 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
+ 
+ #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
+ 
++/*
++ * The bootloader leaves its splash timing engine running. A DSI host set up
++ * with different timings (e.g. a seamless-refresh mode sharing one pixel
++ * clock) then receives mismatched pixels, its video engine never signals
++ * video done, and the panel's init commands time out. Stop such engines
++ * before the first modeset; the panel is reset by its own prepare anyway.
++ */
++static void dpu_kms_stop_bootloader_intfs(struct dpu_kms *dpu_kms)
++{
++	struct dpu_hw_intf_status st;
++	bool stopped = false;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dpu_kms->rm.hw_intf); i++) {
++		struct dpu_hw_intf *intf = dpu_kms->rm.hw_intf[i];
++
++		if (!intf || !intf->ops.get_status || !intf->ops.enable_timing)
++			continue;
++		memset(&st, 0, sizeof(st));
++		intf->ops.get_status(intf, &st);
++		if (!st.is_en)
++			continue;
++		intf->ops.enable_timing(intf, 0);
++		DPU_DEBUG("stopped bootloader timing engine on intf %d\n", i);
++		stopped = true;
++	}
++	if (stopped) {
++		DRM_INFO("stopped bootloader display timing engines\n");
++		/* let the current frame drain */
++		msleep(20);
++	}
++}
++
+ static int dpu_kms_hw_init(struct msm_kms *kms)
+ {
+ 	struct dpu_kms *dpu_kms;
+@@ -1203,6 +1236,8 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
+ 		goto err_pm_put;
+ 	}
+ 
++	dpu_kms_stop_bootloader_intfs(dpu_kms);
++
+ 	dpu_kms->hw_mdp = dpu_hw_mdptop_init(dev,
+ 					     dpu_kms->catalog->mdp,
+ 					     dpu_kms->mmio,

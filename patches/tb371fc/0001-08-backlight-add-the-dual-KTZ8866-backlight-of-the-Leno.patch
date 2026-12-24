@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] backlight: add the dual KTZ8866 backlight of the Lenovo
+ TB371FC
+
+Two KTZ8866 on separate I2C buses light the halves of one panel. Present
+them as one backlight device and send every update to both.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/video/backlight/Kconfig           |   9 +
+ drivers/video/backlight/Makefile          |   1 +
+ drivers/video/backlight/tb371fc-ktz8866.c | 212 ++++++++++++++++++++++
+ 3 files changed, 222 insertions(+)
+ create mode 100644 drivers/video/backlight/tb371fc-ktz8866.c
+
+diff --git a/drivers/video/backlight/Kconfig b/drivers/video/backlight/Kconfig
+index dbf4ca23a..23dd9d10a 100644
+--- a/drivers/video/backlight/Kconfig
++++ b/drivers/video/backlight/Kconfig
+@@ -215,6 +215,15 @@ config BACKLIGHT_SY7758
+ 	  Say Y to enable the backlight driver for the Silergy SY7758
+ 	  backlight controller found in Ayaneo Pocket S2.
+ 
++config BACKLIGHT_TB371FC_KTZ8866
++	tristate "Lenovo TB371FC synchronized dual KTZ8866 backlight"
++	depends on I2C && REGULATOR
++	select REGMAP_I2C
++	help
++	  The Lenovo TB371FC drives two halves of its LCD backlight with
++	  KTZ8866 devices on separate I2C buses. Enable this driver to expose
++	  one backlight device and mirror every update to both controllers.
++
+ config BACKLIGHT_LM3533
+ 	tristate "Backlight Driver for LM3533"
+ 	depends on MFD_LM3533
+diff --git a/drivers/video/backlight/Makefile b/drivers/video/backlight/Makefile
+index 34469711c..c9de1ca3b 100644
+--- a/drivers/video/backlight/Makefile
++++ b/drivers/video/backlight/Makefile
+@@ -39,6 +39,7 @@ obj-$(CONFIG_BACKLIGHT_IPAQ_MICRO)	+= ipaq_micro_bl.o
+ obj-$(CONFIG_BACKLIGHT_KTD253)		+= ktd253-backlight.o
+ obj-$(CONFIG_BACKLIGHT_KTD2801)		+= ktd2801-backlight.o
+ obj-$(CONFIG_BACKLIGHT_KTZ8866)		+= ktz8866.o
++obj-$(CONFIG_BACKLIGHT_TB371FC_KTZ8866)	+= tb371fc-ktz8866.o
+ obj-$(CONFIG_BACKLIGHT_LM3509)		+= lm3509_bl.o
+ obj-$(CONFIG_BACKLIGHT_LM3533)		+= lm3533_bl.o
+ obj-$(CONFIG_BACKLIGHT_LM3630A)		+= lm3630a_bl.o
+diff --git a/drivers/video/backlight/tb371fc-ktz8866.c b/drivers/video/backlight/tb371fc-ktz8866.c
+new file mode 100644
+index 000000000..4c62b6c8c
+--- /dev/null
++++ b/drivers/video/backlight/tb371fc-ktz8866.c
+@@ -0,0 +1,212 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Lenovo TB371FC dual KTZ8866 backlight controller
++ *
++ * The tablet uses two KTZ8866 devices at the same address on separate I2C
++ * buses.  They drive the two halves of one LCD and must receive identical
++ * brightness and enable writes.
++ */
++
++#include <linux/backlight.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/list.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++
++#define TB371FC_KTZ8866_BRT_LSB		0x04
++#define TB371FC_KTZ8866_BRT_MSB		0x05
++#define TB371FC_KTZ8866_BL_EN		0x08
++#define TB371FC_KTZ8866_ALL_SINKS	GENMASK(5, 0)
++#define TB371FC_KTZ8866_ENABLE		BIT(6)
++#define TB371FC_KTZ8866_MAX_BRIGHTNESS	2047
++#define TB371FC_KTZ8866_DEFAULT_BRIGHTNESS 1200
++#define TB371FC_KTZ8866_STARTUP_US		150
++
++struct tb371fc_ktz8866 {
++	struct i2c_client *client;
++	struct regmap *regmap;
++	struct list_head node;
++};
++
++static LIST_HEAD(tb371fc_ktz8866_devices);
++static DEFINE_MUTEX(tb371fc_ktz8866_lock);
++static struct backlight_device *tb371fc_backlight;
++
++static const struct regmap_config tb371fc_ktz8866_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0x15,
++};
++
++static int tb371fc_ktz8866_write_level(struct tb371fc_ktz8866 *ktz,
++				       unsigned int brightness)
++{
++	int ret;
++
++	ret = regmap_write(ktz->regmap, TB371FC_KTZ8866_BRT_LSB,
++			   brightness & 0x7);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(ktz->regmap, TB371FC_KTZ8866_BRT_MSB,
++			   brightness >> 3);
++	if (ret)
++		return ret;
++
++	return regmap_write(ktz->regmap, TB371FC_KTZ8866_BL_EN,
++		brightness ? TB371FC_KTZ8866_ALL_SINKS |
++			     TB371FC_KTZ8866_ENABLE : 0);
++}
++
++static int tb371fc_ktz8866_update_status(struct backlight_device *backlight)
++{
++	struct tb371fc_ktz8866 *ktz;
++	unsigned int brightness = backlight_get_brightness(backlight);
++	int first_error = 0;
++	int ret;
++
++	mutex_lock(&tb371fc_ktz8866_lock);
++	list_for_each_entry(ktz, &tb371fc_ktz8866_devices, node) {
++		ret = tb371fc_ktz8866_write_level(ktz, brightness);
++		if (ret && !first_error)
++			first_error = ret;
++	}
++	mutex_unlock(&tb371fc_ktz8866_lock);
++
++	return first_error;
++}
++
++static const struct backlight_ops tb371fc_ktz8866_backlight_ops = {
++	.options = BL_CORE_SUSPENDRESUME,
++	.update_status = tb371fc_ktz8866_update_status,
++};
++
++static int tb371fc_ktz8866_probe(struct i2c_client *client)
++{
++	struct backlight_properties props = { 0 };
++	struct tb371fc_ktz8866 *ktz;
++	struct tb371fc_ktz8866 *peer;
++	unsigned int brightness;
++	bool primary;
++	int ret;
++
++	ktz = devm_kzalloc(&client->dev, sizeof(*ktz), GFP_KERNEL);
++	if (!ktz)
++		return -ENOMEM;
++
++	ktz->client = client;
++	ktz->regmap = devm_regmap_init_i2c(client,
++					   &tb371fc_ktz8866_regmap_config);
++	if (IS_ERR(ktz->regmap))
++		return dev_err_probe(&client->dev, PTR_ERR(ktz->regmap),
++				     "failed to initialize regmap\n");
++
++	/*
++	 * This shared supply represents HWEN, not an identified VIN rail.
++	 * The optional lookup forbids a dummy regulator: a missing supply is
++	 * an error, while an unbound supplier must retain -EPROBE_DEFER.
++	 */
++	ret = devm_regulator_get_enable_optional(&client->dev, "hwen");
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed to enable shared HWEN gate\n");
++
++	/*
++	 * Keep our enable reference throughout probe/remove.  The supplier
++	 * may already be enabled by the bootloader or the other half, so
++	 * regulator_enable() need not execute its startup delay this time.
++	 */
++	usleep_range(TB371FC_KTZ8866_STARTUP_US,
++		     TB371FC_KTZ8866_STARTUP_US + 50);
++
++	primary = device_property_read_bool(&client->dev,
++					    "lenovo,primary-backlight");
++
++	mutex_lock(&tb371fc_ktz8866_lock);
++	list_add_tail(&ktz->node, &tb371fc_ktz8866_devices);
++	i2c_set_clientdata(client, ktz);
++
++	brightness = tb371fc_backlight ?
++		backlight_get_brightness(tb371fc_backlight) :
++		TB371FC_KTZ8866_DEFAULT_BRIGHTNESS;
++
++	/* A secondary probed first must initialize its own hardware too. */
++	if (primary) {
++		list_for_each_entry(peer, &tb371fc_ktz8866_devices, node) {
++			ret = tb371fc_ktz8866_write_level(peer, brightness);
++			if (ret)
++				break;
++		}
++	} else {
++		ret = tb371fc_ktz8866_write_level(ktz, brightness);
++	}
++
++	/* Do not publish a backlight supplier before its I2C writes succeed. */
++	if (!ret && primary && !tb371fc_backlight) {
++		props.type = BACKLIGHT_RAW;
++		props.max_brightness = TB371FC_KTZ8866_MAX_BRIGHTNESS;
++		props.brightness = brightness;
++		props.scale = BACKLIGHT_SCALE_LINEAR;
++
++		tb371fc_backlight = devm_backlight_device_register(
++			&client->dev, "tb371fc-panel-backlight", &client->dev,
++			NULL, &tb371fc_ktz8866_backlight_ops, &props);
++		if (IS_ERR(tb371fc_backlight)) {
++			ret = PTR_ERR(tb371fc_backlight);
++			tb371fc_backlight = NULL;
++		}
++	}
++	if (ret) {
++		/* Probe failure releases devres without calling remove(). */
++		list_del(&ktz->node);
++		if (tb371fc_backlight &&
++		    tb371fc_backlight->dev.parent == &client->dev)
++			tb371fc_backlight = NULL;
++		i2c_set_clientdata(client, NULL);
++	}
++	mutex_unlock(&tb371fc_ktz8866_lock);
++
++	if (ret)
++		return dev_err_probe(&client->dev, ret,
++				     "failed to initialize synchronized backlight\n");
++
++	dev_info(&client->dev, "initialized %s TB371FC backlight half\n",
++		 primary ? "primary" : "secondary");
++	return 0;
++}
++
++static void tb371fc_ktz8866_remove(struct i2c_client *client)
++{
++	struct tb371fc_ktz8866 *ktz = i2c_get_clientdata(client);
++
++	mutex_lock(&tb371fc_ktz8866_lock);
++	tb371fc_ktz8866_write_level(ktz, 0);
++	list_del(&ktz->node);
++	if (tb371fc_backlight && tb371fc_backlight->dev.parent == &client->dev)
++		tb371fc_backlight = NULL;
++	mutex_unlock(&tb371fc_ktz8866_lock);
++}
++
++static const struct of_device_id tb371fc_ktz8866_of_match[] = {
++	{ .compatible = "lenovo,tb371fc-ktz8866" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, tb371fc_ktz8866_of_match);
++
++static struct i2c_driver tb371fc_ktz8866_driver = {
++	.driver = {
++		.name = "tb371fc-ktz8866",
++		.of_match_table = tb371fc_ktz8866_of_match,
++	},
++	.probe = tb371fc_ktz8866_probe,
++	.remove = tb371fc_ktz8866_remove,
++};
++module_i2c_driver(tb371fc_ktz8866_driver);
++
++MODULE_DESCRIPTION("Lenovo TB371FC synchronized dual KTZ8866 backlight");
++MODULE_LICENSE("GPL");

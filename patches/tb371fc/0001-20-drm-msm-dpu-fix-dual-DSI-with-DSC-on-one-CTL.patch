@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] drm/msm/dpu: fix dual DSI with DSC on one CTL
+
+A panel on two DSI links, each with its own DSC encoder:
+
+- give each interface the DSC of its own half, not the mask of both;
+- from DPU 5.0 on, set the flush bit of both interfaces: they are on the
+  same CTL;
+- write the master interface to CTL_INTF_MASTER, and clear it on reset;
+- clear the DSC pipe through the CTL of the physical encoder.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c   | 19 +++++++++++++++++--
+ .../drm/msm/disp/dpu1/dpu_encoder_phys_vid.c  |  7 +++++--
+ drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c    |  6 ++++++
+ 3 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 0a6be69a3..5c6b0d9f0 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -2240,11 +2240,15 @@ static void dpu_encoder_unprep_dsc(struct dpu_encoder_virt *dpu_enc)
+ 	int i;
+ 
+ 	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
++		struct dpu_hw_ctl *phys_ctl =
++			(i < dpu_enc->num_phys_encs && dpu_enc->phys_encs[i]) ?
++			dpu_enc->phys_encs[i]->hw_ctl : ctl;
++
+ 		hw_pp[i] = dpu_enc->hw_pp[i];
+ 		hw_dsc[i] = dpu_enc->hw_dsc[i];
+ 
+ 		if (hw_pp[i] && hw_dsc[i])
+-			dpu_encoder_dsc_pipe_clr(ctl, hw_dsc[i], hw_pp[i]);
++			dpu_encoder_dsc_pipe_clr(phys_ctl, hw_dsc[i], hw_pp[i]);
+ 	}
+ }
+ 
+@@ -2326,8 +2330,11 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+ 	intf_cfg.dsc = dpu_encoder_helper_get_dsc(phys_enc);
+ 	intf_cfg.cwb = dpu_enc->cwb_mask;
+ 
+-	if (phys_enc->hw_intf)
++	if (phys_enc->hw_intf) {
+ 		intf_cfg.intf = phys_enc->hw_intf->idx;
++		if (phys_enc->split_role == ENC_ROLE_MASTER)
++			intf_cfg.intf_master = phys_enc->hw_intf->idx;
++	}
+ 	if (phys_enc->hw_wb)
+ 		intf_cfg.wb = phys_enc->hw_wb->idx;
+ 
+@@ -2918,6 +2925,14 @@ unsigned int dpu_encoder_helper_get_dsc(struct dpu_encoder_phys *phys_enc)
+ {
+ 	struct drm_encoder *encoder = phys_enc->parent;
+ 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(encoder);
++	int i;
++
++	if (dpu_enc->num_phys_encs > 1) {
++		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
++			if (dpu_enc->phys_encs[i] == phys_enc && dpu_enc->hw_dsc[i])
++				return BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
++		}
++	}
+ 
+ 	return dpu_enc->dsc_mask;
+ }
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+index 2ac517db5..8e8e7459e 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c
+@@ -467,12 +467,15 @@ static void dpu_encoder_phys_vid_enable(struct dpu_encoder_phys *phys_enc)
+ 	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
+ 
+ 	/*
++	 * For cases where both the interfaces are connected to same ctl,
++	 * set the flush bit for both master and slave.
+ 	 * For single flush cases (dual-ctl or pp-split), skip setting the
+ 	 * flush bit for the slave intf, since both intfs use same ctl
+ 	 * and HW will only flush the master.
+ 	 */
+-	if (dpu_encoder_phys_vid_needs_single_flush(phys_enc) &&
+-		!dpu_encoder_phys_vid_is_master(phys_enc))
++	if (phys_enc->dpu_kms->catalog->mdss_ver->core_major_ver < 5 &&
++	    dpu_encoder_phys_vid_needs_single_flush(phys_enc) &&
++	    !dpu_encoder_phys_vid_is_master(phys_enc))
+ 		goto skip_flush;
+ 
+ 	ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+index e8729fe1c..3c755fa8c 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_ctl.c
+@@ -622,6 +622,9 @@ static void dpu_hw_ctl_intf_cfg_v1(struct dpu_hw_ctl *ctx,
+ 
+ 	if (cfg->cdm)
+ 		DPU_REG_WRITE(c, CTL_CDM_ACTIVE, cfg->cdm);
++
++	if (cfg->intf_master)
++		DPU_REG_WRITE(c, CTL_INTF_MASTER, BIT(cfg->intf_master - INTF_0));
+ }
+ 
+ static void dpu_hw_ctl_intf_cfg(struct dpu_hw_ctl *ctx,
+@@ -733,6 +736,9 @@ static void dpu_hw_ctl_reset_intf_cfg_v1(struct dpu_hw_ctl *ctx,
+ 		cdm_active &= ~cfg->cdm;
+ 		DPU_REG_WRITE(c, CTL_CDM_ACTIVE, cdm_active);
+ 	}
++
++	if (cfg->intf_master)
++		DPU_REG_WRITE(c, CTL_INTF_MASTER, 0);
+ }
+ 
+ static void dpu_hw_ctl_set_active_fetch_pipes(struct dpu_hw_ctl *ctx,

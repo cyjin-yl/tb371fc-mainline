@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 07:30:00 +0000
+Subject: [PATCH] HID: i2c-hid: support a wake GPIO
+
+The controller of the keyboard cover of the Lenovo TB371FC sleeps until
+its wake line is high. Keep the optional line low until power_up() and
+drop it in power_down().
+
+Log the result of the address probe and of the descriptor read for this
+cover: status codes only, no data.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/hid/i2c-hid/i2c-hid-core.c | 20 ++++++++++++++++++--
+ drivers/hid/i2c-hid/i2c-hid-of.c   | 11 +++++++++++
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+index a8a985485..6ee4c9daa 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -36,6 +36,7 @@
+ #include <linux/kernel.h>
+ #include <linux/hid.h>
+ #include <linux/mutex.h>
++#include <linux/of.h>
+ #include <linux/unaligned.h>
+ 
+ #include <drm/drm_panel.h>
+@@ -179,9 +180,16 @@ static u32 i2c_hid_lookup_quirk(const u16 idVendor, const u16 idProduct)
+ 	return quirks;
+ }
+ 
++static bool tb371fc_keyboard_cover(struct i2c_client *client)
++{
++	return client->addr == 0x60 &&
++	       of_node_name_eq(client->dev.of_node, "keyboard-cover") &&
++	       of_machine_is_compatible("lenovo,tb371fc");
++}
++
+ static int i2c_hid_probe_address(struct i2c_hid *ihid)
+ {
+-	int ret;
++	int first, ret;
+ 
+ 	/*
+ 	 * Some STM-based devices need 400µs after a rising clock edge to wake
+@@ -189,11 +197,16 @@ static int i2c_hid_probe_address(struct i2c_hid *ihid)
+ 	 * short sleep to see if the device came alive on the bus. Certain
+ 	 * Weida Tech devices also need this.
+ 	 */
+-	ret = i2c_smbus_read_byte(ihid->client);
++	first = ret = i2c_smbus_read_byte(ihid->client);
+ 	if (ret < 0) {
+ 		usleep_range(400, 500);
+ 		ret = i2c_smbus_read_byte(ihid->client);
+ 	}
++	/* Status only: never log a successful data byte or alter the retry. */
++	if (tb371fc_keyboard_cover(ihid->client))
++		dev_info(&ihid->client->dev,
++			 "TB371FC cover address: attempts=%d first=%d final=%d\n",
++			 first < 0 ? 2 : 1, min(first, 0), min(ret, 0));
+ 	return ret < 0 ? ret : 0;
+ }
+ 
+@@ -1057,6 +1070,9 @@ static int __i2c_hid_core_probe(struct i2c_hid *ihid)
+ 	}
+ 
+ 	ret = i2c_hid_fetch_hid_descriptor(ihid);
++	if (tb371fc_keyboard_cover(client))
++		dev_info(&client->dev, "TB371FC cover HID descriptor: status=%d\n",
++			 min(ret, 0));
+ 	if (ret < 0) {
+ 		dev_err(&client->dev,
+ 			"Failed to fetch the HID Descriptor\n");
+diff --git a/drivers/hid/i2c-hid/i2c-hid-of.c b/drivers/hid/i2c-hid/i2c-hid-of.c
+index 59393d71d..b0df60a74 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -37,6 +37,7 @@ struct i2c_hid_of {
+ 
+ 	struct i2c_client *client;
+ 	struct gpio_desc *reset_gpio;
++	struct gpio_desc *wake_gpio;
+ 	struct regulator_bulk_data supplies[2];
+ 	int post_power_delay_ms;
+ 	int post_reset_delay_ms;
+@@ -58,6 +59,7 @@ static int i2c_hid_of_power_up(struct i2chid_ops *ops)
+ 	if (ihid_of->post_power_delay_ms)
+ 		msleep(ihid_of->post_power_delay_ms);
+ 
++	gpiod_set_value_cansleep(ihid_of->wake_gpio, 1);
+ 	gpiod_set_value_cansleep(ihid_of->reset_gpio, 0);
+ 	if (ihid_of->post_reset_delay_ms)
+ 		msleep(ihid_of->post_reset_delay_ms);
+@@ -70,6 +72,7 @@ static void i2c_hid_of_power_down(struct i2chid_ops *ops)
+ 	struct i2c_hid_of *ihid_of = container_of(ops, struct i2c_hid_of, ops);
+ 
+ 	gpiod_set_value_cansleep(ihid_of->reset_gpio, 1);
++	gpiod_set_value_cansleep(ihid_of->wake_gpio, 0);
+ 	regulator_bulk_disable(ARRAY_SIZE(ihid_of->supplies),
+ 			       ihid_of->supplies);
+ }
+@@ -118,6 +121,14 @@ static int i2c_hid_of_probe(struct i2c_client *client)
+ 	if (IS_ERR(ihid_of->reset_gpio))
+ 		return PTR_ERR(ihid_of->reset_gpio);
+ 
++	/*
++	 * Keep an optional wake line inactive until power_up().  This is separate
++	 * from an IRQ wake source: it controls the HID controller's MCU state.
++	 */
++	ihid_of->wake_gpio = devm_gpiod_get_optional(dev, "wake", GPIOD_OUT_LOW);
++	if (IS_ERR(ihid_of->wake_gpio))
++		return PTR_ERR(ihid_of->wake_gpio);
++
+ 	ihid_of->supplies[0].supply = "vdd";
+ 	ihid_of->supplies[1].supply = "vddl";
+ 	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ihid_of->supplies),
