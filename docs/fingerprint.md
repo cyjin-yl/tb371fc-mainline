@@ -142,7 +142,7 @@ The simulation answers as we understand the program, so it shows only that our s
 
 ### To switch it on
 
-Done on this tablet on 2026-12-24. Unlocking the lock screen works (tried by the user on the same day). The login screen after a boot asks for the password, which also opens the keyring.
+Done on this tablet on 2026-12-24. Unlocking the lock screen works (tried by the user on the same day). The login screen after a boot has not been tried; use the password there, because it also opens the keyring.
 
 1. **Kernel with patch 0077.** Image `hap3` has 0076. There the program fails after about 15 starts of the sensor, until the module is loaded again.
 2. **Take over the enrolled finger** instead of enrolling again. `fprintd` wants a name for it, and only its owner knows which one it is:
@@ -195,7 +195,7 @@ No, as far as we can see. The stock library keeps its files below `/data`, which
 
 ## Plan
 
-1. Try the lock screen and the login screen, then the rest of the list under [Desktop](#desktop).
+1. Try the login screen, then the rest of the list under [Desktop](#desktop).
 2. **Test after a restart,** and count false refusals.
 3. The kernel driver goes on refusing RPMB. No Android container (the user's decision, 2026-12-24: too heavy).
 
