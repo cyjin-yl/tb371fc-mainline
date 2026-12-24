@@ -1,6 +1,6 @@
 # Sensors and the cover switch
 
-State on 2026-12-24: written, built and checked against sources. **Nothing here has run on the tablet yet.** The tests are at the [end](#tests-on-the-tablet).
+State on 2026-12-24: **the sensor DSP finds all sensors and delivers values** ([measured](#measured-on-2026-12-24)). It is switched off again until a kernel with [patches 0051 and 0052](#dsp-crashes-damaged-the-kernels-memory) is installed. The cover switch, rotation and waking are untested. The remaining tests are at the [end](#tests-on-the-tablet).
 
 All sensors of the tablet hang on the sensor DSP (SLPI), not on the application CPUs: the motion sensor on the DSP's SPI bus, the magnetometer and the light sensor on its I2C bus, and the hall sensor on GPIO 175, which the DSP owns. Linux asks the DSP, as stock Android does.
 
@@ -26,7 +26,7 @@ Stock was read on 2026-12-24 from `dumpsys sensorservice`, the hub's registry an
 | Part | From | Task |
 |---|---|---|
 | `slpi` node, FastRPC, QRTR, `qcom_pd_mapper` | mainline, enabled by patch 0018 and the defconfig | Run the DSP. **No device tree or config change was needed.** Seen on the tablet: the DSP is running, `/dev/fastrpc-sdsp` exists, and the sensor service (QMI 400) is announced |
-| `hexagonrpcd` 0.5.0 | Fedora Mobility | Serves the DSP its files. Without the registry the DSP knows no sensors |
+| `hexagonrpcd` 0.5.0 with [three patches](../patches/hexagonrpc/) | this repository; user and unit from Fedora Mobility | Serves the DSP its files. Without a registry that it can write the DSP knows no sensors |
 | `libssc` 0.4.4 | Fedora Mobility | Client for accelerometer, gyroscope, magnetometer and light; brings `ssccli` for tests |
 | `iio-sensor-proxy` 3.9 with SSC | Fedora Mobility | D-Bus service that GNOME uses |
 | [`tools/tb-sensors`](../tools/tb-sensors/) | this repository | `lid`: hall sensor to lid switch. `screen`: screen off and on. `wait`: until the hub has its sensors |
@@ -43,7 +43,56 @@ Stock was read on 2026-12-24 from `dumpsys sensorservice`, the hub's registry an
 | `dsp/sdsp/` | `/vendor/dsp/sdsp/` |
 | `socinfo/` | `/sys/devices/soc0/` |
 
-The modification times must survive the copy: the registry records those of the configuration files, and the DSP rebuilds entries that differ. `hexagonrpcd` refuses writes, so the DSP cannot save new calibration values. The factory ones stay in use; stock refines them over time.
+The modification times must survive the copy: the registry records those of the configuration files.
+
+Two libraries of `dsp/sdsp/` are left out, [because one hangs the DSP](#why-the-dsp-crashed): `sns_bring_to_ear.so` and `wigig_sensing.so`.
+
+The DSP writes to a copy of the registry in `/var/lib/tb371fc-sensors`, never to the originals. To start again from the factory state, stop `hexagonrpcd-sdsp`, move that directory away and run `install.sh hub` again.
+
+## Measured on 2026-12-24
+
+The tablet lay flat and untouched.
+
+| What | Result |
+|---|---|
+| `tb-sensors wait 40 hall accel gyro mag ambient_light` | All five present |
+| Accelerometer | About 1.2, 0.35 and 9.8 m/s². The matrix and the rotation are untested |
+| Magnetometer | About -416, 108 and 733 µT, so mostly a constant offset. The compass showed 74°, not compared with anything |
+| Light | 0.9, then 0 lux. The light in the room was not noted |
+| Gyroscope | Present on the hub. `ssccli` has no option for it, so no values were read |
+| Proximity | Not available, as expected |
+| Hall | Status 3, "magnet far", with the cover open. Closed: not measured |
+| Registry copy after the DSP had rewritten it | Same contents as the originals |
+
+## Why the DSP crashed
+
+The first start with Fedora's `hexagonrpcd` found no sensors, and the DSP crashed again and again. It recovered each time. There were two causes and one trap:
+
+1. **The registry was read-only.** The DSP writes every entry again at every start: 334 writes and 283 renames. Stock does the same; there, 280 of 340 files had the time of the last boot. `hexagonrpcd` refuses writes and does not know the rename call. The DSP tries each entry ten times, 20 ms apart, and then its own watchdog stops it (`SEE Sensor exceeded processing time limit`). The patches add a writable copy of the registry (`-w`), the rename, and the file `sns_reg_version`.
+2. **`sns_bring_to_ear.so` hangs the DSP while loading.** The DSP reads its first 4096 bytes, then nothing more happens until the watchdog stops it, about every 25 s. Stock lists no such sensor. Without the file there was no further crash in the 3 minutes that were watched.
+3. **Trap: do not restart `hexagonrpcd-sdsp` without need.** The DSP keeps its file handles, gets errors for them and crashes once (`sns_registry_sensor.c:94`). It recovers by itself. The installer restarts the service only if it has changed.
+
+When the DSP goes away, `iio-sensor-proxy` can crash too: libssc 0.4.4 uses an error in `sensor_close_ready()` after it has handed it over. The unit starts it again.
+
+### DSP crashes damaged the kernel's memory
+
+After 8 crashes in one boot the kernel hit an Oops: `kcompactd` touched page `0xffe68`, which lies in a no-map region. The cause is a bug in mainline's fastrpc driver:
+
+1. When the DSP crashes, the driver removes its `compute-cb` devices. That also removes their IOMMU setup.
+2. `hexagonrpcd` still owns buffers of these devices. They are freed afterwards.
+3. `dma_free_coherent()` finds no IOMMU and takes the buffer's IOVA (just below 4 GiB) for a physical address. It frees the pages there, whoever uses them, without a warning.
+
+**Every crash of a DSP with an open fastrpc client can therefore corrupt memory.** 0051 releases the buffers before the devices go. 0052 fixes a second bug: the driver registers its node before it is ready for users, and `hexagonrpcd` opens it as soon as it comes back.
+
+[`tools/fastrpc-crash`](../tools/fastrpc-crash/run.sh) reproduces this in QEMU with KASAN and an SMMUv3:
+
+| Driver | Result |
+|---|---|
+| 7.3.10 | Use after free from the first crash on, and free pages in the no-map region |
+| with 0051 | The first 6 crashes clean. Then, with clients that come and go, the bug that 0052 fixes |
+| with 0051 and 0052 | 156 crashes, no report, no freed page |
+
+One cost remains: a buffer that a client has exported as a dma-buf is leaked in a crash, with a warning, because others may still use it. `hexagonrpcd` exports none when it serves the sensors.
 
 ## Decisions
 
@@ -52,7 +101,7 @@ The modification times must survive the copy: the registry records those of the 
 - **No suspend when the cover closes.** logind would suspend by default, so the installer changes that first and checks it. Stock does sleep. That needs opening the cover to wake the tablet, so it stays off until patch 0050 has been tested. Then set both lines in `/etc/systemd/logind.conf.d/50-tb371fc-cover.conf` to `suspend`.
 - **The lid counts as open whenever it is unknown.** The switch appears with the first valid reading, reads "open" when the DSP stops, and disappears with the daemon. The power key works in every case.
 - **Own tool in Rust without dependencies.** libssc has no hall sensor. The binary is static, 400 kB, sleeps until a message arrives and polls nothing.
-- **Packages from Fedora Mobility.** Fedora 45 builds iio-sensor-proxy without SSC and lacks the other two. Their signatures were checked. The libssc and hexagonrpc sources are the same as in Debian; iio-sensor-proxy is 3.9 plus one patch that keeps it running without sensors. The repository file is limited to the three packages.
+- **Packages from Fedora Mobility, except the `hexagonrpcd` program.** Fedora 45 builds iio-sensor-proxy without SSC and lacks the other two. Their signatures were checked. The libssc and hexagonrpc sources are the same as in Debian; iio-sensor-proxy is 3.9 plus one patch that keeps it running without sensors. The repository file is limited to the three packages.
 
 ### Waking up (patch 0050)
 
@@ -66,7 +115,9 @@ The panel is landscape, the sensors use Android's portrait axes. The matrix in t
 
 **Limit:** GNOME rotates only while no pointer device exists (Mutter, `update_touch_mode()`). With the cover attached its touchpad counts, and so does a Bluetooth mouse. Stock also rotates with the cover on. The driver keeps the touchpad until the next boot, so taking the cover off later is probably not enough. A tablet-mode switch would solve it, but nothing reports yet that the cover was taken off.
 
-## Build `tb-sensors`
+## Build
+
+`tb-sensors`:
 
 ```sh
 rustup target add aarch64-unknown-linux-musl
@@ -75,12 +126,21 @@ cargo test
 cargo build --release --target aarch64-unknown-linux-musl
 ```
 
+`hexagonrpcd`, on the tablet or with a cross compiler. The source is release 0.5.0 (Debian's `hexagonrpc_0.5.0.orig.tar`, sha256 `07c9b660b4351821ea88f704a50be0f97f2f63c4e1006d165e12af28193880ee`), licence GPL-3.0-or-later. The patches are written so that they can go upstream:
+
+```sh
+for p in REPO/patches/hexagonrpc/*.patch; do patch -p1 < $p; done
+cc -O2 -Wall -D_GNU_SOURCE -Iinclude -o hexagonrpcd hexagonrpcd/*.c libhexagonrpc/*.c
+```
+
 ## Tests on the tablet
 
-`D` is the directory from `extract-sensors.sh`, `B` the built program. Stop at the first step that fails. Steps 1 to 5 change nothing about the lid or power.
+**Only with 0051 and 0052 in the running kernel.** Then undo the mask that protects the tablet until that time: `sudo systemctl unmask hexagonrpcd-sdsp iio-sensor-proxy`.
+
+`D` is the directory from `extract-sensors.sh`, `B` and `H` are the built `tb-sensors` and `hexagonrpcd`. Stop at the first step that fails. Steps 1 to 5 change nothing about the lid or power. Steps 1 and 2 have worked on the tablet; repeat step 2 with the new kernel.
 
 1. **Files and packages:** `sudo settings/sensors/install.sh files D`, then `sudo settings/sensors/install.sh packages`.
-2. **Hub:** `sudo settings/sensors/install.sh hub B`. It ends with "the sensor hub has all sensors". If not: `journalctl -u hexagonrpcd-sdsp`. After changing files, the DSP may need a reboot.
+2. **Hub:** `sudo settings/sensors/install.sh hub B H`. It ends with "the sensor hub has all sensors". If not: `journalctl -u hexagonrpcd-sdsp`, and `journalctl -k | grep -i 5c00000` for crashes of the DSP. More than one crash: stop the service.
 3. **Raw values:** `sudo ssccli --help` lists the sensors. Flat on the table the accelerometer shows about 9.8 on z. Then turn the tablet for the gyroscope and cover the light sensor.
 4. **Proxy:** `monitor-sensor`. Upright in landscape it must say `normal`. Turn the tablet a quarter each way and compare with the picture.
 5. **Hall, print only:** `sudo tb-sensors lid --print`. Close and open the cover with a hand on the power key, and note whether *closed* is `near` or `far`. The stock documentation suggests `near`, but stock itself reports 1 for *open*.

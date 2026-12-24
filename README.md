@@ -37,6 +37,7 @@ On top of that:
 | [`patches/tb371fc/`](patches/tb371fc/) | The series: every TB371FC driver and change, then the board DT. Applies with `git am` to `KERNEL_BASE`. It needs nothing from the 6.12 repository. |
 | [`patches/mainline-7.3/`](patches/mainline-7.3/) | Two fixes for mainline code, applied after the series. |
 | [`patches/perf/`](patches/perf/), [`configs/perf/`](configs/perf/), [`settings/perf/`](settings/perf/) | Performance variants, off unless named in `PERF=`, and Fedora settings to try ([docs/performance.md](docs/performance.md)). |
+| [`patches/hexagonrpc/`](patches/hexagonrpc/) | Patches for `hexagonrpcd` 0.5.0, the file server of the sensor DSP (GPL-3.0-or-later). |
 | [`settings/sensors/`](settings/sensors/), [`tools/tb-sensors/`](tools/tb-sensors/) | Motion, light and compass sensors and the cover switch on Fedora ([docs/sensors.md](docs/sensors.md)). |
 | [`patches/npu/`](patches/npu/) | NPU clock controller and device tree node. Both work on hardware. Applied only with `NPU=1`. |
 | [`npu/`](npu/) | The NPU driver, out of tree until it is complete. |
@@ -76,7 +77,7 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 - **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: a check of the camera colours by eye ([docs/debugging.md](docs/debugging.md)), the NPU ([docs/npu.md](docs/npu.md)).
 - **2026-12-22**: the series moved to 7.3.10. **The hangs under memory load are solved**: 7.3.4–7.3.9 gave the ADSP memory that Linux was still using, and 7.3.10 carries the upstream fix. It passed the reproducer 6 of 6 times ([the cause](docs/hang-testing.md#the-cause)).
 - **2026-12-23**: 3 A charging. **The NPU runs networks**: recordings from stock Android give the same bytes on Linux ([docs/npu.md](docs/npu.md)). Suspend works, with the root on the SD card too ([docs/debugging.md](docs/debugging.md)). Current state, next step and how to debug: the end of [docs/hang-handoff.md](docs/hang-handoff.md).
-- **2026-12-24**: sensors and the cover switch are written and built, but not yet tried on the tablet ([docs/sensors.md](docs/sensors.md)).
+- **2026-12-24**: the sensor DSP finds all its sensors, but its client stays off until patches 0051 and 0052 are in an image: a crash of the DSP made mainline's fastrpc driver free foreign memory. The cover switch is untested ([docs/sensors.md](docs/sensors.md)).
 - **Next**: the devices still switched off, then graphics performance, in the order of [docs/next-steps.md](docs/next-steps.md).
 
 ## Licence
@@ -84,6 +85,7 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 Our own work (tools, settings, documentation, the NPU compiler) is **AGPL-3.0-only**, see [LICENSE](LICENSE). Kernel code is not:
 
 - **Kernel patches, drivers, device trees and the kernel configuration** (`patches/`, `npu/*.c`, `npu/*.h`, `npu/tools/capture/`, `configs/tb371fc_defconfig`) keep the licence that each file names, and GPL-2.0-only where none is named. Where the imported drivers come from is in [docs/import-log.md](docs/import-log.md#where-the-code-comes-from).
+- **The `hexagonrpcd` patches** (`patches/hexagonrpc/`) are GPL-3.0-or-later, like the program.
 - **The ioctl definitions** of the NPU driver (`npu/qcom_npu_accel.h`, `npu/compiler/src/uapi.rs`) are MIT, so any program can use them.
 - **The keyword spotter** in `tools/asr/npu/` is from Alibaba, Apache-2.0 ([NOTICE](tools/asr/npu/NOTICE)).
 
