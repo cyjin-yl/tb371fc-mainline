@@ -73,7 +73,7 @@ The user's rule (2026-12-24): follow Linux best practice and GNOME's own behavio
 | Was | Now |
 |---|---|
 | `tb-zram` | Fedora's `zram-generator-defaults`. Our own `dnf.conf` had excluded it |
-| `tb-wdtd` (own watchdog feeder) | `RuntimeWatchdogSec=30s` in `/etc/systemd/system.conf.d/50-watchdog.conf`: systemd feeds the hardware watchdog. The old feeder runs until the next restart. It also noticed a frozen user space; systemd notices only its own |
+| `tb-wdtd` (own watchdog feeder) | `RuntimeWatchdogSec=30s` in `/etc/systemd/system.conf.d/50-watchdog.conf`: systemd feeds the hardware watchdog. The old feeder is removed. It also noticed a frozen user space; systemd notices only its own |
 | `70-tb371fc-npu.rules` | systemd's own rule for `accel` devices |
 | `tb-powerkey`, `tb-bt-address`, `tb-bootreport`, `tb-netlog`, `tb-debug-*` | gone |
 
@@ -81,7 +81,7 @@ The user's rule (2026-12-24): follow Linux best practice and GNOME's own behavio
 
 | Helper | Verdict |
 |---|---|
-| `tb-cover`, `tb-cover-screen` | Replaced by the driver `qcom-ssc-lid` (0080 to 0082) and `HandleLidSwitch=lock`; passes in QEMU |
+| `tb-cover`, `tb-cover-screen` | Replaced by the driver `qcom-ssc-lid` (0080 to 0082) and `HandleLidSwitch=lock`; passes in QEMU, the switch appears on the tablet (2026-12-24) |
 | Touch calibration matrix (udev) | Replaced by standard properties in the device tree (0078, 0079). The [new rule](../settings/touch/90-tb371fc-touch.rules) acts on older kernels only. The boot menu needs [its patch](../patches/tb-bootmenu/) in the same image |
 | `hexagonrpcd` in `/usr/local` | Becomes [a package](../userspace/hexagonrpc-tb371fc/build.sh); not installed yet |
 | `tb-rtc-offset` | The kernel can do it with an nvmem cell, but that writes to the PMIC's memory; stays until a safe cell is known |
@@ -90,7 +90,7 @@ The user's rule (2026-12-24): follow Linux best practice and GNOME's own behavio
 | `uclamp` drop-ins in `settings/pacing` | systemd has no setting for uclamp, so they write to the cgroup |
 | `tb-boot-next` | Our boot menu's own function, nothing standard fits a `recovery` image |
 
-**Kernel options that Fedora expects** were off in our configuration, and `journalctl` complained about Landlock. Branch `claude/fedora-config-1798124100` switches on Landlock, Yama, MGLRU, `fq_codel`, dm-crypt, EFI and the usual hardening. SELinux stays off for now: it needs every file on the card labelled first.
+**Kernel options that Fedora expects** were off in our configuration, and `journalctl` complained about Landlock. Since 2026-12-24 Landlock, Yama, MGLRU, `fq_codel`, dm-crypt, EFI and the usual hardening are on, and this kernel runs on the tablet (image `std1`, patches to 0082). SELinux stays off for now: it needs every file on the card labelled first.
 
 ## Questions that came up
 
