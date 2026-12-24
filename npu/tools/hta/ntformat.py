@@ -192,6 +192,9 @@ def conv(l, shape, rng, ch, values):
     few = n * T < 64 and S != 'D'; m = n * T - 1 if few else 0; z = 0x100 if few else 0
     nout = (c.get('nout') or min(4, 1024 // (n * T + O))) if S == 'C' else c.get('nout') or 1
     I = []; X = 0x80000000; line = 32 * g * T
+    sums, outer = (K * Dn - 1) * nt * ny * nx, 1     # a loop count has 16 bits: move prime factors to the next level outside
+    while sums > 65535:
+        f = next(f for f in range(2, nt * ny * nx + 1) if (nt * ny * nx // outer) % f == 0); sums //= f; outer *= f
     if S in 'AC':
         I += level(0, 0, nt, 1, 1, 1, 2, s0=insize * nx * ny % 1024, s1=1)
         I += level(0, 1, 1, 1, nx, ny, 11, s0=W * kh * g, s1=1, p0=hl(insize % 1024, insize % 1024), p1=insize * nx % 1024 << 4)
@@ -202,10 +205,10 @@ def conv(l, shape, rng, ch, values):
         I += level(2, 0, n, T, ny * nx, nt, 0, p0=0x40, p1=4 * T << 4)
         if S == 'A':
             hold = (X >> 1 | m << 24) & NONE if few else 0
-            I += level(2, 1, 1, 1, 1, 1, 10, tag=O)
-            I += level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
-            I += level(3, 0, 1, 1, 1, 1, 10, tag=O)
-            I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+            I += level(2, 1, outer, 1, 1, 1, 10, tag=O)
+            I += level(2, 2, ow, yt, T, sums, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+            I += level(3, 0, outer, 1, 1, 1, 10, tag=O)
+            I += level(3, 1, ow, yt, T, sums, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
             I += level(3, 2, nt * ny * nx, 1, 1, 1, 10, tag=n * T + O)
             I += level(3, 3, ow, yt, T, 1, 25, tag=n * T + O, tot=n * T - 1, ctl=0x40000000, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
         else:
@@ -222,11 +225,11 @@ def conv(l, shape, rng, ch, values):
         I += level(1, 1, 1, kh // r, Dn // q, nx, 11, s0=R(chunk), p0=hl(R(chunk * (kh // r)), R(chunk)), p1=R(wsize) << 4)
         I += level(1, 2, T, kw, r, q, 9, tot=T * kw * r * q - 1, ctl=0x40400000 | nw - 1 << 24, s0=32 * g, p0=hl(line * kw, line), p1=line * kw * r << 4, p2=0x80)
         I += level(2, 0, n, T, ny * nx, nt, 0, ctl=X, p0=0x40, p1=4 * T << 4)
-        if S == 'B': I += level(2, 1, 1, 1, 1, 1, 2, tag=O, ctl=X) + \
-             level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+        if S == 'B': I += level(2, 1, outer, 1, 1, 1, 2, tag=O, ctl=X) + \
+             level(2, 2, ow, yt, T, sums, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
         if S == 'B':
-            I += level(3, 0, 1, 1, 1, 1, 2, tag=O, ctl=X)
-            I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+            I += level(3, 0, outer, 1, 1, 1, 2, tag=O, ctl=X)
+            I += level(3, 1, ow, yt, T, sums, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
         at, lv = (n * T + O, 2) if S == 'B' else (O, 0)
         I += level(3, lv, up(nt * ny * nx, nout), 1, 1, 1, 10, tag=at, ctl=X)
         I += level(3, lv + 1, ow, yt, T, nout, 25, tag=at, tot=n * T - 1, ctl=0xc0000000 | nout - 1 << 24, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
@@ -379,7 +382,7 @@ def wide_dwconv(l, x, ch, values):
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, x.shape[:3], ch); D = up(d, 32); K = kh * kw
     two = ow % 2 == 0 and sw == 1; e = 2 if two else 1; X = ow // e
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 2); P, oh2, part = my * Y * W * 2, ny * yt, ow * yt
-    nin, nw = min(16, 2048 // (Y * W * 2)), min(8, 2048 // (K * 2)); first = yt <= kh if ny == 1 else sh < kh; late = kh if ny == 1 else (kh - 1) // sh
+    nin, nw = min(16, 2048 // (Y * W * 2)), min(8, 1024 // (K * 2)); first = yt <= kh if ny == 1 else sh < kh; late = kh if ny == 1 else (kh - 1) // sh
     nout = ch.get('nout') or next(v for v in (8, 4, 2, 1) if D * ny * nx % v == 0 and v * part <= 1024)
     I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W * 2, p0=hl(P * nx % 2048, P % 2048))
     I += level(0, 1, kw, kh, 1, X, 9, tot=X * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2, p0=hl(2, W * 2), p1=2 * e * sw << 4, p2=0x80)
@@ -418,7 +421,7 @@ def dwconv(l, shape, rng, ch, values):
     X = ow // e
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, e)
     P, oh2, part = my * Y * W * e, ny * yt, ow * yt
-    nin = min(16, 2048 // (Y * W * e)); nw = min(8, 2048 // (K * e)); first = yt <= kh if ny == 1 else sh < kh
+    nin = min(16, 2048 // (Y * W * e)); nw = min(8, 1024 // (K * e)); first = yt <= kh if ny == 1 else sh < kh
     late = kh if ny == 1 else (kh - 1) // sh
     nout = ch.get('nout') or next(x for x in (8, 4, 2, 1) if D * ny * nx % x == 0 and x * part <= 1024)
     I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W * e, p0=hl(P * nx % 2048, P % 2048))
@@ -500,6 +503,7 @@ def edgepool(l, shape, rng, ch):
     span = lambda i, k, s, p, n: max(min(i * s - p + k, n) - max(i * s - p, 0), 0)
     count = lambda y, x: span(y, kh, sh, pt, h) * span(x, kw, sw, pl, real)
     seen = {count(y, x) for y in range(oh) for x in range(cols)}; L = math.lcm(*seen); lo = 0
+    if L > 1 << 24 and not ch.get('large'): raise Unsupported('average of many different counts')     # the stock compiler writes the factor 0
     if L // min(seen) > 255: lo = 1 / max(seen); L = 255 / (1 / min(seen) - lo)
     zw = -rnd(lo * L); z = zero(rng); m, e2 = rnd(32768 / L), 15
     while m % 2 == 0 and e2 > 1: m //= 2; e2 -= 1
