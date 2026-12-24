@@ -50,7 +50,7 @@ struct tbfp {
 	int fd, dir;
 	uint32_t seq;
 	enum { IDLE, AUTH, ENROLL } state;
-	bool running, fresh;		/* the program was started; nothing was done since */
+	bool running;			/* the program was started */
 	uint32_t captured;		/* finger whose last sample the program has just used */
 	uint8_t *data, *service, *file, *params;
 };
@@ -340,7 +340,7 @@ int tbfp_start(struct tbfp *t)
 
 	if (t->running)
 		simple(t, CMD_EXIT, 0x60);
-	t->running = t->fresh = false;
+	t->running = false;
 	t->state = IDLE;
 	if (tbfp_ioctl(t->fd, FP_RESET, NULL) < 0)
 		return -errno;
@@ -368,7 +368,7 @@ int tbfp_start(struct tbfp *t)
 	if (!r)
 		r = simple(t, CMD_GROUP, 0x64);
 	if (!r)
-		t->running = t->fresh = true;
+		t->running = true;
 	return r;
 }
 
