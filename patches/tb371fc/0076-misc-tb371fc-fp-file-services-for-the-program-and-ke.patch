@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: x <x@x>
 Date: Thu, 24 Dec 2026 08:33:43 +0000
-Subject: [PATCH] misc: tb371fc-fp: let user space answer the program's file services
+Subject: [PATCH] misc: tb371fc-fp: file services for the program, and keep it loaded
 
 The program keeps calibration data and enrolled fingers in files, which it
 seals itself. Hand its questions for the two file services to the caller
@@ -9,15 +9,20 @@ of the request, who answers them and continues the request. Without a
 buffer for services all of them are refused as before. RPMB is never
 offered.
 
+Load the program once, at boot if possible. It needs 12 MB of contiguous
+memory for that, which often cannot be had later. The memory shared with
+the secure world now covers whole blocks of 2 MB: when the image did not
+start at such a block, the program was refused.
+
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
- drivers/misc/tb371fc-fp.c       | 192 +++++++++++++++++++++++++++-----
- include/uapi/linux/tb371fc-fp.h |  24 +++-
- 2 files changed, 184 insertions(+), 32 deletions(-)
+ drivers/misc/tb371fc-fp.c       | 304 +++++++++++++++++++++++++-------
+ include/uapi/linux/tb371fc-fp.h |  28 ++-
+ 2 files changed, 265 insertions(+), 67 deletions(-)
 
 diff --git a/drivers/misc/tb371fc-fp.c b/drivers/misc/tb371fc-fp.c
-index c4aaa5de2..2617d480b 100644
+index c4aaa5de2..4806d9f2b 100644
 --- a/drivers/misc/tb371fc-fp.c
 +++ b/drivers/misc/tb371fc-fp.c
 @@ -32,6 +32,14 @@
@@ -35,7 +40,15 @@ index c4aaa5de2..2617d480b 100644
  
  /* tells the secure world where a request holds a physical address */
  struct fp_address_entry {
-@@ -58,25 +66,41 @@ struct tb371fc_fp {
+@@ -52,31 +60,49 @@ struct tb371fc_fp {
+ 
+ 	struct mutex lock;	/* the program and its message buffers */
+ 	bool in_use;
++	bool ready;		/* the program runs and has its buffers */
++	bool failed;		/* the program did not end a call properly */
+ 	u32 app_id;
+ 	struct qcom_tzmem_pool *pool;
+ 	void *req;
  	void *rsp;
  	void *data;
  	struct fp_address_entry *table;
@@ -84,7 +97,7 @@ index c4aaa5de2..2617d480b 100644
  		if (i == FP_MAX_REFUSALS)
  			dev_warn(fp->dev, "program keeps asking for service %#llx\n", res->data);
  		ret = qcom_scm_qseecom_listener_respond(res->data, QSEECOM_RESULT_FAILURE, res);
-@@ -88,6 +112,75 @@ static int tb371fc_fp_finish(struct tb371fc_fp *fp, struct qcom_scm_qseecom_resp
+@@ -88,6 +114,75 @@ static int tb371fc_fp_finish(struct tb371fc_fp *fp, struct qcom_scm_qseecom_resp
  	return res->result == QSEECOM_RESULT_SUCCESS ? 0 : -EIO;
  }
  
@@ -120,7 +133,7 @@ index c4aaa5de2..2617d480b 100644
 +{
 +	struct qcom_tzmem_pool_config config = {
 +		.policy = QCOM_TZMEM_POLICY_STATIC,
-+		.initial_size = 2 * FP_NUM_SERVICES * TB371FC_FP_MAX_SERVICE,
++		.initial_size = FP_NUM_SERVICES * TB371FC_FP_MAX_SERVICE,
 +	};
 +	struct qcom_scm_qseecom_resp res;
 +	int i, ret;
@@ -160,34 +173,78 @@ index c4aaa5de2..2617d480b 100644
  static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
  {
  	const struct firmware *fw[FP_MAX_SEGMENTS + 1] = {};
-@@ -97,7 +190,6 @@ static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
+@@ -97,15 +192,15 @@ static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
  	size_t size = 0, at = 0;
  	unsigned int i, n = 0;
  	char name[48];
 -	u32 listener;
- 	void *image;
+-	void *image;
++	void *memory, *image;
++	phys_addr_t phys;
  	int ret;
  
-@@ -150,7 +242,7 @@ static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
+ 	/* left over if an earlier stop failed */
+ 	if (!qcom_scm_qseecom_app_get_id(FP_APP_NAME, &fp->app_id))
+ 		return 0;
+ 
+-	ret = request_firmware(&fw[0], FP_FW_PATH ".mdt", fp->dev);
++	ret = firmware_request_nowarn(&fw[0], FP_FW_PATH ".mdt", fp->dev);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -128,8 +223,8 @@ static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
+ 	}
+ 
+ 	/*
+-	 * The secure world wants to reach beyond the end of the image. If the
+-	 * memory shared with it ends there, it refuses the image.
++	 * The secure world wants to reach beyond the image, it seems in blocks
++	 * of 2 MB. It refuses an image if that memory is not shared with it.
+ 	 */
+ 	config.initial_size = ALIGN(size, SZ_2M) + SZ_2M;
+ 	pool = qcom_tzmem_pool_new(&config);
+@@ -138,11 +233,13 @@ static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
+ 		goto out;
+ 	}
+ 
+-	image = qcom_tzmem_alloc(pool, size, GFP_KERNEL);
+-	if (!image) {
++	memory = qcom_tzmem_alloc(pool, config.initial_size, GFP_KERNEL);
++	if (!memory) {
+ 		ret = -ENOMEM;
+ 		goto out_pool;
+ 	}
++	phys = qcom_tzmem_to_phys(memory);
++	image = memory + (ALIGN(phys, SZ_2M) - phys);
+ 	for (i = 0; i <= n; i++) {
+ 		memcpy(image + at, fw[i]->data, fw[i]->size);
+ 		at += fw[i]->size;
+@@ -150,14 +247,14 @@ static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
  
  	ret = qcom_scm_qseecom_app_start(qcom_tzmem_to_phys(image), fw[0]->size, size, &res);
  	if (!ret)
 -		ret = tb371fc_fp_finish(fp, &res, &listener);
 +		ret = tb371fc_fp_finish(fp, &res, false, NULL);
  	if (ret)
- 		dev_err(fp->dev, "secure world refused the program: %d, code %lld\n", ret,
- 			(s64)res.result);
-@@ -169,12 +261,15 @@ out:
+-		dev_err(fp->dev, "secure world refused the program: %d, code %lld\n", ret,
+-			(s64)res.result);
++		dev_err(fp->dev, "secure world refused the program: %d, code %lld, at %pa\n", ret,
++			(s64)res.result, &phys);
+ 	else
+ 		fp->app_id = res.data;
+ 
+-	qcom_tzmem_free(image);
++	qcom_tzmem_free(memory);
+ out_pool:
+ 	qcom_tzmem_pool_free(pool);
+ out:
+@@ -169,31 +266,35 @@ out:
  static void tb371fc_fp_stop_app(struct tb371fc_fp *fp)
  {
  	struct qcom_scm_qseecom_resp res = {};
 -	u32 listener;
  	int ret;
  
-+	if (fp->pending)
-+		tb371fc_fp_finish(fp, &fp->res, false, NULL);
-+	fp->pending = false;
-+
  	ret = qcom_scm_qseecom_app_shutdown(fp->app_id, &res);
  	if (!ret)
 -		ret = tb371fc_fp_finish(fp, &res, &listener);
@@ -195,39 +252,148 @@ index c4aaa5de2..2617d480b 100644
  	if (ret)
  		dev_err(fp->dev, "failed to stop the program: %d\n", ret);
  }
-@@ -260,16 +355,22 @@ static int tb371fc_fp_open(struct inode *inode, struct file *file)
- 		goto err_buffers;
- 	usleep_range(10000, 11000);
  
--	ret = tb371fc_fp_start_app(fp);
+-static void tb371fc_fp_free_buffer(void *buffer, size_t size)
++/* requests hold tokens and encrypted templates */
++static void tb371fc_fp_clear_buffers(struct tb371fc_fp *fp)
+ {
+-	if (!buffer)
+-		return;
+-	/* requests hold tokens and encrypted templates */
+-	memzero_explicit(buffer, size);
+-	qcom_tzmem_free(buffer);
++	int i;
++
++	memzero_explicit(fp->req, TB371FC_FP_MAX_MSG);
++	memzero_explicit(fp->rsp, TB371FC_FP_MAX_MSG);
++	memzero_explicit(fp->data, TB371FC_FP_MAX_DATA);
++	for (i = 0; i < FP_NUM_SERVICES; i++)
++		memzero_explicit(fp->service[i], TB371FC_FP_MAX_SERVICE);
+ }
+ 
+ static void tb371fc_fp_free_buffers(struct tb371fc_fp *fp)
+ {
+-	tb371fc_fp_free_buffer(fp->req, TB371FC_FP_MAX_MSG);
+-	tb371fc_fp_free_buffer(fp->rsp, TB371FC_FP_MAX_MSG);
+-	tb371fc_fp_free_buffer(fp->data, TB371FC_FP_MAX_DATA);
+-	tb371fc_fp_free_buffer(fp->table, FP_ADDRESS_TABLE_SIZE);
++	void *buffers[] = { fp->req, fp->rsp, fp->data, fp->table };
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(buffers); i++)
++		if (buffers[i])
++			qcom_tzmem_free(buffers[i]);
+ 	qcom_tzmem_pool_free(fp->pool);
+ }
+ 
+@@ -201,7 +302,7 @@ static int tb371fc_fp_alloc_buffers(struct tb371fc_fp *fp)
+ {
+ 	struct qcom_tzmem_pool_config config = {
+ 		.policy = QCOM_TZMEM_POLICY_STATIC,
+-		.initial_size = 2 * TB371FC_FP_MAX_DATA,
++		.initial_size = TB371FC_FP_MAX_DATA + SZ_64K,
+ 	};
+ 
+ 	fp->pool = qcom_tzmem_pool_new(&config);
+@@ -219,6 +320,50 @@ static int tb371fc_fp_alloc_buffers(struct tb371fc_fp *fp)
+ 	return 0;
+ }
+ 
++/*
++ * Starting the program takes 12 MB of contiguous memory for a moment. That is
++ * easy to get at boot and hard later, so the program stays loaded.
++ */
++static int tb371fc_fp_prepare(struct tb371fc_fp *fp)
++{
++	int ret;
++
++	if (fp->ready)
++		return 0;
++
++	ret = tb371fc_fp_alloc_buffers(fp);
++	if (ret)
++		return ret;
 +	ret = tb371fc_fp_offer_services(fp);
- 	if (ret)
- 		goto err_vdd;
- 
++	if (ret)
++		goto err_buffers;
 +	ret = tb371fc_fp_start_app(fp);
 +	if (ret)
 +		goto err_services;
 +
++	fp->ready = true;
++	fp->failed = false;
++	return 0;
++
++err_services:
++	tb371fc_fp_withdraw_services(fp);
++err_buffers:
++	tb371fc_fp_free_buffers(fp);
++	return ret;
++}
++
++static void tb371fc_fp_unprepare(void *data)
++{
++	struct tb371fc_fp *fp = data;
++
++	if (!fp->ready)
++		return;
++	tb371fc_fp_stop_app(fp);
++	tb371fc_fp_withdraw_services(fp);
++	tb371fc_fp_free_buffers(fp);
++	fp->ready = false;
++}
++
+ static void tb371fc_fp_reset(struct tb371fc_fp *fp)
+ {
+ 	gpiod_set_value_cansleep(fp->reset, 1);
+@@ -251,30 +396,22 @@ static int tb371fc_fp_open(struct inode *inode, struct file *file)
+ 	if (fp->in_use)
+ 		return -EBUSY;
+ 
+-	ret = tb371fc_fp_alloc_buffers(fp);
++	if (fp->failed)
++		tb371fc_fp_unprepare(fp);
++	ret = tb371fc_fp_prepare(fp);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = regulator_enable(fp->vdd);
+ 	if (ret)
+-		goto err_buffers;
++		return ret;
+ 	usleep_range(10000, 11000);
+ 
+-	ret = tb371fc_fp_start_app(fp);
+-	if (ret)
+-		goto err_vdd;
+-
  	atomic_set(&fp->events, 0);
  	enable_irq(fp->irq);
  	tb371fc_fp_reset(fp);
  	fp->in_use = true;
  	return stream_open(inode, file);
+-
+-err_vdd:
+-	regulator_disable(fp->vdd);
+-err_buffers:
+-	tb371fc_fp_free_buffers(fp);
+-	return ret;
+ }
  
-+err_services:
-+	tb371fc_fp_withdraw_services(fp);
- err_vdd:
- 	regulator_disable(fp->vdd);
- err_buffers:
-@@ -285,6 +386,7 @@ static int tb371fc_fp_release(struct inode *inode, struct file *file)
+ static int tb371fc_fp_release(struct inode *inode, struct file *file)
+@@ -284,28 +421,22 @@ static int tb371fc_fp_release(struct inode *inode, struct file *file)
+ 	guard(mutex)(&fp->lock);
  
  	disable_irq(fp->irq);
- 	tb371fc_fp_stop_app(fp);
-+	tb371fc_fp_withdraw_services(fp);
+-	tb371fc_fp_stop_app(fp);
++	if (fp->pending && tb371fc_fp_finish(fp, &fp->res, false, NULL))
++		fp->failed = true;
++	fp->pending = false;
  	gpiod_set_value_cansleep(fp->reset, 1);
  	regulator_disable(fp->vdd);
- 	tb371fc_fp_free_buffers(fp);
-@@ -292,20 +394,12 @@ static int tb371fc_fp_release(struct inode *inode, struct file *file)
+-	tb371fc_fp_free_buffers(fp);
++	tb371fc_fp_clear_buffers(fp);
+ 	fp->in_use = false;
  	return 0;
  }
  
@@ -250,7 +416,7 @@ index c4aaa5de2..2617d480b 100644
  
  	/* never an address from user space: the program writes there */
  	*(__le64 *)fp->req = cpu_to_le64(qcom_tzmem_to_phys(fp->data));
-@@ -313,15 +407,56 @@ static int tb371fc_fp_xfer(struct tb371fc_fp *fp, struct tb371fc_fp_xfer *xfer)
+@@ -313,15 +444,58 @@ static int tb371fc_fp_xfer(struct tb371fc_fp *fp, struct tb371fc_fp_xfer *xfer)
  	fp->table->index = cpu_to_le32(FP_ADDRESS_CONTIGUOUS | FP_ADDRESS_64BIT);
  	fp->table->size = cpu_to_le32(xfer->data_len);
  
@@ -299,8 +465,10 @@ index c4aaa5de2..2617d480b 100644
 +
 +	xfer->service_id = 0;
 +	ret = tb371fc_fp_finish(fp, &fp->res, xfer->service_len, &xfer->service_id);
-+	if (ret < 0)
++	if (ret < 0) {
++		fp->failed = true;
  		return ret;
++	}
 +	if (ret) {
 +		i = tb371fc_fp_find_service(fp, fp->res.data);
 +		fp->pending = true;
@@ -313,7 +481,7 @@ index c4aaa5de2..2617d480b 100644
  
  	if (copy_to_user(u64_to_user_ptr(xfer->rsp), fp->rsp, xfer->rsp_len) ||
  	    copy_to_user(u64_to_user_ptr(xfer->data), fp->data, xfer->data_len))
-@@ -345,7 +480,6 @@ static long tb371fc_fp_ioctl(struct file *file, unsigned int cmd, unsigned long
+@@ -345,7 +519,6 @@ static long tb371fc_fp_ioctl(struct file *file, unsigned int cmd, unsigned long
  	case TB371FC_FP_XFER:
  		if (copy_from_user(&xfer, argp, sizeof(xfer)))
  			return -EFAULT;
@@ -321,10 +489,35 @@ index c4aaa5de2..2617d480b 100644
  		ret = tb371fc_fp_xfer(fp, &xfer);
  		/* the refused service explains a failure too */
  		if (copy_to_user(argp, &xfer, sizeof(xfer)))
+@@ -432,6 +605,13 @@ static int tb371fc_fp_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "no interrupt\n");
+ 
++	ret = devm_add_action(dev, tb371fc_fp_unprepare, fp);
++	if (ret)
++		return ret;
++	/* the program may not be readable yet: open() tries again */
++	scoped_guard(mutex, &fp->lock)
++		tb371fc_fp_prepare(fp);
++
+ 	fp->misc.minor = MISC_DYNAMIC_MINOR;
+ 	fp->misc.name = "tb371fc-fp";
+ 	fp->misc.fops = &tb371fc_fp_fops;
 diff --git a/include/uapi/linux/tb371fc-fp.h b/include/uapi/linux/tb371fc-fp.h
-index b9591fe33..5dc8e2e18 100644
+index b9591fe33..35049e94b 100644
 --- a/include/uapi/linux/tb371fc-fp.h
 +++ b/include/uapi/linux/tb371fc-fp.h
+@@ -2,8 +2,8 @@
+ /*
+  * Fingerprint reader of the Lenovo TB371FC: /dev/tb371fc-fp
+  *
+- * The device can be open once. open() powers the sensor and starts its
+- * secure-world program, the last close() stops both. poll() reports EPOLLIN
++ * The device can be open once. open() powers the sensor, the last close()
++ * switches it off. Its secure-world program stays loaded. poll() reports EPOLLIN
+  * when the sensor has raised its interrupt; read() returns the number of
+  * interrupts since the last read() as a __u32.
+  */
 @@ -15,6 +15,11 @@
  
  #define TB371FC_FP_MAX_MSG	4096
