@@ -46,7 +46,7 @@ On top of that:
 | [`boot/`](boot/) | Ramdisk contents: `init`, the late module list, and the [firmware manifest](boot/firmware.txt), which gives the source of every file. |
 | [`tools/`](tools/) | Build, ramdisk, image and porting tools. [`tools/migration/`](tools/migration/) keeps the one-shot generator of the first board DT from the 6.12 sources. The DT itself now lives in the series and is edited there. |
 | [`tools/tb-bootmenu/`](tools/tb-bootmenu/) | The boot menu in `recovery_a`. Developed here since 2026-12-25. |
-| [`docs/`](docs/) | [Speech recognition on GPU and NPU](docs/asr-gpu.md), the import log (each 6.12 change and what became of it), the migration plan, the NPU work, [debugging](docs/debugging.md) (USB kernel console, camera user space), [how to hunt a hard freeze](docs/hang-testing.md). [Which parts are still proprietary](docs/proprietary-parts.md), and what can be opened. Start with the [handoff](docs/handoff.md). |
+| [`docs/`](docs/) | [SELinux and the way back when a system does not start](docs/selinux.md), [Speech recognition on GPU and NPU](docs/asr-gpu.md), the import log (each 6.12 change and what became of it), the migration plan, the NPU work, [debugging](docs/debugging.md) (USB kernel console, camera user space), [how to hunt a hard freeze](docs/hang-testing.md). [Which parts are still proprietary](docs/proprietary-parts.md), and what can be opened. Start with the [handoff](docs/handoff.md). |
 
 ## Build
 

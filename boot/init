@@ -173,6 +173,18 @@ boot_options() {
 	[ -z "$1" ] || export SYSTEMD_PROC_CMDLINE="$(cat /proc/cmdline) $1"
 }
 
+# The end of a tree in RAM that the root borrows: read-only, or, with SELinux, on
+# systemd's list of files that get their labels once the policy is loaded. Without its
+# label no driver may be loaded from there, and a read-only tree cannot get one.
+seal() {
+	if grep -qE '^SELINUX=(enforcing|permissive)' /newroot/etc/selinux/config 2>/dev/null; then
+		mkdir -p /run/systemd/relabel-extra.d &&
+			echo "${1#/newroot}" >> /run/systemd/relabel-extra.d/tb371fc.relabel
+	else
+		mount -o remount,ro "$1"
+	fi
+}
+
 rootboot() {
 	mkdir -p /newroot
 	case "$1" in
@@ -193,7 +205,7 @@ rootboot() {
 	if ! awk -v p="$target" '$5==p { for(i=1;i<NF;i++) if($i=="-" && $(i+1)=="tmpfs") good=1 } END{exit !good}' /proc/self/mountinfo ||
 	   ! cp -a "/lib/modules/$REL/." "$target/" ||
 	   ! cmp "/lib/modules/$REL/modules.dep" "$target/modules.dep" ||
-	   ! mount -o remount,ro "$target"; then
+	   ! seal "$target"; then
 		say "TB371FC-R38 no signed module overlay"
 		umount "$target"; umount /newroot; return 1
 	fi
@@ -205,7 +217,7 @@ rootboot() {
 	fw="/newroot/usr/lib/firmware/updates/$REL"
 	if [ -d /lib/firmware ] && mkdir -p "$fw" 2>/dev/null &&
 	   mount -t tmpfs -o size=96m,mode=0755,nosuid,nodev,noexec tmpfs "$fw"; then
-		cp -a /lib/firmware/. "$fw/" && mount -o remount,ro "$fw" && say "TB371FC-R38B RAM FIRMWARE READY" ||
+		cp -a /lib/firmware/. "$fw/" && seal "$fw" && say "TB371FC-R38B RAM FIRMWARE READY" ||
 			{ umount "$fw"; say "TB371FC-R38B no firmware overlay"; }
 	fi
 	boot_options "$4"

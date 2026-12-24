@@ -1,0 +1,34 @@
+# SELinux, and the way back when a system does not start
+
+State: 2026-12-25. The kernel has SELinux from image `sel1` on. A root decides for itself: with `SELINUX=disabled` nothing changes.
+
+## Switch it on
+
+On a root that was set up without SELinux ([`settings/selinux/install.sh`](../settings/selinux/install.sh), as root, on the tablet):
+
+1. `install.sh label` writes the labels. It takes some minutes and works on an old kernel too.
+2. `install.sh on` sets *permissive* and installs the start counter. Restart.
+3. Use the tablet: sound, cameras, fingerprint, suspend, containers. *Permissive* refuses nothing, it only writes down what it would refuse. `install.sh check` lists that.
+4. `install.sh enforce` when the list is empty. It refuses if not.
+
+`install.sh -r` goes back to *permissive*.
+
+## When a system does not start
+
+In this order, the mildest first:
+
+| What | How | What it changes |
+|---|---|---|
+| Nothing, wait | Two starts in a row that did not get as far as the login screen for a minute: the third one is *permissive* by itself | only this start |
+| Relax SELinux by hand | On the card, in `tb371fc-linux/entries/fedora.conf`: `options enforcing=0`, or `options selinux=0` | every start while the line is there |
+| Kernel options for systemd | The same line, for example `options systemd.unit=multi-user.target` | the same |
+| Repair from outside | Card in another computer, or "Shell" in the boot menu and the USB console; edit `/etc/selinux/config` on the root | the root |
+| Another kernel image | Write the image before the last one to `recovery_a` from Android ([device testing](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/device-testing.md)) | kernel, modules, boot menu |
+
+A frozen kernel is a different case: the watchdog restarts the tablet after 30 s, and that counts as a start that failed.
+
+## How it works
+
+- **The kernel's command line is fixed,** because the boot menu runs on the same kernel as the system. So `options` of a root entry go to systemd through `SYSTEMD_PROC_CMDLINE`. libselinux does not read that. For `enforcing=0` and `selinux=0`, `boot/init` mounts a changed copy of `/etc/selinux/config` over the file. The copy is in RAM. It never switches SELinux on in a root that has it off.
+- **The counter** is `tb371fc-linux/boot-tries` on the card. `boot/init` adds one, `tb-boot-ok.timer` deletes the file one minute after the start if the display manager runs. A root without that timer is not counted.
+- **Modules and firmware in RAM.** The boot image lends them to the root as a tmpfs. The policy lets no program load a module from a file with a tmpfs label (looked up in Fedora's policy 45.34), so with *enforcing* no driver would load. `boot/init` therefore puts both trees on systemd's own list, `/run/systemd/relabel-extra.d`, and leaves them writable for that.
