@@ -27,12 +27,21 @@ From this it follows, but is not shown: the sensor's data bus belongs to the sec
 | `fingerpr` and `featenabler` still refused: -2, second value -1 | Not studied. They are not needed: `fingerpr` is for another sensor |
 | The tablet hung (RCU stall), and the hang watch restarted it into Android | The test's own fault. It made a secure call with `arm_smccc_smc()` directly. Such a call can return 1, "interrupted", and then has to be resumed; the test dropped it and made another one. **Always go through `qcom_scm`**, which resumes the call |
 
+## Driver
+
+Patches 0062 to 0064, `drivers/misc/tb371fc-fp.c`, interface in `include/uapi/linux/tb371fc-fp.h`.
+
+- **Opening `/dev/tb371fc-fp`** (root only, one user at a time) switches the supply on, starts `goodixfp` and releases the reset. Closing it stops all of that. So nothing runs and no memory is held while nobody waits for a finger.
+- **`poll()` and `read()`** report the sensor's interrupts, an ioctl resets the sensor, another passes one request to the program and returns its answer.
+- **Services that the program asks for are refused,** and the number of the first one is returned. So the program can store nothing, also not in RPMB. This changes only on purpose.
+- **Firmware:** `goodixfp.mdt` and `goodixfp.b00` to `.b07` from the directory `image` of the tablet's modem partition, in `/usr/lib/firmware/lenovo/tb371fc/`.
+- [`fingerprint/fp-open-test.py`](../fingerprint/fp-open-test.py) opens and closes the device and counts interrupts. It sends no request.
+
 ## Plan
 
-1. **Kernel driver** for supply, reset and interrupt.
-2. **Secure world channel:** loading works. Next: a driver that owns the program and passes requests to it, and the listener services.
-3. **Matching:** the program's own protocol is not known. The way that keeps the vendor files untouched is to run the stock service in a small Android container against our kernel interface, as the Android ROMs do. An open client would need the protocol, learned from inputs and outputs as for the NPU.
-4. **fprintd:** a backend, so that GNOME can enrol and log in.
+1. **Protocol of `goodixfp`.** It is not known. Everything that runs every day stays in the kernel driver and a small fprintd backend; there will be no Android container for that (the user's decision, 2026-12-24: too heavy). If the messages have to be learned from inputs and outputs, as for the NPU, the stock service runs once for that purpose only.
+2. **Listener services,** as far as the program needs them.
+3. **fprintd:** a backend, so that GNOME can enrol and log in.
 
 ## Open questions
 
