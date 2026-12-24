@@ -488,8 +488,8 @@ def add_parts(N, ch):
     a = ch.get('a') or min(up(N, 4) * 4, 256); return a, up(N, a)
 
 def add(l, shape, rngs, ch, values):
-    """Sum of two tensors. It takes them as lists of slots; the second starts a*m slots after the first"""
-    c = dict(ch); a, m = add_parts(slots(shape), c); e = c.get('e') or 2; R = up(a, e)
+    """Sum of two tensors. It takes them as lists of slots; the second starts gap slots after the first"""
+    c = dict(ch); a, m = add_parts(slots(shape), c); gap = c.get('gap') or a * m; e = c.get('e') or 2; R = up(a, e)
     nin = c.get('nin') or min(8, 512 // a); nout = c.get('nout') or min(8, 1000 // a); tag = nout * a // 4
     if 'out_range' not in l: raise Unsupported('add without a range of the result')
     outr = l['out_range']; sa, sb = scale(rngs[0]), scale(rngs[1])
@@ -500,10 +500,10 @@ def add(l, shape, rngs, ch, values):
     I += level(2, 0, 1, R, m, 1, 0, tag=tag, s1=1)
     I += level(3, 0, R, nout, up(m, nout), 1, 24, tot=R - 1, ctl=0x40000000 | nout - 1 << 24, s0=e, s1=1, p0=hl(0, a), p2=0x80)
     I += [(0x7a1, 0xffffff80, 0x10a0ff if e == 2 else 0x1000ff, 0x24000000), (0x7a1, 0xffffff80, 0x10ff, 0x25000000), (0xa1, 0xffffff00, 0xd0ff, 0x26000000), (0xa1, 0xffffff00, 0x14618ff, 0x27000008),
-          (0xe1, 0xffffff00, 0xc610ff, 0x27040008), (0x121, 0xfffffe80, {2: 0x3080ff, 4: 0x7080ff, 16: 0x1f080ff}[e], 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000),
+          (0xe1, 0xffffff00, 0xc610ff, 0x27040008), (0x121, 0xfffffe80, 2 * e - 1 << 20 | 0x80ff, 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000),
           (4, 0xfffffffa, 0x4003, 0x29000000), (0x161, 0xfffffe80, 0xff, 0x2a000000), (0x111, zero(outr) << 18 & NONE, 0x80000 | mul << 3, 0x2b000000), ((1 << 2 * e) - 1, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
-    bi = [0] * 30; bi[0] = 0x78; bi[2] = 0x88601; bi[7] = NONE; bi[15] = a * m; bi[16] = pair(a - 1); bi[17] = a; bi[18] = m - 1; bi[21] = pair(1); bi[29] = nin - 1
+    bi = [0] * 30; bi[0] = 0x78; bi[2] = 0x88601; bi[7] = NONE; bi[15] = gap; bi[16] = pair(a - 1); bi[17] = a; bi[18] = m - 1; bi[21] = pair(1); bi[29] = nin - 1
     if m > 1: bi[9] = bi[10] = a
     bb = load_const(0x38401, 4); bb[28] = tag * 128
     bo = [0] * 22; bo[0] = 0x58; bo[2] = 0x8609; bo[5] = NONE; bo[6] = bo[11] = a; bo[7] = a * m; bo[10] = bo[17] = pair(a - 1); bo[12] = m - 1; bo[18] = 0x20000000; bo[19] = nout - 1
@@ -533,14 +533,26 @@ def join(t, holder, offset, groups, ch, rng, steps):
     if not ch and t.at == 'inter' and not t.home and (rng is None or list(t.range) == list(rng)): t.home = (holder, offset, groups); return t
     x = copy_layer(t, {} if ch in (None, True) else ch, rng); u = Tensor(x.shape, x.range); u.size = tensor_bytes(x); u.home = (holder, offset, groups); steps.append((x, [t], u)); return u
 
+def joint_ranges(spec, T, choices):
+    """A convolution that writes directly into the tensor of a concat uses the range of that tensor"""
+    R = [t.range for t in T]; n = len(R); wide = {}; froms = [l.get('from', [n + i - 1 if i else 0]) for i, l in enumerate(spec['layers'])]
+    for i, (l, src) in enumerate(zip(spec['layers'], froms)):
+        r = [R[k] for k in src]; j = [min(a[0] for a in r), max(a[1] for a in r)]
+        R.append(j if l['op'] == 'concat' else l.get('out_range', [-4, 4]) if l['op'] in ('conv', 'dwconv', 'add') else r[0])
+        if l['op'] != 'concat': continue
+        copies = ((choices or [None] * 99)[i] or {}).get('copies') or [None] * len(src)
+        for k, c in zip(src, copies):
+            if not c and k >= n and spec['layers'][k - n]['op'] in ('conv', 'dwconv') and sum(f.count(k) for f in froms) == 1: wide[k] = j
+    return wide
+
 def network(spec, choices=None, values=None, order=None, inter=None):
     """order: order of the relocation records; inter: offsets of the intermediate tensors in their
     buffer (default: one after the other). Inputs of a layer: 'from', numbers of tensors: first the
     network inputs, then the results of the layers. add and concat first make copies of their inputs
-    where needed; choices of these: {'copies': [None or choices of the copy, ..], 'last': ..., ...}"""
+    where needed; choices of these: {'copies': [None or choices of the copy, ..], ...}"""
     if values is None: from htasample import values
     T = [Tensor(s, spec.get('in_ranges', {}).get(str(i), spec.get('in_range', [0, 1])), 'in%d' % i) for i, s in enumerate(spec['inputs'])]
-    n = len(T); steps = []                      # steps: (layer, tensors read, tensor written)
+    n = len(T); wide = joint_ranges(spec, T, choices); steps = []                      # steps: (layer, tensors read, tensor written)
     for i, l in enumerate(spec['layers']):
         if l['op'] not in OPS: raise Unsupported(l['op'])
         src = [T[k] for k in l.get('from', [len(T) - 1 if i else 0])]; c = (choices or [{}] * 99)[i] or {}
@@ -548,11 +560,11 @@ def network(spec, choices=None, values=None, order=None, inter=None):
             copies = c.get('copies') or [None] * len(src); c = {k: v for k, v in c.items() if k != 'copies'}; J = Tensor(src[0].shape, None); at = 0
             if l['op'] == 'add':
                 if len(src) != 2 or src[0].shape[:3] != src[1].shape[:3]: raise Unsupported('add of different shapes')
-                N = slots(copy_layer(src[0], copies[0]).shape if copies[0] or src[0].at != 'inter' else src[0].shape); a, m = add_parts(N, c)
+                N = slots(copy_layer(src[0], copies[0]).shape if copies[0] or src[0].at != 'inter' else src[0].shape); a, m = add_parts(N, c); gap = c.get('gap') or a * m
                 first = c.get('first', 0)       # the input that comes first in memory
-                got = [join(t, J, 0 if k == first else a * m * 32, 0, copies[k], None, steps) for k, t in enumerate(src)]
+                got = [join(t, J, 0 if k == first else gap * 32, 0, copies[k], None, steps) for k, t in enumerate(src)]
                 if any(slots(t.shape) != N or t.shape != got[0].shape for t in got): raise Unsupported('add: rows of different length')
-                J.size = 2 * a * m * 32; x = add(l, got[0].shape, [t.range for t in (src[::-1] if first else src)], c, values)
+                J.size = (gap + a * m) * 32; x = add(l, got[0].shape, [t.range for t in (src[::-1] if first else src)], c, values)
                 out = Tensor(x.shape, x.range); out.size = tensor_bytes(x); steps.append((x, [J], out)); T.append(out)
             else:
                 if l.get('axis', 3) != 3 or any(t.shape[2] % 32 for t in src[:-1]): raise Unsupported('concat with part of a depth group')
@@ -564,6 +576,7 @@ def network(spec, choices=None, values=None, order=None, inter=None):
                 if i == len(spec['layers']) - 1:        # the output is always written by one layer
                     x = copy_layer(J, c); out = Tensor(x.shape, x.range); steps.append((x, [J], out))
             continue
+        if n + i in wide: l = {**l, 'out_range': wide[n + i]}
         x = OPS[l['op']](l, src[0].shape, src[0].range, c, values); x = x if isinstance(x, list) else [x]
         for y in x:
             out = Tensor(y.shape, y.range); out.size = tensor_bytes(y); steps.append((y, src[:1], out)); src = [out]

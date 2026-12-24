@@ -56,7 +56,7 @@ def decisions(spec, net):
                 if n != 24: raise nf.Unsupported('other form of add')
                 a = b[1][17]
                 begin = [T[s] if q is None else spot(i, 5) for s, q, i in zip(src, copies, at)]; first = begin[1][1] < begin[0][1]
-                c.update(first=int(first), a=a, nin=b[1][29] + 1, nout=b[5][19] + 1, e=code_steps(net, k), at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
+                c.update(first=int(first), a=a, gap=b[1][15], nin=b[1][29] + 1, nout=b[5][19] + 1, e=code_steps(net, k), at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
             elif j == len(spec['layers']) - 1:
                 if layers[k][0] != 22: raise nf.Unsupported('concat that packs channels')
                 c.update(pooled(k, layers[k][1][5])); k += 1
