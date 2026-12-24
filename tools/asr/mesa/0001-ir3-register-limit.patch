@@ -1,0 +1,13 @@
+Compute shaders that hang the Adreno 650: halve the register limit at
+double thread size. Same change as Mesa MR 45517 (commit 29db4909, main,
+2026-10-23); not in 26.3.2, 26.3.3 or the 26.3 branch on 2026-12-24.
+
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -2776,5 +2776,5 @@
+     */
+    if (v->shader_options.real_wavesize == IR3_DOUBLE_ONLY) {
+       limit_pressure.full =
+-         MIN2(limit_pressure.full, v->compiler->reg_size_vec4 / 2 * 16);
++         MIN2(limit_pressure.full, v->compiler->reg_size_vec4 / 2 * 8);
+    }

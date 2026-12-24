@@ -1,0 +1,15 @@
+TU_NO_SUBGROUP_ARITHMETIC=1 hides subgroupAdd, which is a loop here; ggml
+then sums through shared memory. For measuring only, not for upstream.
+
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -993,6 +993,9 @@
+                                     VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT_KHR |
+                                     VK_SUBGROUP_FEATURE_CLUSTERED_BIT |
+                                     VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
++   /* subgroupAdd is a loop on a6xx; ggml sums through shared memory without it */
++   if (getenv("TU_NO_SUBGROUP_ARITHMETIC"))
++      p->subgroupSupportedOperations &= ~VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    if (pdevice->info->props.has_getfiberid) {
+       p->subgroupSupportedStages |= VK_SHADER_STAGE_ALL_GRAPHICS;
+       p->subgroupSupportedOperations |= VK_SUBGROUP_FEATURE_QUAD_BIT;

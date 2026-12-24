@@ -33,7 +33,9 @@ class Cohere:
         if not os.path.exists(CO): sys.exit('没装 Cohere，先运行 install.sh --cohere')
         free = next(int(l.split()[1]) for l in open('/proc/meminfo') if l.startswith('MemAvailable')) // 1024
         if free < 3100: sys.exit(f'可用内存只有 {free} MB，Cohere 要用 1.6 GB，至少留 1.5 GB 给系统')
+        os.environ['VK_DRIVER_FILES'] = '/dev/null'  # 不碰 GPU 驱动
         import transcribe_cpp as tc
+        tc.set_log_callback(lambda level, text: None)
         s.m = tc.Model(CO, backend='cpu'); s.s = s.m.session(n_threads=nt)
     def text(s, sr, a):
         if sr != SR: n = int(len(a) * SR / sr); a = np.interp(np.arange(n) * sr / SR, np.arange(len(a)), a).astype(np.float32)

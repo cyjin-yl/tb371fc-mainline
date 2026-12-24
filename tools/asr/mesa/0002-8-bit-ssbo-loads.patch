@@ -1,0 +1,30 @@
+Byte loads from storage buffers read garbage: this GPU has no 8-bit
+storage access. Load whole dwords and shift, as for uniform buffers.
+Own change, not sent upstream.
+
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -1211,6 +1211,12 @@
+    else if (bit_size >= 32)
+       bit_size = 32;
+ 
++   /* No 8-bit storage buffer access on this GPU: load whole aligned dwords
++    * and shift, as for UBOs.
++    */
++   if (intrin == nir_intrinsic_load_ssbo && bit_size == 8)
++      bit_size = 32;
++
+    if (intrin == nir_intrinsic_load_ubo)
+       bit_size = 32;
+ 
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3657,7 +3657,7 @@
+        */
+       nir_lower_mem_access_bit_sizes_options options = {
+          .callback = ir3_mem_access_size_align,
+-         .modes = nir_var_mem_push_const | nir_var_mem_ubo,
++         .modes = nir_var_mem_push_const | nir_var_mem_ubo | nir_var_mem_ssbo,
+       };
+ 
+       NIR_PASS(_, nir, nir_lower_mem_access_bit_sizes, &options);

@@ -47,3 +47,9 @@ SPDX-License-Identifier = "Apache-2.0"
 path = "userspace/libfprint-tb371fc/**"
 SPDX-FileCopyrightText = "2026 cyjin-yl, and the libfprint contributors for the lines in the patch"
 SPDX-License-Identifier = "LGPL-2.1-or-later"
+
+# Patches for Mesa, under its licence
+[[annotations]]
+path = "tools/asr/mesa/**"
+SPDX-FileCopyrightText = "2026 cyjin-yl, and the Mesa contributors"
+SPDX-License-Identifier = "MIT"

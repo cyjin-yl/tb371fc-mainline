@@ -9,6 +9,6 @@ D="$(cd "$(dirname "$0")" && pwd)"; . <(sed -n '/^# common-begin/,/^# common-end
 if [ $# -gt 0 ]; then M=("$1"); shift; else M=(stream offline sense); fi
 rc=0
 for m in "${M[@]}"; do
-  "${RUN[@]}" "$D/asr.py" bench "$m" "${THREADS:-$([ "$m" = cohere ] && echo 4 || echo 2)}" "$@" 2> >(grep -vE "resampler|_sample_rate|^cohere_v2|^load_backend|^$" >&2) || { echo "$m 失败" >&2; rc=1; }
+  "${RUN[@]}" "$D/asr.py" bench "$m" "${THREADS:-$([ "$m" = cohere ] && echo 4 || echo 2)}" "$@" 2> >(grep -vE "resampler|_sample_rate|^ggml_vulkan|^load_backend|^$" >&2) || { echo "$m 失败" >&2; rc=1; }
 done
 exit $rc
