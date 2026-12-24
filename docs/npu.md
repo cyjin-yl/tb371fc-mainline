@@ -11,7 +11,7 @@ Firmware stays on the device: it is read from the tablet's `modem`/`firmware_mnt
 |---|---|---|
 | NPU clock controller (`npucc`) | Written for 7.3.9; builds (arm64 gcc, `W=1`, `-Werror`); binding and sm8250 DTBs pass `dt_binding_check` / `CHECK_DTBS`. **Probes on the tablet (2026-12-23, 7.3.10, image `clean4`)**: loaded by hand, no hang, all clocks registered, and the GDSC shows as off. PLL rates read back as 600 (PLL0), 1500 (PLL1) and 300 MHz (Q6SS). Since then the GDSC and all clocks have been switched on too, see "State on the tablet". | [`patches/npu/`](../patches/npu/) 0001–0003 |
 | Firmware start (PAS 23) | **works** with the first bring-up driver; see "State on the tablet". It is part of the NPU driver, because the host must power the block and write the queue table before the firmware starts. | |
-| DRM accel driver: buffers, networks, jobs, recovery, power management | works on the tablet (2026-12-23). No real network has run | `npu/`, see "The driver" |
+| DRM accel driver: buffers, networks, jobs, recovery, power management | works on the tablet, also with networks of the open compiler (2026-12-24) | `npu/`, see "The driver" |
 
 Notes on `npucc` (details in the patch commit messages):
 - Per-clock `vdd_cx` voting is dropped. The controller sits on CX through `power-domains`/`required-opps`. CX levels per NPU power level belong in the consumer's OPP table.
@@ -107,7 +107,7 @@ Order of work:
 
 ## The driver
 
-An out-of-tree DRM accel driver in `npu/`, one module `qcom_npu.ko`. The interface is unstable until a network has run through it.
+An out-of-tree DRM accel driver in `npu/`, one module `qcom_npu.ko`. The interface is still unstable.
 
 | File | Content |
 |---|---|
@@ -178,7 +178,7 @@ Test plan for the tablet, in this order; look at `dmesg` and `state` after each 
 6. System suspend and resume, idle and with `boot` at 1. Needs the SD card fix (patch 0026) when the root is on the card.
 7. Last, because it can crash the firmware: `npu-test -L` loads an invalid network.
 
-Successful loads and runs were seen on 2026-12-23, see "Getting a compiled network". Not known: the meaning of the capability words, flags and status codes, and if networks survive a warm stop (the driver assumes that they do not).
+Successful loads and runs were seen on 2026-12-23, see "Getting a compiled network". Not known: the meaning of the capability words, of the load flags (see "The open compiler on the tablet") and of the status codes, and if networks survive a warm stop (the driver assumes that they do not).
 
 The overlay can be removed with the accel node or an exported dma-buf still open: the driver unmaps all buffers first. This was only tried in the simulation, so close them first on the tablet.
 
@@ -266,17 +266,45 @@ Limit: chosen addresses must be at 16 MiB or above. If the stock system places b
 |---|---|
 | Same file as the stock compiler? | 233 of 263 samples, byte for byte: conv 163, 1x1 3, depthwise 32, max pool 23, chains 12. In 45 of them only with a plan that is not our first choice. 22 are different and 8 are refused; most of these are forms that the format page does not cover. |
 | Shapes that are not covered? | refused with the reason |
-| Did it run on the NPU? | **Not yet.** The tablet was offline. The runner was only tried with a stand-in for the driver. |
+| Did it run on the NPU? | **Yes, 2026-12-24**: ten networks, every byte equal to the software reference. See the next section. |
 
 Run only networks that are equal to a sample. `npu/compiler/examples/on-device.sh` does this with ten networks, compares with software and stops at the first error; the steps are in the README of the compiler. The driver chooses all addresses. The runner writes those of the constants and of the tensors between layers into the network, and gives input and output as load patches.
 
-## The open compiler on the tablet: does not run yet
+## The open compiler on the tablet
 
-2026-12-24, image `pen1`. `on-device.sh dry` passes: all 10 networks compile to the checked bytes. On the NPU the firmware **loads** `maxpool-012` but **refuses to execute** it (`EREMOTEIO`: it answered with a status other than 0). `outrange-003`, a 3x3 convolution, fails the same way, so it is not one operation. No timeout, SMMU error or crash; recorded networks still ran right before it.
+**Works since 2026-12-24** (image `pen1` with a rebuilt `qcom_npu.ko`, normal parameters: `debug_map_at=0`, level 4). `on-device.sh` passes with all ten networks: five inputs each, 81,920 output bytes in total, **every byte equal** to the software reference, no kernel errors. `npuc` did not have to change.
 
-- Not caused by `debug_map_at`: the same with the module loaded normally.
-- The bytes equal the stock compiler's, so look first at what is outside of them: buffer addresses, patches, and the parameters of load and execute. Compare with the trace of a recording.
-- The status value is lost: it is printed with `dev_dbg`, and this kernel has no dynamic debug. Return or print it first.
+**Cause.** The driver sent load flags 0. The stock user space loads every network with flags 0x2c. With 0 the firmware loads the network and then refuses `EXECUTE_V2` with status 0x271e (10014). The replays worked because `npu-replay` sends the recorded flags.
+
+**Proof.** The same recorded stock network, only this field changed: 0x2c runs with 0 wrong bytes, 0 gives `EREMOTEIO`, 0x2c runs again. The same recording with other flags:
+
+| Load flags | Result |
+|---|---|
+| 0x2c, 0x28, 0x24, 0x0c, 0x20, 0x04 | 0 wrong bytes |
+| 0x08, 0 | load accepted, run refused; status 0x271e was read with 0x08 |
+
+So 0x04 or 0x20 is enough. What the bits mean is not known. The driver uses the stock value.
+
+**Fix** (`npu/npu_job.c`): the driver sends 0x2c itself. For user space the field stays "must be zero". A refused run now prints its status in `dmesg`, rate limited. This needs the new module: the one in image `pen1` still sends 0.
+
+Time of one run in ms, mean of 20 with the wait, two passes of the script:
+
+| Network | first pass | second pass |
+|---|---|---|
+| maxpool-012 | 0.255 | 0.622 |
+| kernel-001 | 0.180 | 0.220 |
+| outrange-003 | 0.584 | 0.335 |
+| dw-001 | 0.213 | 0.238 |
+| stride-001 | 0.754 | 0.556 |
+| dw-009 | 0.323 | 0.243 |
+| indepth-010 | 0.650 | 0.977 |
+| chain2-009 | 0.208 | 0.289 |
+| chain2-014 | 0.290 | 0.219 |
+| chain2-012 | 0.292 | 0.208 |
+
+These networks are small, so this is mostly the cost of a job, and it varies between passes.
+
+Also seen: the output of the NPU fits a reference that rounds in both steps (`>> e1` and `>> e2`). The other three kinds of rounding give wrong bytes in every network with a convolution.
 
 ## One interface for Linux and Android
 

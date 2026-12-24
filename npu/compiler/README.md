@@ -2,7 +2,7 @@
 
 Turns a small chain of 8 bit layers into a network for the NPU firmware: the network file, the constants and the list of addresses to patch. It can also run the network through our driver (`/dev/accel/accel0`), and compute the same graph in software.
 
-State: the files are equal to those of the stock compiler for 233 of 263 samples, see "Results". **No network of this compiler has run on the NPU yet.** `examples/on-device.sh` is ready for that.
+State: the files are equal to those of the stock compiler for 233 of 263 samples, see "Results". Ten of these networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference. It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
 
 ## Provenance: clean room
 
@@ -90,9 +90,9 @@ cargo run --release --example compare OUT/*
 - **Few 1x1 samples.** Only 3 are equal alone, and more as a part of chains.
 - These samples were also used to find the format, and mistakes of this program were fixed with their help. So this is no test with new samples.
 
-Checked with a stand-in for the driver, a library that takes the place of `ioctl` and is not in the repository: all fields of `LOAD` and `SUBMIT`, every address word, and the conversion between NHWC and the order of the NPU. It answered with results of the software reference. So this says nothing about the NPU.
+Checked with a stand-in for the driver, a library that takes the place of `ioctl` and is not in the repository: all fields of `LOAD` and `SUBMIT`, every address word, and the conversion between NHWC and the order of the NPU. It answered with results of the software reference. The runs on the tablet came later.
 
-Unknown: how the NPU rounds. `npuc check` compares with four kinds of rounding and prints all. It fails if a byte differs by more than 1 from the best one.
+The NPU rounds in both steps: this fits every byte of the ten networks, and it is the default of the reference. `npuc check` compares with four kinds of rounding and prints all. It fails if a byte differs by more than 1 from the best one.
 
 ## On the tablet
 
