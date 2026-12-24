@@ -13,6 +13,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/sizes.h>
 
 static char *app = "goodixfp";
 module_param(app, charp, 0444);
@@ -24,6 +25,23 @@ MODULE_PARM_DESC(keep, "leave the app loaded");
 
 #define MAX_SEGMENTS	32
 #define MAX_REFUSALS	16
+
+/* Which apps has the boot loader left in the secure world? */
+static void show_loaded(struct device *dev)
+{
+	static const char * const names[] = {
+		"keymaster64", "keymaster", "cmnlib64", "cmnlib", "featenabler", "uefi_sec",
+		"tz_hdcp", "fingerpr64",
+	};
+	unsigned int i;
+	u32 id;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		ret = qcom_scm_qseecom_app_get_id(names[i], &id);
+		dev_info(dev, "lookup %s: %d, id %u\n", names[i], ret, ret ? 0 : id);
+	}
+}
 
 /* Refuse every service that the secure world asks for until the call ends */
 static int finish(struct device *dev, const char *what, struct qcom_scm_qseecom_resp *res)
@@ -79,7 +97,11 @@ static int load(struct device *dev, u32 *app_id)
 	for (i = 0; i <= n; i++)
 		size += fw[i]->size;
 
-	config.initial_size = PAGE_ALIGN(size);
+	/*
+	 * The secure world wants to reach beyond the end of the image. If the
+	 * memory shared with it ends there, it refuses with code -47.
+	 */
+	config.initial_size = ALIGN(size, SZ_2M) + SZ_2M;
 	pool = qcom_tzmem_pool_new(&config);
 	if (IS_ERR(pool)) {
 		ret = PTR_ERR(pool);
@@ -100,8 +122,11 @@ static int load(struct device *dev, u32 *app_id)
 		 fw[0]->data[EI_CLASS] == ELFCLASS64 ? 64 : 32, n, size);
 
 	ret = qcom_scm_qseecom_app_start(qcom_tzmem_to_phys(image), fw[0]->size, size, &res);
-	if (!ret)
+	if (ret) {
+		dev_info(dev, "start: %d, code %lld\n", ret, (s64)res.result);
+	} else {
 		ret = finish(dev, "start", &res);
+	}
 	if (!ret)
 		*app_id = res.data;
 
@@ -120,6 +145,7 @@ static int run(struct device *dev)
 	u32 app_id, id;
 	int ret;
 
+	show_loaded(dev);
 	ret = qcom_scm_qseecom_app_get_id(app, &app_id);
 	dev_info(dev, "%s: %s\n", app, ret ? "not loaded yet" : "already loaded, left alone");
 	if (ret != -ENOENT)

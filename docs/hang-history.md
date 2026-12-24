@@ -299,3 +299,7 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - Mutter's `PanelOrientationManaged` is false with the keyboard cover attached, so the picture will probably not turn then (Mutter turns it in touch mode only). Next: the user closes and opens the cover (screen off and on), and turns the tablet without the keyboard.
 - **14:52 (12-24) Image `mode1`** (sha256 `8bb501cb…09483d`): `quiet1` plus patch 0060, a tablet-mode switch for the keyboard cover ([sensors.md](sensors.md#rotation)). Flashed from Fedora. Rollback: `recovery_a-before-tb371fc-mode1.img` in `~/tb-update` (that is `quiet1`).
   - Next, with the user: take the cover off, turn the tablet, put it back. Boot once with the cover off.
+- **15:12 (12-24) Image `qsee1`** (sha256 `4f04fb62…d69db6`): `mode1` plus patch 0061. Flashed from Fedora; no failed units, taint 0. Rollback: `recovery_a-before-tb371fc-qsee1.img` (that is `mode1`).
+  - **15:19 Hang, caused by a test module**, not by the image: it dropped an interrupted secure-world call ([fingerprint.md](fingerprint.md#what-went-wrong-on-the-way)). The hang watch restarted the tablet, which came up in Android; `tb-boot-next.sh fedora` from Android brought it back at 15:24.
+  - 15:27 The fingerprint reader's secure program loads and unloads.
+  - The login keyring is open again after a login with the password.
