@@ -35,7 +35,7 @@ Patches 0062 to 0064, `drivers/misc/tb371fc-fp.c`, interface in `include/uapi/li
 
 - **Opening `/dev/tb371fc-fp`** (root only, one user at a time) switches the supply on, starts `goodixfp` and releases the reset. Closing it stops all of that. So nothing runs and no memory is held while nobody waits for a finger.
 - **`poll()` and `read()`** report the sensor's interrupts, an ioctl resets the sensor, another passes one request to the program and returns its answer.
-- **Services that the program asks for are refused,** and the number of the first one is returned. So the program can store nothing, also not in RPMB. This changes only on purpose.
+- **Services that the program asks for:** since patch 0076 user space can answer the two file services, 10 and 0x7000. The driver passes the question on and continues the request with the answer. All others are refused, and the number of the first one is returned. **RPMB (0x2000) is never offered.**
 - **Firmware:** `goodixfp.mdt` and `goodixfp.b00` to `.b07` from the directory `image` of the tablet's modem partition, in `/usr/lib/firmware/lenovo/tb371fc/`.
 - [`fingerprint/fp-open-test.py`](../fingerprint/fp-open-test.py) opens and closes the device and counts interrupts. It sends no request.
 
@@ -43,7 +43,7 @@ Patches 0062 to 0064, `drivers/misc/tb371fc-fp.c`, interface in `include/uapi/li
 
 Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`fingerprint/trace/`](../fingerprint/trace/): the library runs in a sandbox on Fedora, without Android, and our own `libQSEEComAPI.so`, `libion.so` and preloaded shim stand between it and the device. Without the real program (`go.sh`) the tools answer everything with zeros. With it (`real.py COMMANDS ...`) only the listed commands get through.
 
-**The sensor answers** (image `audit2`): it is found, its factory data is read over the secure world's own bus, its interrupts are processed, and the requests to authenticate and to enrol are accepted. The program asked Linux for no service so far.
+**The sensor answers** (image `audit2`): it is found, its factory data is read over the secure world's own bus, its interrupts are processed, and the requests to authenticate and to enrol are accepted.
 
 - **Request:** 128 bytes. Words 0 and 1: physical address of the shared buffer (the driver fills it in). Word 2: a counter from 1. Word 3: 1, for command 109 2, for 1101 3. Word 4: a time. Word 8: the command. Word 9: length of its data. **Answer:** 64 bytes, zero so far. The results are in the shared buffer, 1,597,440 bytes; the data of a command starts there at byte 0.
 - **The meaning in this table is our reading** of when the library sends the command:
@@ -66,19 +66,32 @@ Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`f
 - **Kernel interface of the vendor's driver** (GPL, `gf_spi.c`): 0x6702 reset, 0x6703 and 0x6704 interrupt on and off, 0x40046705 and 0x6706 SPI clock on and off. Interrupts arrive as netlink messages with a first byte of 1. Our driver needs no clock call: the program works without it.
 - **`NOTIFY 1` with 1001 is not an error.** Type 1 is "acquired", and 1001 comes also when every answer is faked as success. We take it for "waiting for the finger".
 
+## Enrolment
+
+**The sensor captured a whole finger on Fedora** (2026-12-24, image `audit2`): 20 samples, without a signed token. On the last one the program answered 1035, `GF_ERROR_WRITE_SECURE_OBJECT_FAILED`: it wants to keep the template in a file, and there was no file service.
+
+The secure world does not even ask for a service that nobody has registered, so the driver reported none. With the services registered it asks:
+
+| Service | Question | Meaning (our reading) |
+|---|---|---|
+| 10 | word 0: 0x202, path in 256 bytes at 4 | is there such a file |
+| 10 | word 0: 0, path, word 0x104: 0x242 | open; the number is Linux's O_RDWR, O_CREAT and O_TRUNC |
+| 0x7000 | word 0: 1, path, length at 0x108, contents from 0x110 | write a whole file |
+
+The files are `/data/vendor_de/0/fpdata/*.so`: factory data, calibration, templates. The contents are 0x34 bytes longer than a length in their first word and look random, so we take them for sealed by the program. The layout of the answers is not known yet.
+
 ## Can a test touch the fingerprints enrolled in Android?
 
-No, as far as we can see. The stock library keeps its files below `/data`, which is encrypted and not mounted here, and in the sandbox `/data` is an empty memory file system. The program itself can store something only through a service in Linux, files as well as RPMB, and the kernel driver refuses all of them and reports the first one. So what is enrolled in a test exists only until the device is closed.
+No, as far as we can see. The stock library keeps its files below `/data`, which is encrypted and not mounted here, and in the sandbox `/data` is an empty memory file system. The program itself can store something only through a service in Linux. The driver never offers RPMB, and the files of the other services go to a directory of our own.
 
 ## Plan
 
-1. **Enrolment with a finger,** and what the program does about the token that nobody has signed.
-2. **Services,** if the program needs them to keep templates. RPMB stays refused.
+1. **Answers of the file services,** so that calibration and templates stay. RPMB stays refused.
+2. **Enrol again and recognise the finger.**
 3. **fprintd:** a small backend, so that GNOME can enrol and log in. No Android container (the user's decision, 2026-12-24: too heavy). Open: whether it speaks this protocol itself or keeps calling the stock library.
 
 ## Open questions
 
-- Whether `goodixfp` enrols without a signed authentication token. In Android the token comes from the lock screen's PIN; Linux has nothing that signs one.
 - Unlocking the login keyring needs the password, so after a fingerprint login the keyring stays locked until the password is typed once.
 
 `goodixfp` and the vendor libraries stay on the tablet and are never committed.
