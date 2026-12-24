@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 15:05:01 +0000
+Subject: [PATCH] Input: nt36523: use the standard touchscreen properties
+
+The controller counts in portrait. On a landscape panel every user of the
+input devices had to turn the coordinates: a udev rule with a calibration
+matrix for libinput, and the boot menu with the same numbers. Handle
+touchscreen-swapped-x-y and touchscreen-inverted-x/y in the driver, for
+fingers and the pen. They are read from the parent device, so set it.
+
+The tilt of the pen turns too; libinput's matrix never did that. Give it
+a resolution, without which libinput needs an entry in hwdb.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 28 ++++++++++++++++++---
+ drivers/input/touchscreen/nt36523/nt36xxx.h |  3 +++
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 69b2ffe86..ef39822ec 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1186,6 +1186,17 @@ static int nvt_dump_fw_history(void)
+ 	return ret;
+ }
+ 
++/* The tilt is measured along the axes of the position, so it turns with them. */
++static void nvt_pen_turn_tilt(const struct touchscreen_properties *prop, s8 *x, s8 *y)
++{
++	if (prop->invert_x)
++		*x = -*x;
++	if (prop->invert_y)
++		*y = -*y;
++	if (prop->swap_x_y)
++		swap(*x, *y);
++}
++
+ #define POINT_DATA_LEN 108
+ #define LEGACY_POINT_DATA_LEN 65
+ 
+@@ -1409,8 +1420,7 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 			input_report_key(ts->input_dev, BTN_TOUCH, 1);
+ #endif /* MT_PROTOCOL_B */
+ 
+-			input_report_abs(ts->input_dev, ABS_MT_POSITION_X, input_x);
+-			input_report_abs(ts->input_dev, ABS_MT_POSITION_Y, input_y);
++			touchscreen_report_pos(ts->input_dev, &ts->prop, input_x, input_y, true);
+ 			input_report_abs(ts->input_dev, ABS_MT_TOUCH_MAJOR, input_w);
+ 			input_report_abs(ts->input_dev, ABS_MT_PRESSURE, input_p);
+ 
+@@ -1492,8 +1502,11 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ //				printk("x=%d,y=%d,p=%d,tx=%d,ty=%d,d=%d,b1=%d,b2=%d,bat=%d\n", pen_x, pen_y, pen_pressure,
+ //						pen_tilt_x, pen_tilt_y, pen_distance, pen_btn1, pen_btn2, pen_battery);
+ 
+-				input_report_abs(ts->pen_input_dev, ABS_X, pen_x);
+-				input_report_abs(ts->pen_input_dev, ABS_Y, pen_y);
++				/* Beyond the maximum an inverted axis would wrap around. */
++				touchscreen_report_pos(ts->pen_input_dev, &ts->pen_prop,
++						       min(pen_x, ts->pen_prop.max_x),
++						       min(pen_y, ts->pen_prop.max_y), false);
++				nvt_pen_turn_tilt(&ts->pen_prop, &pen_tilt_x, &pen_tilt_y);
+ 				input_report_abs(ts->pen_input_dev, ABS_PRESSURE, pen_pressure);
+ 				input_report_key(ts->pen_input_dev, BTN_TOUCH, !!pen_pressure);
+ 				input_report_abs(ts->pen_input_dev, ABS_TILT_X, pen_tilt_x);
+@@ -1861,6 +1874,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 		ret = -ENOMEM;
+ 		goto err_input_dev_alloc_failed;
+ 	}
++	ts->input_dev->dev.parent = &client->dev;
+ 
+ 	ts->max_touch_num = TOUCH_MAX_FINGER_NUM;
+ 
+@@ -1906,6 +1920,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 			     ts->abs_y_max * ts->super_resolution, 0, 0);
+ 	nvt_set_abs_resolution(ts->input_dev, ABS_MT_POSITION_X,
+ 			       ABS_MT_POSITION_Y);
++	touchscreen_parse_properties(ts->input_dev, true, &ts->prop);
+ #if MT_PROTOCOL_B
+ 	// no need to set ABS_MT_TRACKING_ID, input_mt_init_slots() already set it
+ #else
+@@ -1939,6 +1954,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 			ret = -ENOMEM;
+ 			goto err_pen_input_dev_alloc_failed;
+ 		}
++		ts->pen_input_dev->dev.parent = &client->dev;
+ 
+ 		//---set pen input device info.---
+ 		ts->pen_input_dev->evbit[0] = BIT_MASK(EV_SYN) | BIT_MASK(EV_KEY) | BIT_MASK(EV_ABS);
+@@ -1968,11 +1984,15 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 		input_set_abs_params(ts->pen_input_dev, ABS_X, 0, x_max, 0, 0);
+ 		input_set_abs_params(ts->pen_input_dev, ABS_Y, 0, y_max , 0, 0);
+ 		nvt_set_abs_resolution(ts->pen_input_dev, ABS_X, ABS_Y);
++		touchscreen_parse_properties(ts->pen_input_dev, false, &ts->pen_prop);
+ 
+ 		input_set_abs_params(ts->pen_input_dev, ABS_PRESSURE, 0, PEN_PRESSURE_MAX, 0, 0);
+ 		input_set_abs_params(ts->pen_input_dev, ABS_DISTANCE, 0, PEN_DISTANCE_MAX, 0, 0);
+ 		input_set_abs_params(ts->pen_input_dev, ABS_TILT_X, PEN_TILT_MIN, PEN_TILT_MAX, 0, 0);
+ 		input_set_abs_params(ts->pen_input_dev, ABS_TILT_Y, PEN_TILT_MIN, PEN_TILT_MAX, 0, 0);
++		/* Degrees; the resolution of an angle is in units per radian. */
++		input_abs_set_res(ts->pen_input_dev, ABS_TILT_X, 57);
++		input_abs_set_res(ts->pen_input_dev, ABS_TILT_Y, 57);
+ 
+ 		sprintf(ts->pen_phys, "input/pen");
+ 		ts->pen_input_dev->name = NVT_PEN_NAME;
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.h b/drivers/input/touchscreen/nt36523/nt36xxx.h
+index c8f044d5c..c6133c16c 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -23,6 +23,7 @@
+ #include <drm/drm_panel.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/input.h>
++#include <linux/input/touchscreen.h>
+ #include <linux/of.h>
+ #include <linux/power_supply.h>
+ #include <linux/spi/spi.h>
+@@ -166,6 +167,8 @@ struct nvt_ts_data {
+ 	u32 super_resolution;
+ 	u32 width_mm;
+ 	u32 height_mm;
++	struct touchscreen_properties prop;
++	struct touchscreen_properties pen_prop;
+ 	uint8_t x_gang_num;
+ 	uint8_t y_gang_num;
+ 	struct input_dev *pen_input_dev;
