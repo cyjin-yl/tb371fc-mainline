@@ -363,13 +363,14 @@ fn main() {
                     note += &format!(", other order of records {order:?}");
                     reordered += 1;
                 }
+                // The numbers of the tensors are not in the file, so they do not count here.
+                let exact = note.is_empty();
                 if numbers_differ(&c, &s) {
                     note += ", other numbers of the tensors";
                     numbered += 1;
                 }
                 let choice = if same { "too" } else { "differs" };
                 println!("{name}: equal, own choice {choice}{note}");
-                let exact = note.is_empty();
                 strict += u32::from(exact);
                 std::fs::write(
                     dir.join("checked.txt"),

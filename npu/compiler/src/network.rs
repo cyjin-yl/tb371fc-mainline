@@ -453,9 +453,10 @@ pub(crate) fn at_step(l: &Lowered, i: usize, e: Error) -> Error {
 /// Compile with given choices.
 pub fn compile_with(l: &Lowered, plans: &[LayerPlan]) -> Result<Compiled> {
     use Buffer::{Constants, Intermediate, Output};
-    // The order has no known meaning; this is the one of the stock compiler.
-    let order = match plans {
-        [p] if p.schedule != Schedule::Few => [Output, Constants, Intermediate],
+    // The order has no known meaning; this is the one that the stock compiler uses most: for one
+    // layer of the graph, and for several.
+    let order = match l.steps.last() {
+        Some(s) if s.layer == 0 => [Output, Intermediate, Constants],
         _ => [Intermediate, Constants, Output],
     };
     compile_order(l, plans, order, None)
