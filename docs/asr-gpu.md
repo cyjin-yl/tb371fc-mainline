@@ -6,15 +6,15 @@ Measured 2026-12-24/25 on the tablet (image `std1`, Fedora 45, Mesa 26.3.2, `tra
 
 ## Why the GPU hung
 
-The first run with Fedora's Mesa hung the GPU (one hangcheck; the desktop recovered). It was not a long job that needs a longer time limit, and neither the kernel nor ggml is at fault. Mesa's shader compiler has three bugs that matter here:
+The first run with Fedora's Mesa hung the GPU (one hangcheck; the desktop recovered). It was not a long job that needs a longer time limit, and neither the kernel nor ggml is at fault. Three things go wrong, two of them in Mesa's shader compiler:
 
 | Problem | Effect | Fix |
 |---|---|---|
 | Register limit twice too high at double thread size | GPU hang (as Mesa issues 15881 and 16214) | [0001](../tools/asr/mesa/0001-ir3-register-limit.patch); merged upstream as MR 45517, not in 26.3 |
 | Integer dot product reads its accumulator wrongly | garbage | Mesa issue 17155, open. `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` avoids it at no cost in speed; the runs below used the workaround patch from that issue |
-| Byte loads from storage buffers, which the GPU cannot do | wrong token embeddings | [0002](../tools/asr/mesa/0002-8-bit-ssbo-loads.patch), ours |
+| Byte loads from storage buffers, which the GPU cannot do. **Not a Mesa bug:** the driver does not offer `storageBuffer8BitAccess`, ggml's shaders use it anyway | wrong token embeddings | [0002](../tools/asr/mesa/0002-8-bit-ssbo-loads.patch), ours, for tests only; the fix belongs in ggml |
 
-Since the first fix: about 16 runs, no new fault, GNOME Shell kept running. The patched driver was used only through `VK_DRIVER_FILES`; the system's Mesa is unchanged. The proper way is MR 45517 in Mesa 26.3 or Fedora, then the other two upstream.
+Since the first fix: about 16 runs, no new fault, GNOME Shell kept running. The patched driver was used only through `VK_DRIVER_FILES`; the system's Mesa is unchanged. The proper way is MR 45517 in Mesa 26.3 or Fedora. What to send where: [mesa-upstream.md](mesa-upstream.md).
 
 ## Speed on the tablet
 

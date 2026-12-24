@@ -1,6 +1,7 @@
 Byte loads from storage buffers read garbage: this GPU has no 8-bit
 storage access. Load whole dwords and shift, as for uniform buffers.
-Own change, not sent upstream.
+Own change for our tests only. Not for Mesa: Turnip says on this GPU that it has no
+storageBuffer8BitAccess, and ggml's shaders use it all the same. See docs/mesa-upstream.md.
 
 --- a/src/freedreno/ir3/ir3_nir.c
 +++ b/src/freedreno/ir3/ir3_nir.c

@@ -1,0 +1,38 @@
+sensor: use the error before giving it away
+
+g_task_return_error() takes the error over and may free it. The debug
+message after it read freed memory. iio-sensor-proxy crashed there when
+the sensor DSP went away while a sensor was being opened, at resume for
+example:
+
+  __GI_strlen
+  g_log
+  sensor_open_ready (libssc.so.2)
+
+For libssc 0.4.4. Not sent upstream yet; not built into a package here,
+because the DSP should not go away any more (kernel patch 0083).
+
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -106,9 +106,9 @@
+ 	GError *error = NULL;
+ 
+ 	if (!ssc_client_send_finish (self, result, &error)) {
++		g_debug ("Sensor disable request failed: %s", error->message);
+ 		g_task_return_error (task, error);
+ 		g_clear_object (&task);
+-		g_debug ("Sensor disable request failed: %s", error->message);
+ 		return;
+ 	}
+ 
+@@ -168,9 +168,9 @@
+ 	GError *error = NULL;
+ 
+ 	if (!ssc_client_send_finish (self, result, &error)) {
++		g_debug ("Sensor enable request failed: %s", error->message);
+ 		g_task_return_error (task, error);
+ 		g_clear_object (&task);
+-		g_debug ("Sensor enable request failed: %s", error->message);
+ 		return;
+ 	}
+ 
