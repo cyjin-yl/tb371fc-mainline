@@ -6,7 +6,8 @@ H = os.environ['ASR_HOME']; SR = 16000
 XS = H + '/models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05/'
 XO = H + '/models/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03/'
 SV = H + '/models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/'
-NAME = {'stream': 'X-ASR 流式 480ms', 'offline': 'X-ASR 离线', 'sense': 'SenseVoice-Small'}
+CO = H + '/models/cohere-transcribe-2.0-Q4_K_M.gguf'
+NAME = {'stream': 'X-ASR 流式 480ms', 'offline': 'X-ASR 离线', 'sense': 'SenseVoice-Small', 'cohere': 'Cohere Transcribe 2.0'}
 # 参考文本来自样例音频自带的 transcript.txt
 REF = {
  'fast1.wav': '蹦出来之后，左手、右手接一个慢动作，右边再直接拉到这上面之后，直接拉到这个轮胎上，上边再接过去之后，然后上边再直接拉到这个位置了之后，右边再直接这个位置接倒过去的之后，再倒一下，然后右边再直接抓住这个上边了之后，直接从这边上边过去了之后，直接抓住这个树杈，然后这个位置直接倒到这个树杈',
@@ -23,7 +24,20 @@ def load(kind, nt):
         return O.from_transducer(tokens=XO+'tokens.txt', encoder=XO+'encoder-epoch-99-avg-1.int8.onnx', decoder=XO+'decoder-epoch-99-avg-1.onnx', joiner=XO+'joiner-epoch-99-avg-1.int8.onnx', num_threads=nt)
     if kind == 'sense':
         return O.from_sense_voice(model=SV+'model.int8.onnx', tokens=SV+'tokens.txt', num_threads=nt, use_itn=True)
-    sys.exit('模型只能是 stream | offline | sense')
+    if kind == 'cohere': return Cohere(nt)
+    sys.exit('模型只能是 stream | offline | sense | cohere')
+
+class Cohere:
+    """只能整句转写。固定用 CPU：GPU 要改过的 Mesa，还会卡桌面，见 docs/asr-gpu.md"""
+    def __init__(s, nt):
+        if not os.path.exists(CO): sys.exit('没装 Cohere，先运行 install.sh --cohere')
+        free = next(int(l.split()[1]) for l in open('/proc/meminfo') if l.startswith('MemAvailable')) // 1024
+        if free < 3100: sys.exit(f'可用内存只有 {free} MB，Cohere 要用 1.6 GB，至少留 1.5 GB 给系统')
+        import transcribe_cpp as tc
+        s.m = tc.Model(CO, backend='cpu'); s.s = s.m.session(n_threads=nt)
+    def text(s, sr, a):
+        if sr != SR: n = int(len(a) * SR / sr); a = np.interp(np.arange(n) * sr / SR, np.arange(len(a)), a).astype(np.float32)
+        return s.s.run(a, timestamps='none').text.strip()
 
 def read(p):
     with wave.open(p) as w:
@@ -66,6 +80,7 @@ def bench(kind, nt, files):
                 x, end = L.feed(sr, a[i:i + sr//10])
                 if end: out.append(x)
             x = clean(' '.join(out + [L.finish()[0]]))
+        elif kind == 'cohere': x = r.text(sr, a)
         else:
             s = r.create_stream(); s.accept_waveform(sr, a); r.decode_stream(s); x = clean(s.result.text)
         e, dur, n = time.monotonic() - t, len(a) / sr, os.path.basename(f); T += e; A += dur; c = ''
@@ -75,7 +90,21 @@ def bench(kind, nt, files):
     print(f'--- {NAME[kind]}: 总 RTF {T/A:.3f}（小于 1 即快于实时）  内存峰值 {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024:.0f} MB' + (f'  错误 {E}/{N}' if N else ''))
 
 def listen(nt, args):
+    co = None
+    if args[0] == '--cohere':  # 每说完一句，再用 Cohere 重写一遍；忙不过来就跳过这句
+        args = args[1:]; co = load('cohere', 3); jobs = queue.Queue(2); seg = []; n2 = 0
+        def second():
+            while (j := jobs.get()) is not None:
+                try: print('\r\033[K' * tty + f'  [{j[0]}] ' + co.text(*j[1:]), flush=True)
+                except Exception as e: print(f'  [{j[0]}] Cohere 出错: {e}', file=sys.stderr)
+        worker = threading.Thread(target=second, daemon=True)
     L = Live(load('stream', nt)); q = queue.Queue(); tty = sys.stdout.isatty(); p = None
+    if co: worker.start()
+    def again(sr):  # 刚说完的一句交给第二遍
+        nonlocal n2
+        n2 += 1
+        try: jobs.put_nowait((n2, sr, np.concatenate(seg)))
+        except queue.Full: print(f'  [{n2}] 跳过', file=sys.stderr)
     if args[0] == '--':
         p = subprocess.Popen(args[1:], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
         def pump():
@@ -90,14 +119,16 @@ def listen(nt, args):
                 time.sleep(max(0, t + (i + n) / sr - time.monotonic())); q.put(a[i:i+n])
             q.put(None)
     def width(c): return 2 if unicodedata.east_asian_width(c) in 'WF' else 1
+    def mark(): return f'[{n2 + 1}] ' if co else ''
     def show(t, end):
         if not tty:
-            if end and t: print(t, flush=True)
+            if end and t: print(mark() + t, flush=True)
             return
         if not end:  # 只留放得下一行的末尾
             room, k = shutil.get_terminal_size().columns - 1, len(t)
             while k and (room := room - width(t[k-1])) >= 0: k -= 1
             t = t[k:]
+        if end and t: t = mark() + t
         if t or not end: print('\r\033[K' + t, end='\n' if end else '', flush=True)
     print('在听…… Ctrl-C 停止' if p else '模拟播放……', file=sys.stderr)
     threading.Thread(target=pump, daemon=True).start(); warned = False; last = None; heard = False
@@ -106,8 +137,15 @@ def listen(nt, args):
             heard = True
             if q.qsize() > 30 and not warned: warned = True; print('\n（处理跟不上，字幕会落后）', file=sys.stderr)
             now = L.feed(sr, x)
+            if co: seg.append(x)
             if now != last: show(*now); last = now
-        show(L.finish()[0], True)
+            if co and now[1]:
+                if now[0]: again(sr)
+                seg.clear()
+        t = L.finish()[0]; show(t, True)
+        if co:
+            if t: again(sr)
+            jobs.put(None); worker.join()
         if p and (p.wait() or not heard): sys.exit(f'录音程序退出（代码 {p.returncode}），请检查麦克风')
     except KeyboardInterrupt:
         signal.signal(signal.SIGINT, signal.SIG_IGN); show(L.finish()[0], True)

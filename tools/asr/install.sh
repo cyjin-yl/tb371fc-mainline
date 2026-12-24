@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: AGPL-3.0-only
 # 安装语音识别到 ~/asr。普通用户运行，不需要 root，可重复运行（断点续传）。
-# 用法: ./install.sh [-y] [--no-sensevoice]
+# 用法: ./install.sh [-y] [--no-sensevoice] [--cohere]
+# Hugging Face 连不上时: HF_MIRROR=https://hf-mirror.com ./install.sh（所有文件都校验 SHA-256）
 set -euo pipefail
 DEST="$HOME/asr"; HERE="$(cd "$(dirname "$0")" && pwd)"
-YES=0; SENSE=1
+YES=0; SENSE=1; COHERE=0
 for a in "$@"; do case "$a" in
-  -y) YES=1;; --no-sensevoice) SENSE=0;;
-  *) echo "用法: $0 [-y] [--no-sensevoice]"; exit 2;; esac; done
+  -y) YES=1;; --no-sensevoice) SENSE=0;; --cohere) COHERE=1;;
+  *) echo "用法: $0 [-y] [--no-sensevoice] [--cohere]"; exit 2;; esac; done
 die(){ echo "错误: $*" >&2; exit 1; }
 [ "$(id -u)" != 0 ] || [ "${ASR_TEST_ROOT:-}" = 1 ] || die "请用普通用户运行，不要用 root / sudo"
 for c in curl sha256sum python3 df stat; do command -v $c >/dev/null || die "缺少命令 $c"; done
@@ -15,7 +16,8 @@ ARCH="$(uname -m)"
 case "$ARCH" in aarch64|x86_64) ;; *) die "不支持的架构 $ARCH";; esac
 
 R=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
-Q=https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/68818b2313fe77bd06f6a7c5068ff3ef59d02b8a/test_wavs
+HF="${HF_MIRROR:-https://huggingface.co}"; HF="${HF%/}"
+Q=$HF/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/68818b2313fe77bd06f6a7c5068ff3ef59d02b8a/test_wavs
 # 字节数 sha256 URL
 MODELS="133895136 fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74 $R/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2
 136396739 5d02c36d7b44e886b7c8f0d8e051f8713acab96c264bb6ef9e718be39a6a2224 $R/sherpa-onnx-x-asr-zipformer-transducer-zh-en-punct-int8-2026-06-03.tar.bz2"
@@ -25,6 +27,8 @@ WAVS="1003794 b43bbd0bd982c3cc88081f64389bf29fe9e9a01287d44f0b15887bc49c2b352a $
 1831074 3cc59ec494f71135ff5761717e20597f0559b43f793dd72ae4924b86c5e038d8 $Q/raokouling.wav
 741186 33f85268f7fbad6b3152b9ab051edab1a85082fde66bccff61d7f5ef7b437e58 $Q/noise2.wav
 1677606 7ae35f5d8f038e518f3abdeda5f78d71cb2f67c9ca29cb9a49a0b4d0702909bd $Q/f1_noise.wav"
+CO="1404711296 27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890 $HF/handy-computer/cohere-transcribe-2.0-gguf/resolve/c5ee570b152bafdede71a08da15a10526d889209/cohere-transcribe-2.0-Q4_K_M.gguf"
+COF="$DEST/models/cohere-transcribe-2.0-Q4_K_M.gguf"
 if [ "$ARCH" = aarch64 ]; then
   UV="17124948 48006965143d897c13ea391911db5611305bddbfb87cd3703ee5ffe72515a471 https://files.pythonhosted.org/packages/c0/6d/7b67b9def9b7f3fa40141c2fba461f33e88d3c55f0be90e55c77386b201d/uv-0.14.0-py3-none-manylinux_2_28_aarch64.whl"
 else
@@ -48,7 +52,11 @@ if ! "$DEST/venv/bin/python" -I -c 'import sherpa_onnx,numpy' 2>/dev/null; then
   add 35000000; echo "  运行库 约 35 MB  sherpa-onnx 2.0.4 + numpy"
   if [ -z "$PY" ]; then add 50000000; echo "  系统 Python（$(python3 -V)）没有合适的轮子，另下载独立 Python 3.14，约 50 MB，也只放在 $DEST"; fi
 fi
-echo "总下载量: 约 $((total/1000000)) MB（装好约占 700 MB）"
+if [ $COHERE = 1 ]; then
+  [ -f "$COF" ] || { add "${CO%% *}"; echo "  模型  1405 MB  $(basename "$COF")"; }
+  "$DEST/venv/bin/python" -I -c 'import transcribe_cpp' 2>/dev/null || { add 19000000; echo "  运行库 约 19 MB  transcribe-cpp 0.6.0"; }
+fi
+echo "总下载量: 约 $((total/1000000)) MB（不算 Cohere，装好约占 700 MB）"
 if [ $YES = 0 ] && [ $total -gt 0 ]; then read -r -p "继续？[y/N] " a; [[ "$a" = [yY]* ]] || exit 0; fi
 mkdir -p "$DEST"/{dl,models,samples,npu}
 free=$(( $(df -Pk "$DEST" | awk 'NR==2{print $4}') / 1024 ))
@@ -101,8 +109,13 @@ while read -r n s u; do
   touch "$DEST/models/$d/.ok"; rm -f "$a"
 done <<<"$MODELS"
 while read -r n s u; do get "$DEST/samples/$(basename "$u")" "$n" "$s" "$u"; done <<<"$WAVS"
+if [ $COHERE = 1 ]; then
+  read -r n s u <<<"$CO"; get "$COF" "$n" "$s" "$u"
+  "$DEST/venv/bin/python" -I -c 'import transcribe_cpp' 2>/dev/null || \
+    "$DEST/venv/bin/python" -m pip install --isolated --disable-pip-version-check --no-cache-dir --no-deps --only-binary :all: --require-hashes -r "$HERE/requirements-cohere.txt"
+fi
 if [ "$HERE" != "$DEST" ]; then
-  cp "$HERE"/{asr.py,bench.sh,listen.sh,install.sh,requirements.txt,README.md} "$DEST/"; cp -r "$HERE/npu/." "$DEST/npu/"
+  cp "$HERE"/{asr.py,bench.sh,listen.sh,install.sh,requirements.txt,requirements-cohere.txt,README.md} "$DEST/"; cp -r "$HERE/npu/." "$DEST/npu/"
 fi
 "$DEST/venv/bin/python" -I -c 'import sherpa_onnx,numpy; print("运行库正常: sherpa-onnx",sherpa_onnx.__version__)'
 echo "完成。测速: ~/asr/bench.sh    实时字幕: ~/asr/listen.sh    占用: $(du -sh "$DEST" | cut -f1)"

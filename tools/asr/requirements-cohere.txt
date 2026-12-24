@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# 只有 install.sh --cohere 才装。官方 PyPI 轮子（aarch64 与 x86_64）
+transcribe-cpp==0.6.0 \
+    --hash=sha256:332a5bd73a62b6d63d6b2f06e4b52d9b3c2322de3674ba34609e75947cfae6b1
+transcribe-cpp-native==0.6.0 \
+    --hash=sha256:31e6657b3d9f10c2feb9a2b5988f08dda54ffd6c055c583bce774ab9ebc5f789 \
+    --hash=sha256:3e3bad2ba39de3ba6ebd3e9bee2a7a8bc50cf90e016394ba5be4d9703af90fbb
