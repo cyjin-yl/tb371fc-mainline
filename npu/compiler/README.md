@@ -2,7 +2,7 @@
 
 Turns a small graph of 8 bit layers into a network for the NPU firmware: the network file, the constants and the list of addresses to patch. It can also run the network through our driver (`/dev/accel/accel0`), and compute the same graph in software.
 
-State: the files are equal to those of the stock compiler for 722 of 723 samples, the other one is refused, see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. **16 bit values between two layers and copy as an operation of its own have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
+State: the files are equal to those of the stock compiler for 721 of 723 samples, the two others are refused, see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. **16 bit values between two layers, copy as an operation of its own, networks in several parts and imported models have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
 
 ## Provenance: clean room
 
@@ -24,8 +24,10 @@ cargo test
 ## Use
 
 ```
-npuc compile GRAPH OUT-DIR          write network.bin, constants.bin, patches.txt; print plans and hash
-npuc reference GRAPH INPUT OUTPUT   run in software; several inputs: file names with commas
+npuc import MODEL.tflite OUT-DIR    write graph.txt and the weights of a quantised model
+npuc compile GRAPH OUT-DIR          write network.bin, constants.bin, patches.txt, bounds.txt; print plans and hash
+npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
+                                    run in software; several inputs: file names with commas
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU
 npuc check GRAPH HASH               run on the NPU with five test inputs and compare with software
 ```
@@ -58,18 +60,70 @@ concat from=sum,small
 - `size` is height, width, channels. A range says which real numbers the bytes 0 and 255 stand for.
 - Weight files are bytes: `[kh][kw][in][out]`, for depthwise `[kh][kw][channel]`. File names are relative to the graph.
 - Bias files are little endian `f32`. With `bias_range=MIN,MAX` they are `i32`, and the full integer range stands for that range (as in the stock interface).
+- With `bias_raw=1` they are `i32` in steps of input scale times weight scale, as in TFLite.
+- `softmax beta=1` can be the last line. It runs on the CPU, and the output file has `f32` instead of bytes.
 - `form=few` on a first convolution with 1 to 15 input channels takes the form with planes as input, 3 bytes instead of 32 for each point of an RGB image. It rounds twice (16 bits, then 8 bits), so some results differ by 1 from the normal form; `reference` does the same. Without it the normal form is used.
 - `form=few16` is the same with one layer less: the depthwise convolution or max pooling that follows reads the 16 bit values itself.
 - `plan=...` fixes the free decisions of a layer (`compile` prints them; with `/` between them if the layer needs several steps, such as the copies of a concat). Without it the compiler takes the plan with the fewest parts.
 
 As a library: `npuc::compile(&Graph)`, `npuc::lower` (graph to layers of the file), `npuc::reference::run`, `npuc::drm::Device`.
 
+### Long networks
+
+A file has 10 layers at most, the largest number in the samples. The format page has no rule for more. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part reads the output of the one before, so a cut is only possible where one tensor is enough for the rest. `run` and `check` then take the hashes of all parts with commas; this has not run on the NPU.
+
+### Check of all addresses
+
+After every compile, `src/check.rs` reads the finished file again, without the plans, and follows each transfer block: address, counts, steps and padding. It fails if
+
+- a block touches a byte outside of its tensor or its constants, or the constants are not used up exactly,
+- a slot of a tensor is written by nobody, or twice (rows that run over in the form for few channels excepted, as the format page describes),
+- the relocation table, the commands and the blocks do not belong together.
+
+`compile` writes the bounds of every block to `bounds.txt`. **The limits of the check:** it relies on what the format page says the words mean. It does not look at the instructions, which move data in the local memory only as far as the page tells. So it finds mistakes of the compiler, not mistakes of the page.
+
+It found one in our own choice at once: with a large kernel, the padding at the end could reach into two parts, and the part before the last one would read one or more rows behind the tensor (`nt-conv-025`, `wide-conv-10`; both still have equal files with the plan of the stock compiler). Such plans, and parts of nothing but padding, are now refused.
+
+## Import of TFLite models
+
+`import` reads models with one subgraph and 8 bit integers, `uint8` or `int8` (`int8` is moved by 128, which gives the same network). The reader is our own, `src/tflite.rs`. The model file is untrusted, so each read is checked against the size of the file.
+
+| Taken | Refused |
+|---|---|
+| conv, depthwise with multiplier 1, average and max pooling, add, concat in depth | dilation, groups, other multipliers |
+| relu, relu6, relu -1 to 1, as the range of the output | an activation that cuts off a part of the range of a pooling |
+| reshape and softmax at the end; softmax runs on the CPU | reshape in between, operators after it |
+| one scale and zero point for each tensor | **scales for each channel** (the format page has one factor for a layer), sparse and float tensors |
+
+If an activation cuts off a part of the range that the model has for a tensor, our tensor gets the smaller range, and its bytes stand for other numbers than in the model. `graph.txt` shows the range.
+
+### A complete network: MobileNet v1 0.25, 128x128
+
+[mobilenet_v1_0.25_128_quant.tgz](https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_08_02/mobilenet_v1_0.25_128_quant.tgz), listed in `research/slim/nets/mobilenet_v1.md` of [tensorflow/models](https://github.com/tensorflow/models). That repository is under Apache 2.0, but the archive has no licence text of its own, so the weights are not in our repository. SHA-256 of the `.tflite` file: `3799e7cdb3ec44beacaf47ef5c884111c919e51bb50b34ac836244b08d4b953b`. The larger one, 1.0 with 224x224, is refused: its depthwise layers have more than 256 channels.
+
+`examples/tflite.py` compares our **software reference** with LiteRT 2.5.0. Three photos, noise and a grey image, 29 layers:
+
+- **Each layer alone**, with the input that LiteRT had there: no byte differs by more than **1**. Unequal are 0 % (average pooling) to 10.3 % (first layer) of the bytes, 3 % in most layers. The cause is the factor of the output stage. It has only 8 to 12 bits here, TFLite has 31. That alone moves a result by up to 0.35 steps, for a whole layer in the same direction. The NPU also rounds twice.
+- **The whole chain**: the differences add up. The largest is **140 of 255** (layer 5), the mean is below 2 in all layers, 5 and 0.75 in the last one before the softmax.
+- This model is that sensitive: the two kernel sets of LiteRT itself, reference and default, differ by up to 85 in the same layer, and by up to 5 in the last one, with 0.13 % unequal bytes, all by 1, in the first layer.
+- **Best class**: equal for 4 of 5 inputs. In the fifth, LiteRT gives two classes exactly the same value (0.246) and we the second of them (0.295 against 0.227). The largest difference of a probability is 0.068. Whether the accuracy on many images changes has not been measured.
+
+The network becomes 3 files with 10, 10 and 9 layers and 115 transfer blocks, all inside their buffers. `compare` also writes the form of every layer of an equal sample (sizes, kernel, padding, plan) to `checked.txt`. Against these 705 forms:
+
+| | Layers |
+|---|---|
+| Same sizes and same plan as a sample | **none of the 29** |
+| Samples with the same operation, kernel, stride, number of channel groups and schedule, but other sizes | 0 to 23 |
+| No such sample | 24 to 28: 1x1 from 4 to 8, 8 to 8 and 8 to 32 groups, depthwise with 8 groups, average pooling 4x4 with 8 groups |
+
+So **none of the three files is proven by a sample**. The 721 equal files say that the same code writes such forms correctly in other sizes, and the check says that the blocks stay in their buffers, no more. The way to a proof: compile the same three parts with the stock compiler and let `compare` look at them. There are 20 different forms.
+
 ## Supported
 
 | | |
 |---|---|
 | Operations | convolution, 1x1 convolution, depthwise convolution, max pooling, average pooling with and without padding, copy with another range, add, concat in depth |
-| Networks | chains and branches, up to 10 layers in the file |
+| Networks | chains and branches, up to 10 layers in a file; longer ones in several files |
 | Padding | `same`, `valid` |
 | Kernel | up to 49 values (7x7); max pooling 64, average pooling without padding 168, convolution with schedule B 315 |
 | Width of the input | up to 224 (500 with `form=few`), cut into parts next to each other in x where needed |
@@ -98,23 +152,23 @@ cargo run --release --example compare OUT/*
 
 | | equal | of these with our own plan | different | refused |
 |---|---|---|---|---|
-| conv | 287 | 181 | 0 | 1 |
+| conv | 286 | 181 | 0 | 2 |
 | conv 1x1 | 115 | 34 | 0 | 0 |
 | depthwise | 99 | 12 | 0 | 0 |
-| max pool | 80 | 59 | 0 | 0 |
+| max pool | 80 | 60 | 0 | 0 |
 | average pool | 25 | 25 | 0 | 0 |
 | add | 13 | 0 | 0 | 0 |
 | concat | 11 | 2 | 0 | 0 |
 | chains | 86 | 17 | 0 | 0 |
 | branches | 6 | 1 | 0 | 0 |
-| all | **722** | 331 | 0 | 1 |
+| all | **721** | 332 | 0 | 2 |
 
 - **First run** of the new version: 702 equal, 18 different, 3 refused. All samples of the new operations that were not refused were equal at once. The 18 were wide images, where our plans had limits from the largest values on the format page: the samples have up to 220 columns in the window of schedule D, 223 in C, 217 in depthwise and 226 in pooling, 53 (C) and 107 (max pooling) parts in x, and parts of 96 columns with few channels. The two other refusals were pooling with 8x8 windows.
 - **Not covered by any sample here:** 16 bit values between two layers (`form=few16`), copy as an operation of its own (inside concat there are samples, with a new range too), average pooling with padding and more than one part, and images of more than 224 columns. They rest on the format page alone. Compare them before a run on the NPU.
 - **Own plan.** The stock compiler picks one of many allowed plans and its rule is not known. `compare` tries all plans that our limits allow, and one more copy at the end. If another plan than ours gives the equal file, what we compile by default is not proven by a sample.
 - **Taken from the sample:** the addresses, the places of the tensors between layers, and the two factors of an add, which are free. `compare` finds the factors by their form in the constants and does not print them; `checked.txt` has them in the plan. None of the 13 adds has our own factors.
-- **Strictly equal: 676.** 31 samples have the tensors between the layers in other places, and 15 have the relocation records in another order. These do not count as exact for the device test. The numbers of the tensors in the patch list are free and not in the file, so they do not matter here.
-- **Refused, 1:** an input range without 0 together with padding.
+- **Strictly equal: 675.** 31 samples have the tensors between the layers in other places, and 15 have the relocation records in another order. These do not count as exact for the device test. The numbers of the tensors in the patch list are free and not in the file, so they do not matter here.
+- **Refused, 2:** an input range without 0 together with padding (`inrange-011`), and `few-conv-10`, which was equal before the check of all addresses: its padding at the bottom reaches into two parts, so as the page describes the block, the part before the last one reads one row more than the image has. Whether the hardware does that is not known. `compare` calls this one "different", because it finds no plan.
 - `prepare.py` leaves out 27 more samples of the first series: 9 adds without a range, 15 with other operations, 3 with a kind of padding that the page does not describe, and those that the stock compiler refused.
 - The samples were also used to find the format. So this is no test with new samples.
 
