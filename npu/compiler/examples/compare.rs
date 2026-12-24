@@ -13,6 +13,7 @@ use std::fs::read;
 use std::path::Path;
 
 use npuc::network::{Buffer, Compiled, compile_order, layer_code};
+use npuc::few::{firsts, seconds};
 use npuc::plan::{all, check};
 use npuc::text::{parse, plan_text};
 use npuc::{Graph, LayerPlan, Op, compile};
@@ -145,7 +146,23 @@ fn search(g: &Graph, s: &Sample, plans: &mut Vec<LayerPlan>, at: usize, best: &m
         return None;
     }
     let shape = g.shapes().unwrap()[i];
-    for p in all(&shape, &g.layers[i].op, i + 1 == g.layers.len()) {
+    let (op, last) = (&g.layers[i].op, i + 1 == g.layers.len());
+    let mut plans_here = all(&shape, op, last);
+    // The form for few channels: first the plans for its first layer alone.
+    if i == 0 && matches!(op, Op::Conv { .. }) && shape.d < 16 {
+        for p in firsts(&shape, op, last) {
+            let Ok(code) = layer_code(g, i, p) else { continue };
+            let first = word(&code, 0) as usize;
+            match first_difference(&code[..first], &s.network[at.min(s.network.len())..]) {
+                None => plans_here.extend(seconds(&shape, op, &p)),
+                Some(d) if at + d > best.0 => {
+                    *best = (at + d, format!("code of layer {i}, few channels, at {d:#x}"));
+                }
+                _ => {}
+            }
+        }
+    }
+    for p in plans_here {
         debug_assert!(check(&shape, &g.layers[i].op, &p).is_ok());
         let Ok(code) = layer_code(g, i, p) else { continue };
         if let Some(d) = first_difference(&code, &s.network[at.min(s.network.len())..]) {

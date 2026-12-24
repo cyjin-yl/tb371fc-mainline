@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use npuc::plan::choose;
-use npuc::reference::{Rounding, run};
+use npuc::reference::{Rounding, run_plans};
 use npuc::text::{parse, plan_text};
 use npuc::{Compiled, Error, Graph, Result, compile_with, drm, fail};
 
@@ -71,7 +71,7 @@ fn check(graph: &Graph, c: &Compiled, hash: &str) -> Result<()> {
     let mut results = Vec::new();
     for input in &inputs {
         // Filled with other bytes, to notice places that are not written.
-        npu.fill_output(!run(graph, input, Rounding::default())?[0]);
+        npu.fill_output(!run_plans(graph, &c.plans, input, Rounding::default())?[0]);
         results.push(npu.run(input)?);
     }
     // Largest difference and number of unequal bytes with the rounding that fits best.
@@ -79,7 +79,7 @@ fn check(graph: &Graph, c: &Compiled, hash: &str) -> Result<()> {
     for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
         let (mut equal, mut one, mut worst, mut all) = (0, 0, 0u8, 0);
         for (input, got) in inputs.iter().zip(&results) {
-            for (a, b) in run(graph, input, Rounding { first, second })?.iter().zip(got) {
+            for (a, b) in run_plans(graph, &c.plans, input, Rounding { first, second })?.iter().zip(got) {
                 let diff = a.abs_diff(*b);
                 equal += usize::from(diff == 0);
                 one += usize::from(diff == 1);
@@ -131,8 +131,8 @@ fn main_() -> Result<()> {
             println!("hash {:016x}", c.hash());
         }
         ["reference", graph, input, output] => {
-            let (g, _) = load(graph)?;
-            write(output, &run(&g, &read(input)?, Rounding::default())?)?;
+            let (g, c) = load(graph)?;
+            write(output, &run_plans(&g, &c.plans, &read(input)?, Rounding::default())?)?;
         }
         ["run", graph, input, output, hash] => {
             let (_, c) = load(graph)?;

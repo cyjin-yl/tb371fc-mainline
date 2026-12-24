@@ -21,7 +21,7 @@ State of 2026-12-24, 17:15. Read this first when you take over. How each point w
 | Microphone | As stock since `audit2`: two microphones, stock gains. Not listened to yet: [microphone](#microphone) |
 | Vibration | Driver since `hap2`; feedbackd drives it with the right pattern, seen at the supply switch ([haptics.md](haptics.md)) |
 | Wi-Fi, Bluetooth, SD card, UFS, 3 A charging, suspend | Work |
-| NPU | Runs networks; the open compiler's 10 test networks give the reference bytes ([npu.md](npu.md)) |
+| NPU | Runs networks; the open compiler's 10 test networks give the reference bytes ([npu.md](npu.md)). Since then the compiler also takes images up to 224 columns and RGB; that part is compared with samples only (up to 128 columns) and has not run on the NPU |
 | Sensors | Values arrive; the cover works as a lid switch; with the keyboard off the picture turns (user, `mode1`), without an animation ([sensors.md](sensors.md)) |
 
 ## Open, in this order

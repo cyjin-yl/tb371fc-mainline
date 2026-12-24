@@ -46,11 +46,27 @@ pub struct Output {
 
 impl Output {
     pub fn new(input: Quant, weights: Quant, out: Range) -> Result<Output> {
-        let o = out.quant()?;
+        Output::to(input, weights, out, out.quant()?)
+    }
+
+    /// The two steps of the form for few channels: to 16 bits, then to 8 bits.
+    pub fn steps(input: Quant, weights: Quant, out: Range) -> Result<(Output, Output)> {
+        let last = out.quant()?;
+        let scale = (out.max - out.min) / 65535.0;
+        let zero = rnd((-f64::from(out.min) / f64::from(scale)) as f32 as f64);
+        if !scale.is_normal() || !(0.0..=65535.0).contains(&zero) {
+            fail!("few channels: the output range must include 0");
+        }
+        let middle = Quant { scale, zero: zero as i32 };
+        let none = Quant { scale: 1.0, zero: 0 };
+        Ok((Output::to(input, weights, out, middle)?, Output::to(middle, none, out, last)?))
+    }
+
+    fn to(input: Quant, weights: Quant, out: Range, o: Quant) -> Result<Output> {
         let unit = f64::from(input.scale) * f64::from(weights.scale);
         let largest = f64::from(out.min.abs().max(out.max.abs())) / unit;
         let mut e1 = 0;
-        while largest / f64::from(1u32 << e1) > 32767.0 {
+        while (largest / f64::from(1u32 << e1)).floor() > 32767.0 {
             e1 += 1;
             if e1 > 26 {
                 fail!("the output range is too large for the input and weight ranges");

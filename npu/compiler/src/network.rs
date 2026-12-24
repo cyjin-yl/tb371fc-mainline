@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Puts the layers together: network file, constants, patch list.
 
-use crate::emit::{self, ADDRESS_WORD, Block, Job, Role};
+use crate::emit::{self, ADDRESS_WORD, Job, Role};
+use crate::few;
 use crate::graph::{Graph, Op, Shape};
-use crate::plan::{self, Geometry, LayerPlan, Schedule};
+use crate::plan::{self, LayerPlan, Schedule};
 use crate::quant::{self, Output, Quant};
+use crate::tensor::Form;
 use crate::{Result, fail, up};
 
 const HEADER: u32 = 0x40;
@@ -48,7 +50,11 @@ pub struct Compiled {
     /// Bytes of the output buffer. Can be more than the tensor has.
     pub output_size: usize,
     pub input: (u32, u32, u32),
+    pub input_form: Form,
     pub output: (u32, u32, u32),
+    /// Columns of the output in memory. Can be more than the output has.
+    pub output_width: u32,
+    /// Layers in the file; the form for few channels has two for one operation.
     pub layers: u32,
     pub relocations: Vec<Relocation>,
     pub input_patch: Patch,
@@ -113,6 +119,17 @@ pub fn factors(graph: &Graph) -> Result<(Quant, Vec<Output>)> {
     Ok((first, all))
 }
 
+/// Factors of the two steps, if the first layer has the form for few channels.
+pub fn steps(graph: &Graph, i: usize, plan: &LayerPlan) -> Result<Option<(Output, Output)>> {
+    let (Schedule::Few, Op::Conv { weights, out, .. }) = (plan.schedule, &graph.layers[i].op) else {
+        return Ok(None);
+    };
+    if i > 0 {
+        fail!("the form for few channels is only for the first layer");
+    }
+    Output::steps(graph.range.quant()?, weights.range.quant()?, *out).map(Some)
+}
+
 fn jobs<'a>(graph: &'a Graph, shapes: &[Shape], plans: &[LayerPlan]) -> Result<Vec<Job<'a>>> {
     if plans.len() != shapes.len() {
         fail!("{} plans for {} layers", plans.len(), shapes.len());
@@ -127,18 +144,20 @@ fn jobs<'a>(graph: &'a Graph, shapes: &[Shape], plans: &[LayerPlan]) -> Result<V
         }
         let geo = plan::check(&shape, &l.op, &plan)
             .map_err(|e| crate::Error(format!("layer {i}: {e}")))?;
-        let padded = shape.top + shape.left + geo.bottom + geo.right > 0;
+        let steps = steps(graph, i, &plan)?;
+        let padded = steps.is_some()
+            || shape.top + shape.left + geo.bottom + geo.right > 0;
         if padded && !matches!(l.op, Op::MaxPool) && !(0..=255).contains(&out.zi) {
             fail!("layer {i}: with padding the input range must include 0");
         }
         let groups = u64::from(shape.groups_in()).max(shape.groups_out().into());
-        for (h, w) in [(shape.h, stride), (geo.written(&plan), geo.ow)] {
+        for (h, w) in [(shape.h, stride), (geo.written, geo.ox)] {
             if u64::from(h) * u64::from(w) * groups * 32 > MAX_TENSOR {
                 fail!("layer {i}: a tensor is larger than {} MiB", MAX_TENSOR >> 20);
             }
         }
-        jobs.push(Job { shape, op: &l.op, plan, geo, out, stride });
-        stride = geo.ow;
+        jobs.push(Job { shape, op: &l.op, plan, geo, out, stride, steps });
+        stride = geo.ox;
     }
     Ok(jobs)
 }
@@ -150,7 +169,9 @@ pub fn layer_code(graph: &Graph, i: usize, plan: LayerPlan) -> Result<Vec<u8>> {
     let op = &graph.layers[i].op;
     let geo = plan::check(&shape, op, &plan)?;
     let out = factors(graph)?.1[i];
-    Ok(bytes(&emit::code(&Job { shape, op, plan, geo, out, stride: shape.w })?).collect())
+    let steps = steps(graph, i, &plan)?;
+    let pieces = emit::pieces(&Job { shape, op, plan, geo, out, stride: shape.w, steps })?;
+    Ok(pieces.iter().flat_map(|p| bytes(&p.code)).collect())
 }
 
 /// Bias and weights of a layer in the order of its schedule.
@@ -169,6 +190,9 @@ fn constants(j: &Job, input: Quant) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         .collect();
     bias.resize((o as usize * 128).next_multiple_of(256), 0);
 
+    if p.schedule == Schedule::Few {
+        return Ok(Some((bias, few::weights(s, &weights.data, zw))));
+    }
     let mut w = Vec::with_capacity((s.k() * d * 32) as usize * if conv { o as usize * 32 } else { 1 });
     if !conv {
         for g in 0..d {
@@ -257,8 +281,8 @@ pub fn compile(graph: &Graph) -> Result<Compiled> {
 pub fn compile_with(graph: &Graph, plans: &[LayerPlan]) -> Result<Compiled> {
     use Buffer::{Constants, Input, Intermediate};
     // The order has no known meaning; this is the one of the stock compiler.
-    let order = match plans.len() {
-        1 => [Input, Buffer::Output, Constants, Intermediate],
+    let order = match plans {
+        [p] if p.schedule != Schedule::Few => [Input, Buffer::Output, Constants, Intermediate],
         _ => [Input, Intermediate, Constants, Buffer::Output],
     };
     compile_order(graph, plans, &order, None)
@@ -274,28 +298,30 @@ pub fn compile_order(
 ) -> Result<Compiled> {
     let shapes = graph.shapes()?;
     let jobs = jobs(graph, &shapes, plans)?;
-    let count = jobs.len();
-
-    let written = |j: &Job| {
-        let Geometry { ow, .. } = j.geo;
-        crate::tensor::size(j.geo.written(&j.plan), ow, j.shape.o)
-    };
-    let between: Vec<usize> = jobs[..count - 1].iter().map(written).collect();
+    // Layer of the graph and layer of the file.
+    let mut pieces = Vec::new();
+    for (i, j) in jobs.iter().enumerate() {
+        for piece in emit::pieces(j).map_err(|e| crate::Error(format!("layer {i}: {e}")))? {
+            pieces.push((i, piece));
+        }
+    }
+    let count = pieces.len();
+    let between = &pieces[..count - 1];
     let (places, intermediate_size) = match places {
-        None => intermediate(&between),
-        Some(p) => given_places(p, &between)?,
+        None => intermediate(&between.iter().map(|p| p.1.room).collect::<Vec<_>>()),
+        Some(p) => given_places(p, &between.iter().map(|p| p.1.written).collect::<Vec<_>>())?,
     };
 
     let mut code = Vec::new();
     let mut code_at = Vec::new();
-    let mut blocks: Vec<Vec<Block>> = Vec::new();
+    for (_, p) in &pieces {
+        code_at.push(code.len() as u32 * 4);
+        code.extend(&p.code);
+    }
     let mut data = Vec::new();
     let mut data_at = Vec::new();
     let mut range = graph.range;
     for j in &jobs {
-        code_at.push(code.len() as u32 * 4);
-        code.extend(emit::code(j)?);
-        blocks.push(emit::blocks(j)?);
         let mut at = (0, 0);
         if let Some((bias, weights)) = constants(j, range.quant()?)? {
             data.resize(data.len().next_multiple_of(256), 0);
@@ -318,9 +344,9 @@ pub fn compile_order(
     let mut block_words = Vec::new();
     let mut command_words = Vec::new();
     let (mut n_blocks, mut n_commands) = (0, 0);
-    for (i, list) in blocks.iter().enumerate() {
+    for (i, (layer, piece)) in pieces.iter().enumerate() {
         let mut offsets = Vec::new();
-        for b in list {
+        for b in &piece.blocks {
             let offset = block_words.len() as u32 * 4;
             offsets.push((b.channel, offset));
             let (buffer, value) = match b.role {
@@ -328,16 +354,15 @@ pub fn compile_order(
                 Role::Input => (Buffer::Intermediate, places[i - 1]),
                 Role::Output if i + 1 == count => (Buffer::Output, 0),
                 Role::Output => (Buffer::Intermediate, places[i]),
-                Role::Bias => (Buffer::Constants, data_at[i].0),
-                Role::Weights => (Buffer::Constants, data_at[i].1),
+                Role::Bias => (Buffer::Constants, data_at[*layer].0),
+                Role::Weights => (Buffer::Constants, data_at[*layer].1),
             };
             let place = blocks_at + offset + ADDRESS_WORD as u32 * 4;
             relocations.push(Relocation { buffer, place, value });
             block_words.extend(&b.words);
         }
-        n_blocks += list.len() as u32;
-        let b = plans[i].schedule == Schedule::B;
-        let (words, n) = emit::commands(&graph.layers[i].op, b, &offsets, code_at[i]);
+        n_blocks += piece.blocks.len() as u32;
+        let (words, n) = emit::commands(piece.commands, &offsets, code_at[i]);
         command_words.extend(words);
         n_commands += n;
     }
@@ -404,15 +429,20 @@ pub fn compile_order(
         let r = relocations.iter().find(|r| r.buffer == buffer);
         Patch { tensor, place: r.map_or(0, |r| r.place) }
     };
-    let last = &jobs[count - 1];
+    let last = &jobs[jobs.len() - 1];
     Ok(Compiled {
         file: bytes(&header).chain(bytes(&chunk)).chain(table).collect(),
         chunk_size,
         constants: data,
         intermediate_size,
-        output_size: written(last),
+        output_size: pieces[count - 1].1.room,
         input: graph.input,
+        input_form: match jobs[0].steps {
+            Some(_) => few::form(&jobs[0])?,
+            None => Form::Groups,
+        },
         output: graph.output()?,
+        output_width: last.geo.ox,
         layers: count as u32,
         input_patch: find(Buffer::Input, 1),
         output_patch: find(Buffer::Output, 1 + numbers),

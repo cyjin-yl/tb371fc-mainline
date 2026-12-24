@@ -82,6 +82,7 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 | Sensors | Motion, light (automatic brightness), compass; the cover as a lid switch; rotation with the keyboard off. Waking still to be tested |
 | Vibration | `qcom-pm8150b-haptics`, new driver with the standard force feedback interface; `feedbackd` for applications: [haptics](docs/haptics.md) |
 | Device security page | Works with a rebuilt fwupd; shows level 0: [why](docs/device-security.md) |
+| UEFI, Secure Boot, TPM | Not started: [what exists and the plan](docs/uefi.md) |
 | NPU | Runs networks from the stock compiler and from [our open one](npu/compiler/) with the expected bytes |
 | Boot menu | Lit, volume and power keys; no touch yet |
 | Stability | The memory-load freeze of 7.3.4 to 7.3.9 is gone; five kernel warnings per boot |
