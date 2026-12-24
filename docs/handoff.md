@@ -7,6 +7,7 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 - Image **`std1`** in `recovery_a` (sha256 `508d4ffd…aef795a7`): v7.3.10 with every patch up to 0082, the Fedora options in `configs/` and the boot menu with `patches/tb-bootmenu`. Flashed and booted on 2026-12-24.
 - Rollback: `~/tb-update/recovery_a-before-tb371fc-std1.img` on the tablet (that is `hap4`, patches to 0077). It has no cover switch, because `tb-cover` is gone; touch still works through the udev rule for old kernels.
 - After the boot: no failed unit, not tainted, six kernel lines at warning level or above. New is one `qcom_smd_qrtr ... invalid ipcrouter packet` when the sensor DSP starts (11 s); sensors and cover work, the cause is not known.
+- Automatic login is off since 2026-12-25 (user): with it the keyring stayed locked and Chrome asked for the password. The relay, `sshd` and Wi-Fi start without a login (user lingering, a system connection), so remote work goes on after a reboot.
 - Tried by the user on this image: touch in the corners, the cover (locks, screen off and on), unlocking the lock screen with the finger.
 - **The memory-load hang is solved** since v7.3.10 ([the cause](hang-testing.md#the-cause)). No work is open on it. If a freeze ever comes back, first check that the DTB comes from the same build as the kernel.
 
