@@ -18,8 +18,8 @@ npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
                                     with the result of each layer in LAYERS-DIR
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash; several
                                     parts: hashes with commas
-npuc check GRAPH HASH               run on the NPU with test inputs, compare with software;
-                                    fails if a byte differs by more than 1";
+npuc check GRAPH HASH [INPUT...]    run on the NPU with these or five other test inputs, compare
+                                    with software; fails if a byte differs by more than 1";
 
 fn load(path: &str) -> Result<Parsed> {
     let path = Path::new(path);
@@ -60,10 +60,18 @@ fn noise(n: usize, seed: u32) -> Vec<u8> {
     (0..n).map(|_| next()).collect()
 }
 
-fn check(l: &Lowered, c: &Compiled, hash: &str) -> Result<()> {
-    let mut npu = device(c, hash)?;
+/// The three largest values and their channels.
+fn best(data: &[u8]) -> String {
+    let mut order: Vec<usize> = (0..data.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(data[i]));
+    order.iter().take(3).map(|&i| format!(" {i} ({})", data[i])).collect()
+}
+
+/// `given`: inputs for a network with one input.
+fn check(l: &Lowered, c: &Compiled, hash: &str, given: &[&str]) -> Result<()> {
     // Five times the data for all inputs.
-    let inputs: Vec<Vec<Vec<u8>>> = (0..5u32)
+    let own = if given.is_empty() { 5 } else { 0 };
+    let mut inputs: Vec<Vec<Vec<u8>>> = (0..own as u32)
         .map(|kind| {
             let one = |(at, &(h, w, d)): (u32, &(u32, u32, u32))| {
                 let (n, d) = ((h * w * d) as usize, d as usize);
@@ -76,11 +84,22 @@ fn check(l: &Lowered, c: &Compiled, hash: &str) -> Result<()> {
             (0..).zip(&c.inputs).map(one).collect()
         })
         .collect();
+    for path in given {
+        inputs.push(vec![read(path)?]);
+    }
+    let mut npu = device(c, hash)?;
     let mut results = Vec::new();
-    for input in &inputs {
+    for (i, input) in inputs.iter().enumerate() {
         // Filled with other bytes, to notice places that are not written.
-        npu.fill_output(!run_plans(l, &c.plans, input, Rounding::default())?[0]);
-        results.push(npu.run(input)?);
+        let expected = run_plans(l, &c.plans, input, Rounding::default())?;
+        npu.fill_output(!expected[0]);
+        let got = npu.run(input)?;
+        // For a classifier: the best channels.
+        if let Some(path) = given.get(i) {
+            let n = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            println!("{path}: {n} of {} bytes differ, best on the NPU{}, in software{}", got.len(), best(&got), best(&expected));
+        }
+        results.push(got);
     }
     // Largest difference and number of unequal bytes with the rounding that fits best.
     let mut best = (u8::MAX, usize::MAX);
@@ -213,10 +232,14 @@ fn main_() -> Result<()> {
             }
             finish(softmax, output, &data[0])?;
         }
-        ["check", graph, hashes] => {
-            for (p, hash) in with_hashes(load(graph)?, hashes)? {
+        ["check", graph, hashes, ref inputs @ ..] => {
+            let parts = with_hashes(load(graph)?, hashes)?;
+            if parts.len() > 1 && !inputs.is_empty() {
+                fail!("inputs are only for a network in one file");
+            }
+            for (p, hash) in parts {
                 let (l, plans) = p.parsed.steps()?;
-                check(&l, &compile_with(&l, &plans)?, &hash)?;
+                check(&l, &compile_with(&l, &plans)?, &hash, inputs)?;
             }
         }
         _ => fail!("{USAGE}"),

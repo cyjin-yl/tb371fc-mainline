@@ -17,7 +17,7 @@ use std::path::Path;
 use npuc::few::{Few, firsts, seconds};
 use npuc::graph::Kind;
 use npuc::lower::Place;
-use npuc::network::{Buffer, Compiled, Memory, Choices, code, compile_order, job, plan_graph, verify};
+use npuc::network::{Buffer, Compiled, Memory, Parts, Choices, code, compile_order, job, plan_graph, verify};
 use npuc::plan::{Add, all, choose_add};
 use npuc::text::{form_texts, parse, plan_texts};
 use npuc::{Error, Graph, LayerPlan, Lowered, Op, Result, compile_with, fail, lower};
@@ -28,7 +28,7 @@ struct Sample {
     patches: Vec<[u32; 6]>,
     buffers: Vec<(u32, Vec<u8>)>,
     /// For each layer of the file: its code, and its blocks as words.
-    layers: Vec<(Vec<u8>, Vec<Vec<u32>>)>,
+    layers: Vec<Parts>,
     /// number of the layer after each chunk
     chunks: Vec<usize>,
 }
@@ -234,8 +234,7 @@ const ORDERS: [[Buffer; 3]; 6] = {
 
 /// What differs first between our layers and those of the sample from `at` on: how far it is, and
 /// its name. The address and the distance of the two inputs of an add come later.
-type Layer = (Vec<u8>, Vec<Vec<u32>>);
-fn layers_differ(ours: &[Layer], theirs: &[Layer], at: usize) -> Option<(usize, String)> {
+fn layers_differ(ours: &[Parts], theirs: &[Parts], at: usize) -> Option<(usize, String)> {
     for (i, a) in ours.iter().enumerate() {
         let Some(b) = theirs.get(at + i) else { return Some((0, "the sample has fewer layers".into())) };
         if let Some(d) = first_difference(&a.0, &b.0) {
