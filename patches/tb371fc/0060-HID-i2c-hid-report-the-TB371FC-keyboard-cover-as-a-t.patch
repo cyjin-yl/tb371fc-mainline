@@ -1,0 +1,140 @@
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 01:35:00 +0000
+Subject: [PATCH] HID: i2c-hid: report the TB371FC keyboard cover as a tablet-mode switch
+
+The controller of the keyboard cover stays on the I2C bus when the cover is
+taken off, so its touchpad and keyboard stay registered. GNOME turns the
+picture only when there is no pointer device or when a tablet-mode switch
+says so, and therefore never did.
+
+The controller announces the change: report 6, first byte 0 when the cover
+comes off and 3 when it is attached, also after a reset. Its report
+descriptor does not declare it as an input report, so the HID core drops it.
+
+Give the transport driver a look at each input report, and turn this one
+into SW_TABLET_MODE. Until the first report the switch says "attached":
+libinput disables a keyboard in tablet mode, and a cover that is there must
+not be dead.
+
+Measured on the tablet: 06 00 when it was taken off, 06 03 five seconds
+later when it was put back.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/hid/i2c-hid/i2c-hid-core.c |    4 +++
+ drivers/hid/i2c-hid/i2c-hid.h      |    2 ++
+ drivers/hid/i2c-hid/i2c-hid-of.c   |   48 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 54 insertions(+)
+
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -589,6 +589,10 @@
+ 
+ 	i2c_hid_dbg(ihid, "input: %*ph\n", ret_size, ihid->inbuf);
+ 
++	if (ihid->ops->input_report)
++		ihid->ops->input_report(ihid->ops, ihid->inbuf + sizeof(__le16),
++					ret_size - sizeof(__le16));
++
+ 	if (test_bit(I2C_HID_STARTED, &ihid->flags)) {
+ 		if (ihid->hid->group != HID_GROUP_RMI)
+ 			pm_wakeup_event(&ihid->client->dev, 0);
+diff --git a/drivers/hid/i2c-hid/i2c-hid.h b/drivers/hid/i2c-hid/i2c-hid.h
+--- a/drivers/hid/i2c-hid/i2c-hid.h
++++ b/drivers/hid/i2c-hid/i2c-hid.h
+@@ -28,12 +28,14 @@
+  * @power_down: do sequencing to power down the device.
+  * @shutdown_tail: called at the end of shutdown.
+  * @restore_sequence: hibernation restore sequence.
++ * @input_report: sees each input report, with its ID, before the HID core.
+  */
+ struct i2chid_ops {
+ 	int (*power_up)(struct i2chid_ops *ops);
+ 	void (*power_down)(struct i2chid_ops *ops);
+ 	void (*shutdown_tail)(struct i2chid_ops *ops);
+ 	void (*restore_sequence)(struct i2chid_ops *ops);
++	void (*input_report)(struct i2chid_ops *ops, const u8 *data, size_t len);
+ };
+ 
+ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
+diff --git a/drivers/hid/i2c-hid/i2c-hid-of.c b/drivers/hid/i2c-hid/i2c-hid-of.c
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -24,6 +24,7 @@
+ #include <linux/gpio/consumer.h>
+ #include <linux/hid.h>
+ #include <linux/i2c.h>
++#include <linux/input.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -40,6 +41,7 @@
+ 	struct gpio_desc *wake_gpio;
+ 	struct regulator_bulk_data supplies[2];
+ 	int num_supplies;
++	struct input_dev *mode;
+ 	int post_power_delay_ms;
+ 	int post_reset_delay_ms;
+ };
+@@ -76,6 +78,48 @@
+ 	regulator_bulk_disable(ihid_of->num_supplies, ihid_of->supplies);
+ }
+ 
++/*
++ * The controller of the TB371FC keyboard cover stays on the bus when the cover
++ * is taken off, so its keyboard and touchpad do not go away. It sends report 6
++ * instead, which its report descriptor does not declare as an input report:
++ * the first byte is 0 when the cover comes off and 3 when it is attached. It
++ * also sends it after a reset.
++ */
++#define TB371FC_COVER_REPORT	6
++
++static void tb371fc_cover_input_report(struct i2chid_ops *ops, const u8 *data,
++				       size_t len)
++{
++	struct i2c_hid_of *ihid_of = container_of(ops, struct i2c_hid_of, ops);
++
++	if (len < 2 || data[0] != TB371FC_COVER_REPORT)
++		return;
++
++	input_report_switch(ihid_of->mode, SW_TABLET_MODE, !data[1]);
++	input_sync(ihid_of->mode);
++}
++
++static int tb371fc_cover_init(struct i2c_hid_of *ihid_of)
++{
++	struct device *dev = &ihid_of->client->dev;
++
++	if (!of_node_name_eq(dev->of_node, "keyboard-cover") ||
++	    !of_machine_is_compatible("lenovo,tb371fc"))
++		return 0;
++
++	ihid_of->mode = devm_input_allocate_device(dev);
++	if (!ihid_of->mode)
++		return -ENOMEM;
++
++	ihid_of->mode->name = "TB371FC keyboard cover mode";
++	ihid_of->mode->phys = "tb371fc-cover/input0";
++	ihid_of->mode->id.bustype = BUS_I2C;
++	input_set_capability(ihid_of->mode, EV_SW, SW_TABLET_MODE);
++	ihid_of->ops.input_report = tb371fc_cover_input_report;
++
++	return input_register_device(ihid_of->mode);
++}
++
+ static int i2c_hid_of_probe(struct i2c_client *client)
+ {
+ 	struct device *dev = &client->dev;
+@@ -143,6 +187,10 @@
+ 	if (device_property_read_bool(dev, "touchscreen-inverted-y"))
+ 		quirks |= HID_QUIRK_Y_INVERT;
+ 
++	ret = tb371fc_cover_init(ihid_of);
++	if (ret)
++		return ret;
++
+ 	return i2c_hid_core_probe(client, &ihid_of->ops,
+ 				  hid_descriptor_address, quirks);
+ }

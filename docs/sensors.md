@@ -1,6 +1,6 @@
 # Sensors and the cover switch
 
-State on 2026-12-24: **the sensor DSP finds all sensors and delivers values** ([measured](#measured-on-2026-12-24)). It runs since the images `sens1` and `quiet1`, which have [patches 0051 and 0052](#dsp-crashes-damaged-the-kernels-memory): all sensors found, no DSP crash, all 2048 pages of the no-map region still reserved (checked on `sens1`). The hall sensor tells closed from open (*closed* is `near`), and the accelerometer reports turns. The cover switch is installed; whether the screen follows the cover and the picture turns is not confirmed yet. Waking is untested. The remaining tests are at the [end](#tests-on-the-tablet).
+State on 2026-12-24: **the sensor DSP finds all sensors and delivers values** ([measured](#measured-on-2026-12-24)). It runs since the images `sens1` and `quiet1`, which have [patches 0051 and 0052](#dsp-crashes-damaged-the-kernels-memory): all sensors found, no DSP crash, all 2048 pages of the no-map region still reserved (checked on `sens1`). The hall sensor tells closed from open (*closed* is `near`), and the accelerometer reports turns. logind sees the cover close and open in daily use. The user says that automatic brightness works. Waking is untested. The remaining tests are at the [end](#tests-on-the-tablet).
 
 All sensors of the tablet hang on the sensor DSP (SLPI), not on the application CPUs: the motion sensor on the DSP's SPI bus, the magnetometer and the light sensor on its I2C bus, and the hall sensor on GPIO 175, which the DSP owns. Linux asks the DSP, as stock Android does.
 
@@ -113,7 +113,9 @@ Two things are open. Does the interrupt reach the CPUs in the deepest idle state
 
 The panel is landscape, the sensors use Android's portrait axes. The matrix in the [udev rule](../settings/sensors/udev/81-tb371fc-sensors.rules) was worked out from the touch calibration and iio-sensor-proxy's source, not measured. If the picture is upside down, use `0, -1, 0; 1, 0, 0; 0, 0, 1`.
 
-**Limit:** GNOME rotates only while no pointer device exists (Mutter, `update_touch_mode()`). With the cover attached its touchpad counts, and so does a Bluetooth mouse. Stock also rotates with the cover on. The driver keeps the touchpad until the next boot, so taking the cover off later is probably not enough. A tablet-mode switch would solve it, but nothing reports yet that the cover was taken off.
+GNOME rotates only while no pointer device exists, or while a tablet-mode switch is on (Mutter, `update_touch_mode()`). The cover's controller stays on the bus when the cover is taken off, so its touchpad never goes away, and the picture did not turn. Patch 0060 makes the kernel report `SW_TABLET_MODE`: on with the cover off, off with the cover on. With the cover on GNOME does not rotate; stock does.
+
+How the signal was found: taking the cover off gave one interrupt and no report in `/dev/hidraw*`. A test build of `i2c-hid` that prints only what the HID core drops (never reports 1 to 5, which are keys and touches) showed report 6: `06 00` for off, `06 03` for on, again after each reset. Report 7 (`07 01`) follows an attach; its meaning is not known.
 
 ## Build
 
