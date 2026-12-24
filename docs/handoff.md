@@ -20,7 +20,7 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 | Pen charging | Driver runs since `pen1`; not rechecked on `quiet1` or `mode1` |
 | Cameras | Both stream, colours right (user). The focus motor of the rear camera moves since `audit2`; autofocus was not tried |
 | Speakers | Worked on earlier images; on `quiet1` only the devices were checked |
-| Microphone | As stock since `audit2`: two microphones, stock gains. Not listened to yet: [microphone](#microphone) |
+| Microphone | As stock since `audit2`: two microphones, stock gains, both checked with test tones on 2026-12-25: [microphone](#microphone) |
 | Vibration | Driver since `hap2`; feedbackd drives it with the right pattern, seen at the supply switch ([haptics.md](haptics.md)) |
 | Wi-Fi, Bluetooth, SD card, UFS, 3 A charging, suspend | Work |
 | NPU | Runs networks; **A complete MobileNet v1 (0.25, 128x128, 29 layers in one file) with its real weights runs on the NPU: 1.7 ms, every output byte equal to the software reference** (four test images, [npu.md](npu.md)). Cohere Transcribe was tried on GPU and NPU ([asr-gpu.md](asr-gpu.md)): the GPU needs Mesa MR 45517 (not in 26.3), is no faster than the CPU and makes the desktop stutter; the NPU shows no clear win. Next: compare the older samples again |
@@ -40,7 +40,8 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 
 Set up as in the stock `mixer_paths_qrd.xml` on 2026-12-24 (patches 0065 and 0066, `settings/audio`): AMIC1 on ADC1 and AMIC5 on ADC4, 9 dB analog and 12 dB digital gain. Before, only AMIC1 ran, with 30 dB analog.
 
-- Checked on the tablet: the controls have these values, PipeWire lists "Internal microphones", no error in the logs. **Nothing was recorded,** so the user's ear has to judge. If it is too quiet, raise `ADC1 Volume` and `ADC4 Volume` together (1.5 dB per step).
+- **Heard by a self-test on 2026-12-25** ([`tools/mic-selftest.py`](../tools/mic-selftest.py): soft tones from the speakers, recorded in memory only): both microphones give the same level within 5 dB up to 3 kHz, tones 30 to 60 dB above the noise, second harmonic 39 dB or more below up to 3 kHz. The room was at -59 dBFS. If speech is too quiet, raise `ADC1 Volume` and `ADC4 Volume` together (1.5 dB per step).
+- **Before that the first channel was full-scale noise.** ADC1 and ADC2 share SoundWire port 1 on lane 0, where column 0 is the bus control word, so its slot (interval 2, offset 1) holds one channel. `ADC2 Switch` was on as well, left from an earlier setting and restored by ALSA at every boot, so both drove the same bits. The profile now switches ADC2 off for the internal microphones and ADC1 off for the headset. ADC3 and ADC4 are on lane 1 and have room for two.
 - The WirePlumber rule that declared the second channel silent is gone.
 - The rule that forces S16LE should not be needed any more: `sm8250_be_hw_params_fixup()` of 7.3 fixes the back end to S16LE. Not tried without it.
 
