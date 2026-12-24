@@ -330,6 +330,8 @@ int tbfp_interrupt(struct tbfp *t, struct tbfp_event *ev)
 		}
 		ev->finger = hit;
 	}
+	t->running = false;		/* what the program expects after a match is not known: start again */
+	t->state = IDLE;
 	return 0;
 }
 
@@ -372,10 +374,11 @@ int tbfp_start(struct tbfp *t)
 	return r;
 }
 
-/* The program is only known to be ready for a finger right after its start, or after a cancel. */
 static int ready(struct tbfp *t)
 {
-	return t->running && t->state == IDLE ? 0 : tbfp_start(t);
+	if (t->running)
+		tbfp_cancel(t);
+	return t->running ? 0 : tbfp_start(t);
 }
 
 int tbfp_auth(struct tbfp *t)
