@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 09:30:09 +0000
+Subject: [PATCH] misc: tb371fc-fp: load the program afresh for every user
+
+The program loses memory with every start of the sensor: after 15 of them
+it failed in the next request to enrol, and every later request was
+refused until it was loaded again. fprintd starts the sensor each time it
+is used, so this would come up within a day.
+
+Load the program again when the device is opened after use. Keep the image
+in memory for that, because 12 MB of contiguous memory are hard to get
+later. This also replaces the handling of a call that did not end
+properly, which missed a call that the secure world refused outright.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/misc/tb371fc-fp.c | 110 ++++++++++++++++++++++++++------------
+ 1 file changed, 77 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/misc/tb371fc-fp.c b/drivers/misc/tb371fc-fp.c
+index 4806d9f2b..e3f06fd42 100644
+--- a/drivers/misc/tb371fc-fp.c
++++ b/drivers/misc/tb371fc-fp.c
+@@ -61,8 +61,13 @@ struct tb371fc_fp {
+ 	struct mutex lock;	/* the program and its message buffers */
+ 	bool in_use;
+ 	bool ready;		/* the program runs and has its buffers */
+-	bool failed;		/* the program did not end a call properly */
++	bool used;		/* the program has had a request since its start */
+ 	u32 app_id;
++	struct qcom_tzmem_pool *image_pool;
++	void *image_memory;
++	phys_addr_t image;	/* the program as it is loaded, kept for the next start */
++	size_t image_size;
++	size_t mdt_size;
+ 	struct qcom_tzmem_pool *pool;
+ 	void *req;
+ 	void *rsp;
+@@ -183,21 +188,30 @@ err:
+ 	return ret;
+ }
+ 
+-static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
++static void tb371fc_fp_free_image(void *data)
++{
++	struct tb371fc_fp *fp = data;
++
++	if (!fp->image_memory)
++		return;
++	qcom_tzmem_free(fp->image_memory);
++	qcom_tzmem_pool_free(fp->image_pool);
++	fp->image_memory = NULL;
++}
++
++static int tb371fc_fp_read_image(struct tb371fc_fp *fp)
+ {
+ 	const struct firmware *fw[FP_MAX_SEGMENTS + 1] = {};
+ 	struct qcom_tzmem_pool_config config = { .policy = QCOM_TZMEM_POLICY_STATIC };
+-	struct qcom_scm_qseecom_resp res = {};
+ 	struct qcom_tzmem_pool *pool;
+-	size_t size = 0, at = 0;
++	size_t size = 0, at;
+ 	unsigned int i, n = 0;
+ 	char name[48];
+-	void *memory, *image;
++	void *memory;
+ 	phys_addr_t phys;
+ 	int ret;
+ 
+-	/* left over if an earlier stop failed */
+-	if (!qcom_scm_qseecom_app_get_id(FP_APP_NAME, &fp->app_id))
++	if (fp->image_memory)
+ 		return 0;
+ 
+ 	ret = firmware_request_nowarn(&fw[0], FP_FW_PATH ".mdt", fp->dev);
+@@ -235,32 +249,53 @@ static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
+ 
+ 	memory = qcom_tzmem_alloc(pool, config.initial_size, GFP_KERNEL);
+ 	if (!memory) {
++		qcom_tzmem_pool_free(pool);
+ 		ret = -ENOMEM;
+-		goto out_pool;
++		goto out;
+ 	}
+ 	phys = qcom_tzmem_to_phys(memory);
+-	image = memory + (ALIGN(phys, SZ_2M) - phys);
++	at = ALIGN(phys, SZ_2M) - phys;
++	fp->image = phys + at;
+ 	for (i = 0; i <= n; i++) {
+-		memcpy(image + at, fw[i]->data, fw[i]->size);
++		memcpy(memory + at, fw[i]->data, fw[i]->size);
+ 		at += fw[i]->size;
+ 	}
++	fp->image_pool = pool;
++	fp->image_memory = memory;
++	fp->image_size = size;
++	fp->mdt_size = fw[0]->size;
++	ret = 0;
++out:
++	for (i = 0; i < ARRAY_SIZE(fw); i++)
++		release_firmware(fw[i]);
++	return ret;
++}
+ 
+-	ret = qcom_scm_qseecom_app_start(qcom_tzmem_to_phys(image), fw[0]->size, size, &res);
++static int tb371fc_fp_start_app(struct tb371fc_fp *fp)
++{
++	struct qcom_scm_qseecom_resp res = {};
++	int ret;
++
++	/* left over if an earlier stop failed */
++	if (!qcom_scm_qseecom_app_get_id(FP_APP_NAME, &fp->app_id))
++		return 0;
++
++	ret = tb371fc_fp_read_image(fp);
++	if (ret)
++		return ret;
++
++	ret = qcom_scm_qseecom_app_start(fp->image, fp->mdt_size, fp->image_size, &res);
+ 	if (!ret)
+ 		ret = tb371fc_fp_finish(fp, &res, false, NULL);
+-	if (ret)
++	if (ret) {
+ 		dev_err(fp->dev, "secure world refused the program: %d, code %lld, at %pa\n", ret,
+-			(s64)res.result, &phys);
+-	else
+-		fp->app_id = res.data;
++			(s64)res.result, &fp->image);
++		return ret;
++	}
+ 
+-	qcom_tzmem_free(memory);
+-out_pool:
+-	qcom_tzmem_pool_free(pool);
+-out:
+-	for (i = 0; i < ARRAY_SIZE(fw); i++)
+-		release_firmware(fw[i]);
+-	return ret;
++	fp->app_id = res.data;
++	fp->used = false;
++	return 0;
+ }
+ 
+ static void tb371fc_fp_stop_app(struct tb371fc_fp *fp)
+@@ -321,16 +356,25 @@ static int tb371fc_fp_alloc_buffers(struct tb371fc_fp *fp)
+ }
+ 
+ /*
+- * Starting the program takes 12 MB of contiguous memory for a moment. That is
+- * easy to get at boot and hard later, so the program stays loaded.
++ * The program loses memory with every start of the sensor and fails after some
++ * 15 of them, so each user gets a freshly loaded one. The 12 MB of contiguous
++ * memory for that are easy to get at boot and hard later: keep them.
+  */
+ static int tb371fc_fp_prepare(struct tb371fc_fp *fp)
+ {
+ 	int ret;
+ 
+-	if (fp->ready)
++	if (fp->ready && !fp->used)
+ 		return 0;
+ 
++	if (fp->ready) {
++		tb371fc_fp_stop_app(fp);
++		ret = tb371fc_fp_start_app(fp);
++		if (ret)
++			goto err_services;
++		return 0;
++	}
++
+ 	ret = tb371fc_fp_alloc_buffers(fp);
+ 	if (ret)
+ 		return ret;
+@@ -342,10 +386,10 @@ static int tb371fc_fp_prepare(struct tb371fc_fp *fp)
+ 		goto err_services;
+ 
+ 	fp->ready = true;
+-	fp->failed = false;
+ 	return 0;
+ 
+ err_services:
++	fp->ready = false;
+ 	tb371fc_fp_withdraw_services(fp);
+ err_buffers:
+ 	tb371fc_fp_free_buffers(fp);
+@@ -396,8 +440,6 @@ static int tb371fc_fp_open(struct inode *inode, struct file *file)
+ 	if (fp->in_use)
+ 		return -EBUSY;
+ 
+-	if (fp->failed)
+-		tb371fc_fp_unprepare(fp);
+ 	ret = tb371fc_fp_prepare(fp);
+ 	if (ret)
+ 		return ret;
+@@ -421,8 +463,8 @@ static int tb371fc_fp_release(struct inode *inode, struct file *file)
+ 	guard(mutex)(&fp->lock);
+ 
+ 	disable_irq(fp->irq);
+-	if (fp->pending && tb371fc_fp_finish(fp, &fp->res, false, NULL))
+-		fp->failed = true;
++	if (fp->pending)
++		tb371fc_fp_finish(fp, &fp->res, false, NULL);
+ 	fp->pending = false;
+ 	gpiod_set_value_cansleep(fp->reset, 1);
+ 	regulator_disable(fp->vdd);
+@@ -445,6 +487,7 @@ static int tb371fc_fp_begin(struct tb371fc_fp *fp, struct tb371fc_fp_xfer *xfer)
+ 	fp->table->size = cpu_to_le32(xfer->data_len);
+ 
+ 	fp->res = (struct qcom_scm_qseecom_resp){};
++	fp->used = true;
+ 	return qcom_scm_qseecom_app_request(fp->app_id, qcom_tzmem_to_phys(fp->req),
+ 					    xfer->req_len, qcom_tzmem_to_phys(fp->rsp),
+ 					    xfer->rsp_len, qcom_tzmem_to_phys(fp->table),
+@@ -483,10 +526,8 @@ static int tb371fc_fp_xfer(struct tb371fc_fp *fp, struct tb371fc_fp_xfer *xfer)
+ 
+ 	xfer->service_id = 0;
+ 	ret = tb371fc_fp_finish(fp, &fp->res, xfer->service_len, &xfer->service_id);
+-	if (ret < 0) {
+-		fp->failed = true;
++	if (ret < 0)
+ 		return ret;
+-	}
+ 	if (ret) {
+ 		i = tb371fc_fp_find_service(fp, fp->res.data);
+ 		fp->pending = true;
+@@ -605,6 +646,9 @@ static int tb371fc_fp_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "no interrupt\n");
+ 
++	ret = devm_add_action(dev, tb371fc_fp_free_image, fp);
++	if (ret)
++		return ret;
+ 	ret = devm_add_action(dev, tb371fc_fp_unprepare, fp);
+ 	if (ret)
+ 		return ret;
