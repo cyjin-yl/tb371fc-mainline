@@ -39,16 +39,46 @@ Patches 0062 to 0064, `drivers/misc/tb371fc-fp.c`, interface in `include/uapi/li
 - **Firmware:** `goodixfp.mdt` and `goodixfp.b00` to `.b07` from the directory `image` of the tablet's modem partition, in `/usr/lib/firmware/lenovo/tb371fc/`.
 - [`fingerprint/fp-open-test.py`](../fingerprint/fp-open-test.py) opens and closes the device and counts interrupts. It sends no request.
 
+## Protocol
+
+Learned on 2026-12-24 from the inputs and outputs of the stock library, with [`fingerprint/trace/`](../fingerprint/trace/): the library runs in a sandbox on Fedora, without Android, and our own `libQSEEComAPI.so`, `libion.so` and preloaded shim stand between it and the device. Without the real program (`go.sh`) the tools answer everything with zeros. With it (`real.py COMMANDS ...`) only the listed commands get through.
+
+**The sensor answers** (image `audit2`): it is found, its factory data is read over the secure world's own bus, its interrupts are processed, and the requests to authenticate and to enrol are accepted. The program asked Linux for no service so far.
+
+- **Request:** 128 bytes. Words 0 and 1: physical address of the shared buffer (the driver fills it in). Word 2: a counter from 1. Word 3: 1, for command 109 2, for 1101 3. Word 4: a time. Word 8: the command. Word 9: length of its data. **Answer:** 64 bytes, zero so far. The results are in the shared buffer, 1,597,440 bytes; the data of a command starts there at byte 0.
+- **The meaning in this table is our reading** of when the library sends the command:
+
+| Command | Data | When |
+|---|---|---|
+| 109 | 0x100 | at the start: hands over the key that signs Android's authentication tokens, wrapped by `keymaster64`. We refuse it; the rest works without it so far |
+| 1000 | 0x220 | first one: finds the sensor, returns its parameters |
+| 1001 | 0x158 | start of the sensor, returns its factory data (**a unique number, do not publish**) |
+| 1005 | 0x64 | end of the start |
+| 1111 | 0xc3568 | parameters of the matching algorithm, from the library |
+| 1109 | 0xb4 | last one of the start |
+| 1002 | 0x60 | before the program is unloaded |
+| 1014 | 0x64 | choose the group |
+| 1006, 1007 | 0x68, 0xb0 | before enrolment: returns a challenge; enrol, with the authentication token |
+| 1010 | 0x78 | authenticate |
+| 1016 | 0x4ffa8 | after every interrupt of the sensor: returns its reason |
+| 1101 | 0xc87c | about 0.1 s after a request has started |
+
+- **Kernel interface of the vendor's driver** (GPL, `gf_spi.c`): 0x6702 reset, 0x6703 and 0x6704 interrupt on and off, 0x40046705 and 0x6706 SPI clock on and off. Interrupts arrive as netlink messages with a first byte of 1. Our driver needs no clock call: the program works without it.
+- **`NOTIFY 1` with 1001 is not an error.** Type 1 is "acquired", and 1001 comes also when every answer is faked as success. We take it for "waiting for the finger".
+
+## Can a test touch the fingerprints enrolled in Android?
+
+No, as far as we can see. The stock library keeps its files below `/data`, which is encrypted and not mounted here, and in the sandbox `/data` is an empty memory file system. The program itself can store something only through a service in Linux, files as well as RPMB, and the kernel driver refuses all of them and reports the first one. So what is enrolled in a test exists only until the device is closed.
+
 ## Plan
 
-1. **Protocol of `goodixfp`.** It is not known. Everything that runs every day stays in the kernel driver and a small fprintd backend; there will be no Android container for that (the user's decision, 2026-12-24: too heavy). If the messages have to be learned from inputs and outputs, as for the NPU, the stock service runs once for that purpose only.
-2. **Listener services,** as far as the program needs them.
-3. **fprintd:** a backend, so that GNOME can enrol and log in.
+1. **Enrolment with a finger,** and what the program does about the token that nobody has signed.
+2. **Services,** if the program needs them to keep templates. RPMB stays refused.
+3. **fprintd:** a small backend, so that GNOME can enrol and log in. No Android container (the user's decision, 2026-12-24: too heavy). Open: whether it speaks this protocol itself or keeps calling the stock library.
 
 ## Open questions
 
-- Which listener services `goodixfp` needs once it gets requests; for the start it needs none. If it stores the templates through them, `qseecomd` or a replacement has to run. RPMB must not be written in a test.
-- Whether templates enrolled in Android could be touched by a test. **Settle this before the first enrolment.**
+- Whether `goodixfp` enrols without a signed authentication token. In Android the token comes from the lock screen's PIN; Linux has nothing that signs one.
 - Unlocking the login keyring needs the password, so after a fingerprint login the keyring stays locked until the password is typed once.
 
 `goodixfp` and the vendor libraries stay on the tablet and are never committed.

@@ -1,11 +1,11 @@
 # Handoff: current state
 
-State of 2026-12-24, 15:50. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
+State of 2026-12-24, 16:30. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
 
 ## On the tablet
 
-- Image **`fp1`** in `recovery_a` (sha256 `bc4b1c6a…8a90a4f`): v7.3.10 with every patch up to 0064. Flashed and booted on 2026-12-24.
-- Rollback: `~/tb-update/recovery_a-before-tb371fc-fp1.img` on the tablet (that is `qsee1`).
+- Image **`audit2`** in `recovery_a` (sha256 `31cd9492…8323f68c`): v7.3.10 with every patch up to 0072. Flashed and booted on 2026-12-24.
+- Rollback: `~/tb-update/recovery_a-before-tb371fc-audit2.img` on the tablet (that is `audit1`: the same without a working lens and temperature zones), then `...-audit1.img` (`fp1`).
 - After the boot: no failed unit, not tainted, five kernel lines at warning level or above, both cameras listed, sensor client, cover service and screen service running.
 - **The memory-load hang is solved** since v7.3.10 ([the cause](hang-testing.md#the-cause)). No work is open on it. If a freeze ever comes back, first check that the DTB comes from the same build as the kernel.
 
@@ -16,16 +16,16 @@ State of 2026-12-24, 15:50. Read this first when you take over. How each point w
 | Display | 144 Hz, automatic brightness (user) |
 | Touch, pen, keyboard cover | Work |
 | Pen charging | Driver runs since `pen1`; not rechecked on `quiet1` or `mode1` |
-| Cameras | Both stream, colours right (user) |
+| Cameras | Both stream, colours right (user). The focus motor of the rear camera moves since `audit2`; autofocus was not tried |
 | Speakers | Worked on earlier images; on `quiet1` only the devices were checked |
-| Microphone | The user suspects a fault. Two differences from stock are known: [microphone](#microphone) |
+| Microphone | As stock since `audit2`: two microphones, stock gains. Not listened to yet: [microphone](#microphone) |
 | Wi-Fi, Bluetooth, SD card, UFS, 3 A charging, suspend | Work |
 | NPU | Runs networks; the open compiler's 10 test networks give the reference bytes ([npu.md](npu.md)) |
 | Sensors | Values arrive; the cover works as a lid switch; with the keyboard off the picture turns (user, `mode1`), without an animation ([sensors.md](sensors.md)) |
 
 ## Open, in this order
 
-1. **Fingerprint reader.** The kernel driver runs: supply, reset, interrupt, start and stop of the secure program. Next: the messages that the program understands. Plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** The sensor answers, and requests to enrol and to authenticate are accepted. Next: a finger. Protocol and plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
@@ -35,18 +35,33 @@ State of 2026-12-24, 15:50. Read this first when you take over. How each point w
 
 ## Microphone
 
-Found by comparing with the stock `mixer_paths_qrd.xml` on 2026-12-24. Nothing was recorded, so none of this is proven to be what the user hears.
+Set up as in the stock `mixer_paths_qrd.xml` on 2026-12-24 (patches 0065 and 0066, `settings/audio`): AMIC1 on ADC1 and AMIC5 on ADC4, 9 dB analog and 12 dB digital gain. Before, only AMIC1 ran, with 30 dB analog.
 
-| | Stock | Here |
+- Checked on the tablet: the controls have these values, PipeWire lists "Internal microphones", no error in the logs. **Nothing was recorded,** so the user's ear has to judge. If it is too quiet, raise `ADC1 Volume` and `ADC4 Volume` together (1.5 dB per step).
+- The WirePlumber rule that declared the second channel silent is gone.
+- The rule that forces S16LE should not be needed any more: `sm8250_be_hw_params_fixup()` of 7.3 fixes the back end to S16LE. Not tried without it.
+
+## Comparison with the stock kernel
+
+On 2026-12-24 every driver and the device tree were compared with the stock source and the stock device tree.
+
+**Fixed** (0067 to 0072): damaged touch reports are dropped; the touch firmware learns about the charger; only bit 0 says that the cover is attached; the lens and its supplies; at most 1.8 A out of the USB port; USB 2 PHY tuning; the charger takes its input away when a full battery's voltage creeps up; it charges slower when the case is above 42 °C. Of these, only the lens, the temperature readings and normal charging were seen to work; the others have no test that would show them.
+
+**Different, and still open:**
+
+| What | Stock | Here |
 |---|---|---|
-| Microphones | two: AMIC1 on ADC1, AMIC5 on ADC4, both in the TX_3 stream | AMIC1 only; the second channel is silent |
-| Analog gain (`ADC1 Volume`, 1.5 dB per step) | 6, that is 9 dB | 20, that is 30 dB |
-| Digital gain (`TX_DEC0 Volume`, 84 is 0 dB) | 96, 12 dB | 96, 12 dB |
-
-- **21 dB more gain than stock** can clip near or loud voices, and lifts the noise. It was raised on 6.12 because the level was low there.
-- **The second microphone** needs its route in the device tree and in the sound profile. On 6.12 two active SoundWire ports corrupted the stream; not tried on 7.3.
-- The WirePlumber rule that forces S16LE should not be needed any more: `sm8250_be_hw_params_fixup()` of 7.3 fixes the back end to S16LE. Not tried without it.
-- The tablet still has the sound profile of 12-18, not the one from `settings/audio`.
+| Charger watchdog | armed | off (`wd-cfg` 0x00). First find out how charging comes back after it has fired |
+| Speaker TDM sync mode | 0 | 1. Sound comes out; compare by ear |
+| Cover while the screen is off | is told so | is not told |
+| Battery level of the cover | from its report | not read |
+| Touches at the edge | firmware knows the orientation | not told |
+| Antenna switch supplies L16A and L5C | requested | not requested. Compare the signal strength |
+| SD card pins | 16 mA, pull-ups | as the boot loader leaves them |
+| Low battery, hot DDR | throttle | nothing |
+| USB 3 PHY | board tuning | mainline values |
+| Sound over USB-C display | yes | no link in the device tree |
+| Panel | restarts after a static discharge, wakes on double tap | neither |
 
 ## User-space helpers and what should replace them
 

@@ -10,7 +10,7 @@ struct dev { uint32_t tag, version; struct module *m; uint64_t res[12]; int (*cl
 	int (*post_enroll)(struct dev *); uint64_t (*auth_id)(struct dev *); int (*cancel)(struct dev *);
 	int (*enumerate)(struct dev *); int (*remove)(struct dev *, uint32_t, uint32_t);
 	int (*set_group)(struct dev *, uint32_t, const char *); int (*authenticate)(struct dev *, uint64_t, uint32_t); };
-static void notify(const uint32_t *m) { dprintf(2, "NOTIFY type %d data %x %x %x\n", (int)m[0], m[2], m[3], m[4]); }
+static void notify(const uint32_t *m) { dprintf(2, "NOTIFY %d (1 acquired, 3 enrolling, 5 authenticated, -1 error) data %x %x %x\n", (int)m[0], m[2], m[3], m[4]); }
 int main(int argc, char **argv, char **envp)
 {
 	void *l = dlopen("fingerprint.default.so", 2);
@@ -35,7 +35,7 @@ int main(int argc, char **argv, char **envp)
 		t.challenge = d->pre_enroll(d);
 		dprintf(2, "pre_enroll %s\n", t.challenge ? "gave a challenge" : "gave 0");
 		t.type = 1u << 24;	/* password, big endian */
-		dprintf(2, "enroll = %d\n", d->enroll(d, &t, 0, 60));
+		dprintf(2, "enroll = %d\n", d->enroll(d, &t, 0, 600));
 	}
 	sleep(argc > 2 ? atoi(argv[2]) : 2);
 	dprintf(2, "close = %d\n", d->close(d));
