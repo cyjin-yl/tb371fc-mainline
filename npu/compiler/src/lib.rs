@@ -8,6 +8,7 @@
 
 pub mod drm;
 pub mod emit;
+pub mod few;
 pub mod graph;
 pub mod network;
 pub mod plan;

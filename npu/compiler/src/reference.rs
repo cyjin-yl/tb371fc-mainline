@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The same graph in software, with integers.
 
-use crate::graph::{Graph, Op, Shape};
-use crate::network::factors;
+use crate::graph::{Graph, Op, Shape, Weights};
+use crate::network::{factors, steps};
+use crate::plan::LayerPlan;
 use crate::quant::{self, Output};
 use crate::{Result, fail};
 
@@ -25,13 +26,43 @@ fn shift(x: i64, by: u32, round: bool) -> i64 {
     if round && by > 0 { (x + (1 << (by - 1))) >> by } else { x >> by }
 }
 
-fn output(sum: i64, o: &Output, r: Rounding) -> u8 {
+fn output(sum: i64, o: &Output, r: Rounding, most: i64) -> i64 {
     let x = shift(sum, o.e1, r.first).clamp(-32768, 32767);
-    (shift(x * i64::from(o.m), o.e2, r.second) + i64::from(o.zo)).clamp(0, 255) as u8
+    (shift(x * i64::from(o.m), o.e2, r.second) + i64::from(o.zo)).clamp(0, most)
 }
 
-/// Run the graph on NHWC bytes.
+/// The output stage of a layer.
+enum Stage {
+    One(Output),
+    /// To 16 bits, then to 8 bits: the form for few channels.
+    Two(Output, Output),
+}
+
+impl Stage {
+    fn apply(&self, sum: i64, r: Rounding) -> u8 {
+        match self {
+            Stage::One(o) => output(sum, o, r, 255) as u8,
+            Stage::Two(a, b) => {
+                let middle = output(sum, a, r, 65535) - i64::from(b.zi);
+                output(middle, b, r, 255) as u8
+            }
+        }
+    }
+}
+
+/// Run the graph on NHWC bytes. For the form for few channels see [`run_plans`].
 pub fn run(graph: &Graph, input: &[u8], rounding: Rounding) -> Result<Vec<u8>> {
+    run_plans(graph, &[], input, rounding)
+}
+
+/// The same for the plans of a compiled network. Only the form for few channels
+/// changes the result: it rounds twice.
+pub fn run_plans(
+    graph: &Graph,
+    plans: &[LayerPlan],
+    input: &[u8],
+    rounding: Rounding,
+) -> Result<Vec<u8>> {
     let shapes = graph.shapes()?;
     let (mut from, outs) = factors(graph)?;
     let (h, w, d) = graph.input;
@@ -39,13 +70,16 @@ pub fn run(graph: &Graph, input: &[u8], rounding: Rounding) -> Result<Vec<u8>> {
         fail!("the input has {} bytes, expected {h}x{w}x{d}", input.len());
     }
     let mut data = input.to_vec();
-    for ((l, s), o) in graph.layers.iter().zip(&shapes).zip(&outs) {
+    for (i, ((l, s), o)) in graph.layers.iter().zip(&shapes).zip(&outs).enumerate() {
         data = match &l.op {
             Op::Conv { weights, out, .. } | Op::Depthwise { weights, out } => {
                 let bias = quant::bias(&weights.bias, from, weights.range.quant()?)?;
                 from = out.quant()?;
                 let depthwise = matches!(l.op, Op::Depthwise { .. });
-                weighted(&data, s, &weights.data, &bias, o, depthwise, rounding)
+                let two = plans.get(i).map_or(Ok(None), |p| steps(graph, i, p))?;
+                let stage = two.map_or(Stage::One(*o), |(a, b)| Stage::Two(a, b));
+                let one = |sum| stage.apply(sum, rounding);
+                weighted(&data, s, weights, &bias, o, depthwise, &one)
             }
             Op::MaxPool => max_pool(&data, s),
         };
@@ -68,13 +102,14 @@ fn window(s: &Shape, y: u32, x: u32, mut f: impl FnMut(usize, usize)) {
 fn weighted(
     data: &[u8],
     s: &Shape,
-    weights: &[u8],
+    weights: &Weights,
     bias: &[i32],
     o: &Output,
     depthwise: bool,
-    rounding: Rounding,
+    finish: &dyn Fn(i64) -> u8,
 ) -> Vec<u8> {
     let (d, oc) = (s.d as usize, s.o as usize);
+    let weights = &weights.data;
     let mut out = Vec::with_capacity((s.oh * s.ow) as usize * oc);
     let mut sums = vec![0i64; oc];
     let (zi, zw) = (i64::from(o.zi), i64::from(o.zw));
@@ -99,7 +134,7 @@ fn weighted(
                     }
                 }
             });
-            out.extend(sums.iter().map(|&a| output(a, o, rounding)));
+            out.extend(sums.iter().map(|&a| finish(a)));
         }
     }
     out
