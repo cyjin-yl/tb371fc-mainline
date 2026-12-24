@@ -1,12 +1,12 @@
 # Handoff: current state
 
-State of 2026-12-24, 17:15. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
+State of 2026-12-24, 18:25. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
 
 ## On the tablet
 
-- Image **`hap3`** in `recovery_a` (sha256 `8b6b0370…577d3946`): v7.3.10 with every patch up to 0076. Flashed and booted on 2026-12-24.
-- Rollback: `~/tb-update/recovery_a-before-tb371fc-hap3.img` on the tablet (that is `hap2`: the same with the first version of patch 0076).
-- After the boot: no failed unit, not tainted, six kernel lines at warning level or above (the usual five and one "invalid ipcrouter packet").
+- Image **`hap4`** in `recovery_a` (sha256 `1846ea8c…5f01d1d`): v7.3.10 with every patch up to 0077. Flashed and booted on 2026-12-24.
+- Rollback: `~/tb-update/recovery_a-before-tb371fc-hap4.img` on the tablet (that is `hap3`: the same without patch 0077, so the fingerprint program fails after about 15 starts).
+- After the boot: no failed unit, not tainted, five kernel lines at warning level or above.
 - **The memory-load hang is solved** since v7.3.10 ([the cause](hang-testing.md#the-cause)). No work is open on it. If a freeze ever comes back, first check that the DTB comes from the same build as the kernel.
 
 ## What works, and how it is known
@@ -26,7 +26,7 @@ State of 2026-12-24, 17:15. Read this first when you take over. How each point w
 
 ## Open, in this order
 
-1. **Fingerprint reader.** Enrolling and recognising work with the stock library in a sandbox; another finger is refused. Next: a `libfprint` driver, so that GNOME can use it. Protocol and plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed and `fprintd` finds the reader. No finger has touched it through this driver yet; with the stock library enrolling and recognising worked. Next: take over the enrolment with `tb371fc-fp-adopt` (the user has to name the finger), test it with that finger and another one, and only then switch on the login. Protocol and plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
