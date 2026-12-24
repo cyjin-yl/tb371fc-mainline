@@ -4,8 +4,8 @@ State of 2026-12-24, 15:00. Read this first when you take over. How each point w
 
 ## On the tablet
 
-- Image **`mode1`** in `recovery_a` (sha256 `8bb501cb…09483d`): v7.3.10 with every patch up to 0060. Flashed and booted on 2026-12-24.
-- Rollback: `~/tb-update/recovery_a-before-tb371fc-mode1.img` on the tablet (that is `quiet1`).
+- Image **`qsee1`** in `recovery_a` (sha256 `4f04fb62…d69db6`): v7.3.10 with every patch up to 0061. Flashed and booted on 2026-12-24.
+- Rollback: `~/tb-update/recovery_a-before-tb371fc-qsee1.img` on the tablet (that is `mode1`).
 - After the boot: no failed unit, not tainted, five kernel lines at warning level or above, both cameras listed, sensor client, cover service and screen service running.
 - **The memory-load hang is solved** since v7.3.10 ([the cause](hang-testing.md#the-cause)). No work is open on it. If a freeze ever comes back, first check that the DTB comes from the same build as the kernel.
 
@@ -24,7 +24,7 @@ State of 2026-12-24, 15:00. Read this first when you take over. How each point w
 
 ## Open, in this order
 
-1. **Fingerprint reader.** Loading the secure program is written, not run: the stock secure program is on the tablet, and the secure world answers the interface of mainline's QSEECOM driver. Plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** The stock secure program loads and unloads on our kernel (2026-12-24). Next: the kernel driver for supply, reset, interrupt and requests. Plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
