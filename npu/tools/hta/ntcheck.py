@@ -37,23 +37,41 @@ def decisions(spec, net):
     """what the sample chose, in the form that ntformat.network() takes"""
     for l in spec['layers']:
         if l['op'] not in nf.OPS: raise nf.Unsupported('operation ' + l['op'])
-    layers, recs = parse(net); ch = []
-    where = {}; todo = list(enumerate(spec['layers'])); mine = []; k = 0
-    for j, l in todo:               # one layer of the file for each operation, or two
+    layers, recs = parse(net); ch = []; ni = len(spec['inputs'])
+    place = {a: (j, v) for j, r in enumerate(recs) for a, v in r}         # block address -> (record, value)
+    spot = lambda i, c: place[layers[i][2][c] + 16]
+    where = {}; mine = []; k = 0; T = [None] * ni        # T: where the tensors are (None: network input)
+    pooled = lambda i, o: dict(ow=o[11], nx=o[14] + 1, nout=o[19] + 1, yt=(o[15] & 0xffff) + 1)
+    for j, l in enumerate(spec['layers']):               # one layer of the file for each operation, or more
+        src = l.get('from', [len(T) - 1 if j else 0])
+        if l['op'] in ('add', 'concat'):
+            copies = []; at = []
+            for s in src:
+                n, b, _ = layers[k]; copied = n == 22 and (T[s] is None or T[s] == spot(k, 1) and (l['op'] == 'add' or b[5][9] != b[5][11] * (b[5][12] + 1)))
+                if T[s] is None and not copied: raise nf.Unsupported('no copy of an input')
+                copies.append(pooled(k, b[5]) if copied else None); at.append(k); k += copied
+            c = dict(copies=copies)
+            if l['op'] == 'add':
+                n, b, _ = layers[k]
+                if n != 24: raise nf.Unsupported('other form of add')
+                a = b[1][17]
+                begin = [T[s] if q is None else spot(i, 5) for s, q, i in zip(src, copies, at)]; first = begin[1][1] < begin[0][1]
+                c.update(first=int(first), a=a, nin=b[1][29] + 1, nout=b[5][19] + 1, e=code_steps(net, k), at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
+            elif j == len(spec['layers']) - 1:
+                if layers[k][0] != 22: raise nf.Unsupported('concat that packs channels')
+                c.update(pooled(k, layers[k][1][5])); k += 1
+            else: T.append(spot(k, 1 if layers[k][0] in (22, 26, 33) else 0 if layers[k][0] == 35 else 2))
+            ch.append(c); continue
+        if k >= len(layers): raise nf.Unsupported('operations became one layer')
         two = l['op'] == 'conv' and k + 1 < len(layers) and layers[k][0] == 33
-        mine.append((j, l, k, two)); k += 1 + two
+        ch.append(None); mine.append((j, l, k, two)); k += 1 + two; T.append(spot(k - 1, 5))
     if k != len(layers) and not (layers[0][0] == 33 and layers[1][0] == 33): raise nf.Unsupported('one operation became several layers')
     for _, l, i, two in mine:
         n, b, at = layers[i]
         if two:
             if layers[i + 1][0] != 22: raise nf.Unsupported('16 bit values between two operations')
             if layers[i + 1][1][1][20]: raise nf.Unsupported('the pass that packs has parts in x')
-            planar(l, b, layers[i + 1][1], ch)
-            for b, at in ((x[1], x[2]) for x in layers[i:i + 2]):
-                for c, o in at.items():
-                    first = b is layers[0][1]; last = b is layers[-1][1]
-                    where[o + 16] = 'const' if c in (0, 2) else 'in' if c == 1 and first else 'out' if c == 5 and last else 'inter'
-            continue
+            ch[_] = planar(l, b, layers[i + 1][1]); continue
         inp = b[0 if n == 35 else 1 if l['op'] in ('dwconv', 'maxpool', 'avgpool') else 2]
         if len(inp) < 35: raise nf.Unsupported('other input block')
         if inp[20] != b[5][14]: raise nf.Unsupported('parts in x differ')
@@ -63,33 +81,52 @@ def decisions(spec, net):
             w = b[0 if S in 'BD' else 1]; g = 1 + (inp[2] >> 29 & 1); gr = ((inp[2] >> 20 & 0x7f) + 1) // 2
             kh = l.get('k', [3, 3])[0]; Dn = nf.up(depth(spec, _), 32) // g
             q = gr // g if S in 'BD' else Dn
-            ch.append(dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
+            ch[_] = (dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
                            yt=(b[5][15] & 0xffff) + 1, ow=b[5][11], nx=b[5][14] + 1, nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
-        else: ch.append(dict(ow=b[5][11], nx=b[5][14] + 1, nout=b[5][19] + 1, yt=(b[5][15] & 0xffff) + 1))
+        else: ch[_] = pooled(i, b[5])
+    # which record is for which tensor
+    kind = {}
+    for i, (n, b, at) in enumerate(layers):
         for c, o in at.items():
-            where[o + 16] = 'in' if b[c] is inp and i == 0 else 'out' if c == 5 and i == len(layers) - 1 else 'inter' if b[c] is inp or c == 5 else 'const'
-    order = [where[r[0][0]] for r in recs][1:]
-    inter = next((dict(r) for r in recs if where[r[0][0]] == 'inter'), {})
-    mids = [inter[layers[i][2][5] + 16] for i in range(len(layers) - 1)]
-    return ch, order, mids
+            isin = c == (0 if n == 35 else 2 if n in (39, 54, 57, 42) else 1)
+            kind.setdefault(place[o + 16][0], set()).add('out' if c == 5 else 'in' if isin else 'const')
+    order = []; seen = 0
+    for j in range(len(recs)):
+        if kind[j] == {'in'}: order.append('in%d' % seen); seen += 1
+        else: order.append('inter' if len(kind[j]) == 2 else next(iter(kind[j])))
+    info = nf.network(spec, ch, values=lambda w, n, bits=8: [0] * n, order=order)[2]
+    if seen != ni: raise nf.Unsupported('unused input')
+    mids = [place[loc][1] - o for loc, o in info['first'] if loc in place]
+    return ch, order, mids if len(mids) == len(info['first']) else None
 
-def planar(l, b, c, ch):
+def code_steps(net, k):
+    """slots at once of an add layer: from the stride of its output loop"""
+    c = words(net[64:64 + words(net[:64])[5]]); at = 16
+    for _ in range(k): at += c[at] // 4
+    return (c[at + 12 + 4 * 10 + 3] & 0x3ffff) >> 6
+
+def planar(l, b, c):
     """decisions of a convolution with few channels, from the blocks of its two layers"""
     i, o = b[1], b[5]; same = l.get('pad', 'same') == 'same'
     x = dict(schedule='planar', yt=(o[15] & 0xffff) + 1, nx=o[14] + 1, ox=o[9] // o[11], nin=(i[29] & 0xffff) + 1, nout=o[19] + 1,
              yt2=(c[5][15] & 0xffff) + 1, nin2=c[1][29] + 1, nout2=c[5][19] + 1, ow=c[5][11])
     if i[24] or i[25]: x['shift'] = True
-    ch.append(x)
+    return x
 
 def depth(spec, i):
-    d = spec['inputs'][0][2]
-    for l in spec['layers'][:i]: d = l.get('out', d) if l['op'] == 'conv' else d
-    return d
+    """channels that operation i reads"""
+    T = [s[2] for s in spec['inputs']]; n = len(T)
+    for k, l in enumerate(spec['layers'][:i + 1]):
+        d = [T[a] for a in l.get('from', [len(T) - 1 if k else 0])]
+        T.append(l['out'] if l['op'] == 'conv' else sum(d) if l['op'] == 'concat' else d[0])
+    return d[0]
 
 def compare(spec, net, consts, load, patches):
     """-> dict with the bytes compared and wrong, or raises Unsupported"""
     net = net[:words(net[:64])[7]]
     ch, order, mids = decisions(spec, net)
+    for c in ch:        # the weights of an add are a free decision too
+        if c and 'at' in c and consts: v = struct.unpack_from('<64h', consts, c['at']); c['w'] = v[0], v[32]
     mine, c, info = nf.network(spec, ch, order=order, inter=mids)
     # the sample has the constants (and intermediate) addresses filled in: do the same
     a = bytearray(mine); u = info['use']
@@ -103,7 +140,7 @@ def compare(spec, net, consts, load, patches):
     r['cwrong'] = sum(x != y for x, y in zip(c.ljust(len(consts or b''), b'\0'), (consts or b'').ljust(len(c), b'\0')))
     # arguments of the load call
     if load:
-        want = sorted([u['in'][0][0], u['out'][0][0]])
+        want = sorted(a for k in u if k[:2] in ('in', 'ou') and k != 'inter' for a, _ in u[k])
         r['load'] = load['flags'] == 44 and load['first'] == 64 + words(net[:64])[5] and load['layers'] == len(info['layers']) and \
             sorted(p['loc'] for p in patches[:-1]) == want and patches[-1]['value'] == load['iova'] + load['size'] and patches[-1]['chunk'] == load['size']
     try: d = nf.network(spec, order=order, inter=mids)[0]; r['own'] = d == mine

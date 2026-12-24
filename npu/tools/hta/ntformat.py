@@ -476,36 +476,122 @@ def edgepool(l, shape, rng, ch):
     x.consts, x.shape, x.range, x.choice = (b'', table), (oh, cols, d, ow * nx), rng, dict(yt=yt, nx=nx)
     return x
 
-OPS = {'conv': conv, 'dwconv': dwconv, 'maxpool': maxpool, 'avgpool': avgpool}
+def weight_pair(sa, sb):
+    """Two 16 bit weights in the ratio of the scales (own choice; the stock compiler uses other pairs)"""
+    big, small = max(sa, sb), min(sa, sb)
+    m = min(range(8192, 0, -1), key=lambda m: abs(rnd(m * small / big) / m - small / big)); n = rnd(m * small / big)
+    return (m, n) if sa >= sb else (n, m)
+
+def slots(shape): return shape[0] * (shape[3] if len(shape) > 3 else shape[1]) * up(shape[2], 32)
+def add_parts(N, ch):
+    """slots of a part, number of parts"""
+    a = ch.get('a') or min(up(N, 4) * 4, 256); return a, up(N, a)
+
+def add(l, shape, rngs, ch, values):
+    """Sum of two tensors. It takes them as lists of slots; the second starts a*m slots after the first"""
+    c = dict(ch); a, m = add_parts(slots(shape), c); e = c.get('e') or 2; R = up(a, e)
+    nin = c.get('nin') or min(8, 512 // a); nout = c.get('nout') or min(8, 1000 // a); tag = nout * a // 4
+    if 'out_range' not in l: raise Unsupported('add without a range of the result')
+    outr = l['out_range']; sa, sb = scale(rngs[0]), scale(rngs[1])
+    wa, wb = c.get('w') or weight_pair(sa, sb)
+    e1, e2, mul = requant(max(sa, sb) / max(wa, wb), 1, outr)
+    I = level(0, 0, 2, R, m, 1, 0, tot=2 * R - 1, ctl=0xc0800000 | nin - 1 << 24, s0=2 * a, p0=hl(4 * a, 2 * e), p1=4 * a * m % 2048 << 4, p2=0x80)
+    I += level(1, 0, 2, R, m, 1, 0, s0=2)
+    I += level(2, 0, 1, R, m, 1, 0, tag=tag, s1=1)
+    I += level(3, 0, R, nout, up(m, nout), 1, 24, tot=R - 1, ctl=0x40000000 | nout - 1 << 24, s0=e, s1=1, p0=hl(0, a), p2=0x80)
+    I += [(0x7a1, 0xffffff80, 0x10a0ff if e == 2 else 0x1000ff, 0x24000000), (0x7a1, 0xffffff80, 0x10ff, 0x25000000), (0xa1, 0xffffff00, 0xd0ff, 0x26000000), (0xa1, 0xffffff00, 0x14618ff, 0x27000008),
+          (0xe1, 0xffffff00, 0xc610ff, 0x27040008), (0x121, 0xfffffe80, {2: 0x3080ff, 4: 0x7080ff, 16: 0x1f080ff}[e], 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000),
+          (4, 0xfffffffa, 0x4003, 0x29000000), (0x161, 0xfffffe80, 0xff, 0x2a000000), (0x111, zero(outr) << 18 & NONE, 0x80000 | mul << 3, 0x2b000000), ((1 << 2 * e) - 1, 0, 0, 0x2b080000)] + END
+    x = Layer(); x.code = I
+    bi = [0] * 30; bi[0] = 0x78; bi[2] = 0x88601; bi[7] = NONE; bi[15] = a * m; bi[16] = pair(a - 1); bi[17] = a; bi[18] = m - 1; bi[21] = pair(1); bi[29] = nin - 1
+    if m > 1: bi[9] = bi[10] = a
+    bb = load_const(0x38401, 4); bb[28] = tag * 128
+    bo = [0] * 22; bo[0] = 0x58; bo[2] = 0x8609; bo[5] = NONE; bo[6] = bo[11] = a; bo[7] = a * m; bo[10] = bo[17] = pair(a - 1); bo[12] = m - 1; bo[18] = 0x20000000; bo[19] = nout - 1
+    x.blocks = [(1, bi, 'in'), (2, bb, 'bias'), (0, load_const(0x38401, 4), 'weights'), (5, bo, 'out')]
+    x.cmds = START + [BLK(1), BLK(2), BLK(0), BLK(5), 0x70409, CAL, 0x10404, 0x20408, 0x100404, 0x408, 0x40404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
+    bias = -(zero(rngs[0]) * wa + zero(rngs[1]) * wb)
+    x.consts = struct.pack('<32i', *[bias] * 32).ljust(256, b'\0'), struct.pack('<64h', *[wa] * 32 + [wb] * 32)
+    x.shape, x.range, x.choice = tuple(shape), outr, dict(a=a, e=e, w=(wa, wb)); x.bytes = a * m * 32
+    return x
+
+OPS = {'conv': conv, 'dwconv': dwconv, 'maxpool': maxpool, 'avgpool': avgpool, 'add': add, 'concat': None}
 
 # ---- container --------------------------------------------------------------------------------
 def tensor_bytes(x):
     if getattr(x, 'bytes', 0): return x.bytes
     shape = x.shape; return shape[0] * shape[3] * up(shape[2], 32) * 32
 
+class Tensor:
+    """at: 'in0', 'in1' .. or 'inter'; home: None or (tensor that holds it, offset in bytes, depth groups of the holder)"""
+    def __init__(self, shape, rng, at='inter'): self.shape, self.range, self.at, self.home, self.size = tuple(shape), rng, at, None, 0
+    def place(self): return (self.home[0], self.home[1]) if self.home else (self, 0)
+
+def copy_layer(t, ch, out=None): return pool({'op': 'maxpool', 'k': [1, 1], 'stride': [1, 1]}, t.shape, t.range, ch or {}, out=out)
+
+def join(t, holder, offset, groups, ch, rng, steps):
+    """Bring tensor t into the holder: its own layer writes there, or a copy is made. -> the tensor there"""
+    if not ch and t.at == 'inter' and not t.home and (rng is None or list(t.range) == list(rng)): t.home = (holder, offset, groups); return t
+    x = copy_layer(t, {} if ch in (None, True) else ch, rng); u = Tensor(x.shape, x.range); u.size = tensor_bytes(x); u.home = (holder, offset, groups); steps.append((x, [t], u)); return u
+
 def network(spec, choices=None, values=None, order=None, inter=None):
-    """order: order of the relocation records after the input; inter: offsets of the tensors
-    between layers in the intermediate buffer (default: one after the other)."""
+    """order: order of the relocation records; inter: offsets of the intermediate tensors in their
+    buffer (default: one after the other). Inputs of a layer: 'from', numbers of tensors: first the
+    network inputs, then the results of the layers. add and concat first make copies of their inputs
+    where needed; choices of these: {'copies': [None or choices of the copy, ..], 'last': ..., ...}"""
     if values is None: from htasample import values
-    if len(spec['inputs']) != 1 or any('from' in l for l in spec['layers']): raise Unsupported('only chains')
-    shape, rng = spec['inputs'][0], spec.get('in_range', [0, 1]); L = []
+    T = [Tensor(s, spec.get('in_ranges', {}).get(str(i), spec.get('in_range', [0, 1])), 'in%d' % i) for i, s in enumerate(spec['inputs'])]
+    n = len(T); steps = []                      # steps: (layer, tensors read, tensor written)
     for i, l in enumerate(spec['layers']):
         if l['op'] not in OPS: raise Unsupported(l['op'])
-        x = OPS[l['op']](l, shape, rng, (choices or [{}] * 99)[i] or {}, values)
-        L += x if isinstance(x, list) else [x]; shape, rng = L[-1].shape, L[-1].range
-    code, dma, cmds, ncmd, nblk, consts, use = b'', [], [], 0, 0, b'', {'in': [], 'out': [], 'inter': [], 'const': []}
-    top = 0; mids = []
-    for x in L[:-1]: mids.append(top); top += up(tensor_bytes(x), 1024) * 1024
-    mids = inter or mids
-    for i, x in enumerate(L):
+        src = [T[k] for k in l.get('from', [len(T) - 1 if i else 0])]; c = (choices or [{}] * 99)[i] or {}
+        if l['op'] in ('add', 'concat'):
+            copies = c.get('copies') or [None] * len(src); c = {k: v for k, v in c.items() if k != 'copies'}; J = Tensor(src[0].shape, None); at = 0
+            if l['op'] == 'add':
+                if len(src) != 2 or src[0].shape[:3] != src[1].shape[:3]: raise Unsupported('add of different shapes')
+                N = slots(copy_layer(src[0], copies[0]).shape if copies[0] or src[0].at != 'inter' else src[0].shape); a, m = add_parts(N, c)
+                first = c.get('first', 0)       # the input that comes first in memory
+                got = [join(t, J, 0 if k == first else a * m * 32, 0, copies[k], None, steps) for k, t in enumerate(src)]
+                if any(slots(t.shape) != N or t.shape != got[0].shape for t in got): raise Unsupported('add: rows of different length')
+                J.size = 2 * a * m * 32; x = add(l, got[0].shape, [t.range for t in (src[::-1] if first else src)], c, values)
+                out = Tensor(x.shape, x.range); out.size = tensor_bytes(x); steps.append((x, [J], out)); T.append(out)
+            else:
+                if l.get('axis', 3) != 3 or any(t.shape[2] % 32 for t in src[:-1]): raise Unsupported('concat with part of a depth group')
+                rng = [min(t.range[0] for t in src), max(t.range[1] for t in src)]; D = sum(up(t.shape[2], 32) for t in src); W = set()
+                for t, k in zip(src, copies):
+                    s = join(t, J, at, D, k, rng, steps); at += s.shape[3] * up(t.shape[2], 32) * 32; W.add(s.shape[3])
+                if len(W) > 1: raise Unsupported('concat: rows of different length')
+                J.shape = s.shape[:2] + (sum(t.shape[2] for t in src),) + s.shape[3:]; J.range = rng; J.size = s.shape[0] * at; T.append(J)
+                if i == len(spec['layers']) - 1:        # the output is always written by one layer
+                    x = copy_layer(J, c); out = Tensor(x.shape, x.range); steps.append((x, [J], out))
+            continue
+        x = OPS[l['op']](l, src[0].shape, src[0].range, c, values); x = x if isinstance(x, list) else [x]
+        for y in x:
+            out = Tensor(y.shape, y.range); out.size = tensor_bytes(y); steps.append((y, src[:1], out)); src = [out]
+        T.append(out)
+    L = [s[0] for s in steps]; steps[-1][2].at = 'out'; mids = []; top = 0
+    for x, src, out in steps:                   # place the intermediate tensors in the order in which they are written
+        J = out.place()[0]
+        if J.at == 'inter' and J not in mids: mids.append(J)
+        if out.at == 'inter' and not any(J is q.place()[0] for s in steps for q in s[1]): raise Unsupported('several outputs')
+        if out.home and out.home[2]:            # a part of the depth of a larger tensor
+            b = next(b for _, b, role in x.blocks if role == 'out'); own = up(out.shape[2], 32)
+            if len(b) != 22 or b[8] % own: raise Unsupported('concat: output block')
+            b[8] = b[8] // own * out.home[2]; b[9] = b[9] // own * out.home[2]
+    for k, J in enumerate(mids):
+        J.offset = inter[k] if inter else top; top = max(top, J.offset + up(J.size, 1024) * 1024)
+    def spot(t): J, o = t.place(); return (J.at, (J.offset if J.at == 'inter' else 0) + o)
+    ins = ['in%d' % i for i in range(n)]; first = {}
+    code, dma, cmds, ncmd, nblk, consts, use = b'', [], [], 0, 0, b'', {k: [] for k in ins + ['out', 'inter', 'const']}
+    for x, src, out in steps:
         consts = consts.ljust(up(len(consts), 256) * 256, b'\0')
         x.start = len(code); ins = list(x.code) + [(NONE,) * 4] * (1 - len(x.code) % 2)
         code += struct.pack('<12I', len(ins) * 16 + 48, *[0] * 7, 1, 0, 0, 0) + b''.join(struct.pack('<4I', *y) for y in ins)
         at = {}
         for chn, b, role in x.blocks:
             at[chn] = 4 * len(dma); loc = 4 * len(dma) + 16
-            if role == 'in': use['inter' if i else 'in'].append((loc, mids[i - 1] if i else 0))
-            elif role == 'out': use['inter' if i < len(L) - 1 else 'out'].append((loc, mids[i] if i < len(L) - 1 else 0))
+            if role in ('in', 'out'): 
+                k, v = spot(src[0] if role == 'in' else out); use[k].append((loc, v)); J, o = out.place()
+                if role == 'out' and k == 'inter': first.setdefault(mids.index(J), (loc, o))
             else: use['const'].append((loc, len(consts) + (len(x.consts[0]) if role == 'weights' else 0)))
             dma += b; nblk += 1
         for y in x.cmds:
@@ -517,11 +603,11 @@ def network(spec, choices=None, values=None, order=None, inter=None):
     chunk = struct.pack('<16I', 1, 0, 0x30000, len(L) << 16 | 3, 64, nblk << 16 | 2, dma_at, ncmd << 16 | 1, cmd_at, *[0] * 7) + code
     chunk = (chunk + struct.pack('<%dI' % len(dma), *dma)).ljust(cmd_at, b'\0') + struct.pack('<%dI' % len(cmds), *cmds)
     chunk = chunk.ljust(up(len(chunk), 32) * 32, b'\0')
-    order = order or [k for k in ('out', 'inter', 'const') if use[k]]
+    order = order or [k for k in ins + ['out', 'inter', 'const'] if use[k]]
     table = b''
-    for i, k in enumerate(['in'] + order):
+    for i, k in enumerate(order):
         table += struct.pack('<HHIH', 10 + 18 * len(use[k]), i, 0, len(use[k])) + b''.join(struct.pack('<IHHHII', 1, 4, 32, 0, dma_at + loc, v) for loc, v in use[k])
-    table = table.ljust(up(len(table), 32) * 32, b'\0'); nrec = 1 + len(order); csz = len(chunk)
+    table = table.ljust(up(len(table), 32) * 32, b'\0'); nrec = len(order); csz = len(chunk)
     head_ = struct.pack('<16I', 0x72417453, 64, 0x20001, 64 + csz + 130 * nrec + len(table), 1, csz, csz, 64 + csz + len(table), nrec, 130 * nrec, 64 + csz, nrec, len(table), 0, 0, 0)
     use = {k: [(dma_at + a, v) for a, v in x] for k, x in use.items()}
-    return head_ + chunk + table, consts, dict(use=use, layers=L, order=order, inter_size=top)
+    return head_ + chunk + table, consts, dict(use=use, layers=L, order=order, inter_size=top, first=[(dma_at + a, o) for a, o in map(first.get, range(len(mids)))])
