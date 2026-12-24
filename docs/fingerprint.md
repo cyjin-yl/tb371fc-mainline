@@ -29,6 +29,8 @@ From this it follows, but is not shown: the sensor's data bus belongs to the sec
 
 ## Driver
 
+**Runs on the tablet** (2026-12-24, image `fp1`, sha256 `bc4b1c6a…8a90a4f`). Opened and closed three times: 140 to 240 ms to open, 27 ms to close, a second user gets "busy", the supply is off afterwards, nothing in the kernel log. With the sensor powered and reset, its line gives about 51 interrupts per second. Why is not known: nothing has told the sensor what to do yet. No request was sent.
+
 Patches 0062 to 0064, `drivers/misc/tb371fc-fp.c`, interface in `include/uapi/linux/tb371fc-fp.h`.
 
 - **Opening `/dev/tb371fc-fp`** (root only, one user at a time) switches the supply on, starts `goodixfp` and releases the reset. Closing it stops all of that. So nothing runs and no memory is held while nobody waits for a finger.

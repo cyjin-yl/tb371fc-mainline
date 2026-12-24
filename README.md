@@ -85,7 +85,7 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 | Stability | The memory-load freeze of 7.3.4 to 7.3.9 is gone; five kernel warnings per boot |
 | Pen charging | Driver runs; needs a recheck on the current image |
 | USB 3, USB host, DisplayPort | Enabled. USB 3 links at high speed only; the other two are untested |
-| Fingerprint reader | Not working yet; its secure program loads, the driver is next: [state and plan](docs/fingerprint.md) |
+| Fingerprint reader | Not usable yet. The kernel driver powers the sensor and runs its secure program; the messages to that program are next: [state and plan](docs/fingerprint.md) |
 
 ## Licence
 
