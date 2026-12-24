@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Code, transfer blocks and commands of one layer.
 
+use crate::few;
 use crate::graph::{Op, Shape};
 use crate::plan::{Geometry, LayerPlan, Schedule};
 use crate::quant::Output;
@@ -17,6 +18,21 @@ pub struct Job<'a> {
     pub out: Output,
     /// Width of the input in memory; larger than `shape.w` after an extra column.
     pub stride: u32,
+    /// Factors of the two steps of the form for few channels.
+    pub steps: Option<(Output, Output)>,
+}
+
+/// One layer of the file. The form for few channels has two for one operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub code: Vec<u32>,
+    /// in the order of the file, addresses 0
+    pub blocks: Vec<Block>,
+    /// commands after the one for the code
+    pub commands: &'static [u32],
+    /// bytes of the output, and bytes the hardware may write
+    pub written: usize,
+    pub room: usize,
 }
 
 /// What a transfer block moves.
@@ -39,45 +55,45 @@ pub struct Block {
 pub const ADDRESS_WORD: usize = 4;
 
 /// Two 12 bit numbers.
-fn hl(a: u32, b: u32) -> u32 {
+pub(crate) fn hl(a: u32, b: u32) -> u32 {
     ((a << 4) & 0xffff) << 16 | ((b << 4) & 0xffff)
 }
 
 /// The same 16 bits twice.
-fn pair(x: u32) -> u32 {
+pub(crate) fn pair(x: u32) -> u32 {
     (x & 0xffff) * 0x10001
 }
 
 /// One loop level: three instructions.
 #[derive(Default)]
-struct Loop {
-    n: [u32; 4],
-    e: u32,
-    tag: u32,
-    tot: u32,
-    ctl: u32,
-    s0: u32,
-    s1: u32,
-    p: [u32; 3],
+pub(crate) struct Loop {
+    pub n: [u32; 4],
+    pub e: u32,
+    pub tag: u32,
+    pub tot: u32,
+    pub ctl: u32,
+    pub s0: u32,
+    pub s1: u32,
+    pub p: [u32; 3],
     /// bits 4 to 17 of the last word of the first instruction, the rest in the second
-    again: u32,
+    pub again: u32,
 }
 
-struct Code {
-    words: Vec<u32>,
+pub(crate) struct Code {
+    pub words: Vec<u32>,
     bad: Option<String>,
 }
 
 impl Code {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Code { words: vec![0; 12], bad: None }
     }
 
-    fn op(&mut self, a: u32, b: u32, c: u32, d: u32) {
+    pub fn op(&mut self, a: u32, b: u32, c: u32, d: u32) {
         self.words.extend([a, b, c, d]);
     }
 
-    fn level(&mut self, unit: u32, l: u32, x: Loop) {
+    pub fn level(&mut self, unit: u32, l: u32, x: Loop) {
         let fits = x.n.iter().all(|&n| n > 0 && n < 1 << 16)
             && x.e < 1 << 7
             && x.tag < 1 << 11
@@ -110,11 +126,11 @@ impl Code {
         self.op(x.p[0], x.p[1], x.p[2], 0x2040_0000 | place);
     }
 
-    fn shift(&mut self, x: u32, e2: u32, place: u32) {
+    pub fn shift(&mut self, x: u32, e2: u32, place: u32) {
         self.op(0x5100_0000, 0x7_0000 | x << 10 | e2 << 5, 0, place);
     }
 
-    fn quant(&mut self, o: &Output, k: u32) {
+    pub fn quant(&mut self, o: &Output, k: u32) {
         self.op(
             (o.zi.wrapping_neg() as u32 & 0xffff) << 16 | k,
             (o.zo as u32) << 18 | (o.zw.wrapping_mul(-2) as u32 & 0x3ffff) | u32::from(o.zi > 0),
@@ -124,7 +140,7 @@ impl Code {
     }
 
     /// The last instruction and the header of the layer.
-    fn finish(mut self) -> Result<Vec<u32>> {
+    pub fn finish(mut self) -> Result<Vec<u32>> {
         if let Some(e) = self.bad {
             return Err(crate::Error(e));
         }
@@ -139,15 +155,26 @@ impl Code {
     }
 }
 
-const X80: u32 = 0x80;
+pub(crate) const X80: u32 = 0x80;
 
-/// Code of the layer, with its 48 byte header.
-pub fn code(j: &Job) -> Result<Vec<u32>> {
-    match j.op {
+/// The layers of the file for one operation.
+pub fn pieces(j: &Job) -> Result<Vec<Piece>> {
+    if j.plan.schedule == Schedule::Few {
+        return few::pieces(j);
+    }
+    let code = match j.op {
         Op::Conv { .. } => conv(j),
         Op::Depthwise { .. } => depthwise(j),
         Op::MaxPool => pool(j),
-    }
+    }?;
+    let commands = match j.op {
+        Op::Conv { .. } if matches!(j.plan.schedule, Schedule::B | Schedule::D) => HALF,
+        Op::Conv { .. } => WHOLE,
+        Op::Depthwise { .. } => DEPTHWISE,
+        Op::MaxPool => POOL,
+    };
+    let written = crate::tensor::size(j.geo.written, j.geo.ox, j.shape.o);
+    Ok(vec![Piece { code, blocks: blocks(j)?, commands, written, room: written }])
 }
 
 fn conv(j: &Job) -> Result<Vec<u32>> {
@@ -504,8 +531,30 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
     c.finish()
 }
 
+/// Output block of depthwise convolution and pooling: `ow` columns in one part, `ox` in memory.
+pub(crate) fn pool_output(ow: u32, ox: u32, nx: u32, yt: u32, ny: u32, d: u32, nout: u32) -> Block {
+    let mut u = vec![0u32; 22];
+    u[0] = 0x58;
+    u[2] = 0xa601;
+    u[5] = u32::MAX;
+    u[6] = ox;
+    u[7] = ow;
+    u[8] = ox * yt * d;
+    u[9] = ox * d;
+    u[10] = pair(ow - 1);
+    u[11] = ox;
+    u[12] = d - 1;
+    u[14] = nx - 1;
+    u[15] = pair(yt - 1);
+    u[16] = ny - 1;
+    u[17] = pair(ow * yt - 1);
+    u[18] = 0x2000_0000;
+    u[19] = nout - 1;
+    Block { role: Role::Output, channel: 5, words: u }
+}
+
 /// Transfer blocks in the order of the file, addresses 0.
-pub fn blocks(j: &Job) -> Result<Vec<Block>> {
+fn blocks(j: &Job) -> Result<Vec<Block>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
     let (d, o, k) = (s.groups_in(), s.groups_out(), s.k());
     let (w, t) = (j.stride, o / p.nt);
@@ -519,7 +568,7 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
     let together = match p.schedule {
         Schedule::A | Schedule::C | Schedule::D => d,
         Schedule::B => p.q * p.g,
-        Schedule::Single => 1,
+        Schedule::Single | Schedule::Few => 1,
     };
     i[2] = match j.op {
         Op::Conv { .. } => {
@@ -580,18 +629,8 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
 
     // Output
     let (ow, ox, yt, ny) = (z.ow, z.ox, p.yt, z.ny);
-    let mut u = vec![0u32; 22];
-    u[0] = 0x58;
-    u[5] = u32::MAX;
-    u[7] = ow;
-    u[8] = ox * yt * o;
-    u[9] = ox * o;
-    u[10] = pair(ow - 1);
-    u[11] = ox;
-    u[14] = p.nx - 1;
-    u[15] = pair(yt - 1);
-    u[16] = ny - 1;
-    u[19] = p.nout - 1;
+    let mut output = pool_output(ow, ox, p.nx, yt, ny, o, p.nout);
+    let u = &mut output.words;
     if is_conv {
         u[2] = if p.nx > 1 { 0x9a09 } else { 0xa209 };
         u[6] = ox * t;
@@ -604,16 +643,10 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
             Schedule::B => (ow * yt * t + o) << 7 | 0x1000_0000,
             _ => (ow * yt * t + o) << 7,
         };
-    } else {
-        u[6] = ox;
-        u[12] = d - 1;
-        u[17] = pair(ow * yt - 1);
-        (u[2], u[18]) = match j.op {
-            Op::MaxPool => (0xa601, 0x2000_0000),
-            _ => (0xa609, 0x2000_0000 | d << 7),
-        };
+    } else if matches!(j.op, Op::Depthwise { .. }) {
+        u[2] = 0xa609;
+        u[18] |= d << 7;
     }
-    let output = block(Role::Output, 5, u);
 
     Ok(match j.op {
         Op::Conv { .. } => {
@@ -652,24 +685,22 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
     })
 }
 
+/// Commands after the one for the code. Schedules A and C keep whole parts of
+/// the weights, B and D use one half of the memory for them.
+const WHOLE: &[u32] = &[
+    0x10404, 0x408, 0x40404, 0x20408, 0x10408, 0x50408, 0x402, 0x100404, 0x80404, 0x800404, 0x20404,
+];
+const HALF: &[u32] = &[
+    0x10404, 0x10408, 0x80404, 0x20408, 0x408, 0x50408, 0x402, 0x100404, 0x40404, 0x800404, 0x20404,
+];
+const DEPTHWISE: &[u32] = &[
+    0x10404, 0x20408, 0x100404, 0x10408, 0x408, 0x50408, 0x402, 0x80404, 0x40404, 0x800404, 0x20404,
+];
+pub(crate) const POOL: &[u32] = &[0x10404, 0x10408, 0x50408, 0x402, 0x80404, 0x800404, 0x20404];
+
 /// Commands of a layer as words, and how many commands they are.
-/// `offsets` are the places of the transfer blocks in the order of [`blocks`].
-pub fn commands(op: &Op, b: bool, blocks: &[(u32, u32)], code: u32) -> (Vec<u32>, u32) {
-    let after: &[u32] = match op {
-        Op::Conv { .. } if b => &[
-            0x10404, 0x10408, 0x80404, 0x20408, 0x408, 0x50408, 0x402, 0x100404, 0x40404, 0x800404,
-            0x20404,
-        ],
-        Op::Conv { .. } => &[
-            0x10404, 0x408, 0x40404, 0x20408, 0x10408, 0x50408, 0x402, 0x100404, 0x80404, 0x800404,
-            0x20404,
-        ],
-        Op::Depthwise { .. } => &[
-            0x10404, 0x20408, 0x100404, 0x10408, 0x408, 0x50408, 0x402, 0x80404, 0x40404, 0x800404,
-            0x20404,
-        ],
-        Op::MaxPool => &[0x10404, 0x10408, 0x50408, 0x402, 0x80404, 0x800404, 0x20404],
-    };
+/// `blocks` are channel and place of the transfer blocks, `after` see [`Piece`].
+pub fn commands(after: &[u32], blocks: &[(u32, u32)], code: u32) -> (Vec<u32>, u32) {
     let mut w = vec![0x480, 0x80409];
     for &(channel, offset) in blocks {
         w.extend([channel << 16 | 0x803, offset]);

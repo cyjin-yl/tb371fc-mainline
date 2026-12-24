@@ -159,6 +159,7 @@ pub struct Loaded {
     ids: [u32; 2],
     output_size: usize,
     output_width: u32,
+    input_form: tensor::Form,
 }
 
 impl Device {
@@ -170,7 +171,7 @@ impl Device {
     pub fn load(&self, c: &Compiled) -> Result<Loaded> {
         let fd = &self.0;
         let (h, w, d) = c.input;
-        let input = Buffer::new(fd, tensor::size(h, w, d))?;
+        let input = Buffer::new(fd, c.input_form.size(h, w, d))?;
         let output = Buffer::new(fd, c.output_size)?;
         let mut keep = Vec::new();
         let mut address = |size: usize, data: &[u8]| -> Result<u32> {
@@ -235,6 +236,7 @@ impl Device {
             ids: [c.input_patch.tensor, c.output_patch.tensor],
             output_size: c.output_size,
             output_width: c.output_width,
+            input_form: c.input_form,
         })
     }
 }
@@ -246,7 +248,7 @@ impl Loaded {
         if nhwc.len() != h as usize * w as usize * d as usize {
             fail!("the input has {} bytes, expected {h}x{w}x{d}", nhwc.len());
         }
-        self.input.map.write(0, &tensor::from_nhwc(nhwc, h, w, d));
+        self.input.map.write(0, &self.input_form.from_nhwc(nhwc, h, w, d));
         self.start()?;
         Ok(tensor::to_nhwc(&self.output.map.read(self.output_size), oh, ow, self.output_width, o))
     }

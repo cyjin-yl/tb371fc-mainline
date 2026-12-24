@@ -3,8 +3,9 @@
 //! Here: the parts that need no samples.
 
 use npuc::graph::Weights;
-use npuc::reference::{Rounding, run};
-use npuc::{Bias, Graph, Layer, Op, Padding, Range, Schedule, compile, tensor};
+use npuc::reference::{Rounding, run, run_plans};
+use npuc::tensor::Form;
+use npuc::{Bias, Graph, Layer, Op, Padding, Range, Schedule, compile, compile_with, tensor};
 
 const UNIT: Range = Range { min: 0.0, max: 255.0 };
 
@@ -129,4 +130,45 @@ fn wide_images() {
     plan((223, 223, 32), 32, 3, 1, 0);
     // 1024 outputs: their weights are half of the memory of schedule C.
     assert_eq!(plan((8, 8, 32), 1024, 1, 1, 0).schedule, Schedule::D);
+}
+
+/// An image with three channels, in both forms.
+#[test]
+fn few_channels() {
+    let image = Form::Planes { rows: 4, slots: 1, top: 1, left: 2, fill: 7 };
+    let nhwc: Vec<u8> = (10..10 + 2 * 3 * 2).collect();
+    let planes = image.from_nhwc(&nhwc, 2, 3, 2);
+    assert_eq!(planes.len(), 2 * 4 * 32);
+    // Channel 1, y = 1, x = 2 is the last value; the row above it is y = 0.
+    assert_eq!(planes[4 * 32 + 2 * 32 + 1..][..5], [7, 17, 19, 21, 7]);
+    assert_eq!(planes[..32], [7; 32]);
+
+    let data = (0..5 * 5 * 3 * 40u32).map(|i| (i * 37 % 61 + 97) as u8).collect();
+    let weights = Weights {
+        data,
+        range: Range { min: -1.0, max: 1.0 },
+        bias: Bias::Real((0..40).map(|i| f64::from(i) * 0.05 - 1.0).collect()),
+    };
+    let op = Op::Conv { channels: 40, weights, out: Range { min: -5.0, max: 7.0 } };
+    let layers = vec![
+        layer(op, (5, 5), (2, 2), Padding::Same),
+        layer(Op::MaxPool, (2, 2), (2, 2), Padding::Valid),
+    ];
+    let g = Graph { input: (60, 70, 3), range: Range { min: 0.0, max: 1.0 }, layers };
+    let normal = compile(&g).unwrap();
+    assert_eq!((normal.layers, normal.input_form), (2, Form::Groups));
+    let mut plans = normal.plans.clone();
+    plans[0] = npuc::few::choose(&g.shapes().unwrap()[0], &g.layers[0].op).unwrap();
+    let few = compile_with(&g, &plans).unwrap();
+    // 35 output columns are two parts of 32; the input is 2 + 70 columns and fill.
+    assert_eq!((few.layers, few.plans[0].nx), (3, 2));
+    let want = Form::Planes { rows: 60, slots: 5, top: 0, left: 1, fill: 0 };
+    assert_eq!(few.input_form, want);
+    assert!(compile_with(&g, &[plans[1], plans[0]]).is_err());
+
+    let input: Vec<u8> = (0..60 * 70 * 3u32).map(|i| (i * i % 251) as u8).collect();
+    let a = run(&g, &input, Rounding::default()).unwrap();
+    let b = run_plans(&g, &plans, &input, Rounding::default()).unwrap();
+    assert!(a.iter().any(|x| *x != a[0]));
+    assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 1));
 }

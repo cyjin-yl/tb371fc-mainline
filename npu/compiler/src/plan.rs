@@ -5,6 +5,7 @@
 //! memories (table "Limits"), and the largest window widths and numbers of parts
 //! in samples. They are not known to be the limits of the hardware.
 
+use crate::few::{self, Few};
 use crate::graph::{Op, Shape};
 use crate::{Result, fail, up};
 
@@ -14,6 +15,8 @@ pub enum Schedule {
     B,
     C,
     D,
+    /// Two layers for a first convolution with few input channels.
+    Few,
     /// Depthwise convolution and max pooling have only one.
     Single,
 }
@@ -41,6 +44,8 @@ pub struct LayerPlan {
     pub wide: bool,
     /// one part, stride above kernel: round the input rows up to the stride
     pub round: bool,
+    /// only for the form for few channels
+    pub few: Option<Few>,
 }
 
 /// Sizes that follow from the shape and the plan.
@@ -138,6 +143,12 @@ fn buffers(what: &str, n: u32, most: u32, fit: u32) -> Result<()> {
 /// Refuse a plan that is not covered by the format description.
 pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
     within("the width of the input", s.w, 224)?;
+    if p.schedule == Schedule::Few {
+        return few::check(s, op, p);
+    }
+    if p.few.is_some() {
+        fail!("this schedule is not the form for few channels");
+    }
     let z = geometry(s, op, p)?;
     let (d, o, k) = (s.groups_in(), s.groups_out(), s.k());
     let (n, input) = (z.ow * p.yt, z.rows * z.window);
@@ -178,7 +189,7 @@ pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
                     }
                     (input * d, ws, 1024, (n * t + o, 2048), 161, 4)
                 }
-                Schedule::Single => fail!("a convolution needs schedule A, B, C or D"),
+                _ => fail!("a convolution needs schedule A, B, C or D"),
             };
             if p.schedule != Schedule::B && (p.q, p.r) != (1, 1) {
                 fail!("q and r are only for schedule B");
@@ -234,7 +245,7 @@ fn divisors(n: u32) -> impl Iterator<Item = u32> {
     (1..=n).filter(move |x| n.is_multiple_of(*x))
 }
 
-const ONE: LayerPlan = LayerPlan {
+pub(crate) const ONE: LayerPlan = LayerPlan {
     schedule: Schedule::Single,
     g: 1,
     nt: 1,
@@ -247,6 +258,7 @@ const ONE: LayerPlan = LayerPlan {
     nout: 1,
     wide: false,
     round: false,
+    few: None,
 };
 
 /// Call `f` for every allowed plan of a layer with one buffer of each kind.
@@ -299,7 +311,7 @@ fn most_buffers(s: &Shape, op: &Op, p: &LayerPlan) -> (u32, u32, u32) {
     )
 }
 
-/// Every plan that [`check`] accepts. For tests: there can be many.
+/// Every plan that [`check`] accepts, without the form for few channels. For tests: there can be many.
 pub fn all(s: &Shape, op: &Op, last: bool) -> Vec<LayerPlan> {
     let mut v = Vec::new();
     shapes(s, op, last, &mut |p, _| {
