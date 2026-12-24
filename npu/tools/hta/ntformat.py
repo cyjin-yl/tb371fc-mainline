@@ -184,11 +184,12 @@ def conv(l, shape, rng, ch, values):
     yt = c.get('yt') or oh; ny = up(oh, yt); n = yt * ow; full, H = H, (yt - 1) * sh + kh
     if ny > 1: pads = (pads[0], max((ny * yt - 1) * sh + kh - pads[0] - h, 0)) + tuple(pads[2:])
     S, g, nt, q, r = c['schedule'], c['g'], c['nt'], c['q'], c['r']
-    T, Dn, P = O // nt, D // g, H * W
-    insize = P * D; wsize = K * D * T * 32; chunk = 32 * g * T * kw * r * q if S == 'B' else wsize
-    nin = min(8, 1024 // (P * g * q if S == 'B' else insize)); nw = min(8, (1024 if S == 'B' else 2048) // chunk)
+    T, Dn, P = O // nt, D // g, H * W; small = S in 'BD'     # weights in small pieces, half of the ring
+    if S in 'CD' and K * Dn != 1: raise Unsupported('schedule needs a 1x1 kernel and one depth step')
+    insize = P * D; wsize = K * D * T * 32; chunk = 32 * g * T * kw * r * q if small else wsize
+    nin = min(8, 1024 // (P * g * q if small else insize)); nw = min(8, (1024 if small else 2048) // chunk)
     nin, nw = c.get('nin') or nin, c.get('nw') or nw
-    few = n * T < 64; m = n * T - 1 if few else 0; z = 0x100 if few else 0
+    few = n * T < 64 and S != 'D'; m = n * T - 1 if few else 0; z = 0x100 if few else 0
     nout = (c.get('nout') or min(4, 1024 // (n * T + O))) if S == 'C' else 1
     I = []; X = 0x80000000; line = 32 * g * T
     if S in 'AC':
@@ -221,40 +222,42 @@ def conv(l, shape, rng, ch, values):
         I += level(1, 1, 1, kh // r, Dn // q, nx, 11, s0=R(chunk), p0=hl(R(chunk * (kh // r)), R(chunk)), p1=R(wsize) << 4)
         I += level(1, 2, T, kw, r, q, 9, tot=T * kw * r * q - 1, ctl=0x40400000 | nw - 1 << 24, s0=32 * g, p0=hl(line * kw, line), p1=line * kw * r << 4, p2=0x80)
         I += level(2, 0, n, T, ny * nx, nt, 0, ctl=X, p0=0x40, p1=4 * T << 4)
-        I += level(2, 1, 1, 1, 1, 1, 2, tag=O, ctl=X)
-        I += level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
-        I += level(3, 0, 1, 1, 1, 1, 2, tag=O, ctl=X)
-        I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
-        I += level(3, 2, nt * ny * nx, 1, 1, 1, 10, tag=n * T + O, ctl=X)
-        I += level(3, 3, ow, yt, T, 1, 25, tag=n * T + O, tot=n * T - 1, ctl=0xc0000000, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
+        if S == 'B': I += level(2, 1, 1, 1, 1, 1, 2, tag=O, ctl=X) + \
+             level(2, 2, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 9, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+        if S == 'B':
+            I += level(3, 0, 1, 1, 1, 1, 2, tag=O, ctl=X)
+            I += level(3, 1, ow, yt, T, (K * Dn - 1) * nt * ny * nx, 25, tag=O, tot=m, ctl=hold, s0=4 * T, p0=hl(4, 4 * ow * T), p2=z)
+        at, lv = (n * T + O, 2) if S == 'B' else (O, 0)
+        I += level(3, lv, nt * ny * nx, 1, 1, 1, 10, tag=at, ctl=X)
+        I += level(3, lv + 1, ow, yt, T, 1, 25, tag=at, tot=n * T - 1, ctl=0xc0000000, s0=1, p0=hl(ow, ow * T), p1=n * T << 4, p2=0x80)
     wr, outr = l.get('w_range', [-1, 1]), l.get('out_range', [-4, 4])
     zi, zw, zo = zero(rng), zero(wr), zero(outr); e1, e2, mul = requant(scale(rng), scale(wr), outr)
     f = 0xc000 if g == 2 else 0; mm = 0x3cc00000 if g == 2 else 0x2d400000
     shift = (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0)
-    I += [(0x7a1, 0xffffff80, 0x101cff | f, 0x24000000), (0x7a1, 0xffffff80, (0x1008ff if S == 'B' else 0x1004ff) | f, 0x25000000), (0x2a828021, 0xd57d7fa0, 0xa0df, 0x26000000)]
-    if S != 'C': I += [(0x2a828061, 0xd57d7fa0, 0x10a8df if few else 0xa8df, 0x26040000)]
+    I += [(0x7a1, 0xffffff80, 0x101cff | f, 0x24000000), (0x7a1, 0xffffff80, (0x1008ff if small else 0x1004ff) | f, 0x25000000), (0x2a828021, 0xd57d7fa0, 0xa0df, 0x26000000)]
+    if S in 'AB': I += [(0x2a828061, 0xd57d7fa0, 0x10a8df if few else 0xa8df, 0x26040000)]
     I += [(0x80000029, 0x7fffff82, mm | 0x618fd, 0x27000028), (0x80000069, 0x7fffff82, mm | 0x458fd, 0x27040018)]
-    if S != 'C':
+    if S in 'AB':
         I += [(0x55050061, 0xaafaffc0, 0x1011bf, 0x28000000), (0x08000000, 0x10000, 0, 0x28200000), (0x55050029, 0xaafaffc0, 0x1490bf, 0x28040000), shift + (0x28240000,),
               (0x01541401, 0xfeabebff, 0x4012 if few else 0x12, 0x29000000), (0x01541400, 0xfeabebff, 0x5036, 0x29040000)]
     else:
         I += [(0x55050021, 0xaafaffc0, 0x1090bf, 0x28000000), shift + (0x28200000,), (0x01541400, 0xfeabebff, 0x4012, 0x29000000), (0x55050069, 0xaafaffc0, 0xbf, 0x2a000000)]
     I += [((-zi & 0xffff) << 16 | (0x1311 if S == 'B' else 0x111), (zo << 18 | -2 * zw & 0x3ffff | (zi > 0)) & NONE, 0x80000 | mul << 3, 0x2b000000), (NONE, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
-    groups = q * g if S == 'B' else D
+    groups = q * g if small else D
     bi = load_input((0x08008641 if nx > 1 else 0x08008a41) | 2 * groups - 1 << 20 | (0x20000000 if g == 2 else 0), w, D, H, W, pads, nin, zi, groups, nx, ow * sw)
     if nt > 1: bi[3] = nt - 1
     if ny > 1: bi[13] = yt * sh * w * D; bi[14] = (yt * sh - pads[0]) * w * D; bi[22] = ny - 1
     bw = load_const(0x8601, chunk, nw); bw[18] = wsize // chunk - 1; bw[22] = nt - 1
-    if S == 'B': bw[20] = ny * nx - 1    # the weights are read again for every window
+    if small: bw[20] = ny * nx - 1    # the weights are read again for every window
     if nt > 1: bw[13] = bw[14] = wsize
     bb = load_const(0x38401, 4 * O)
-    bo = store(0x9a09 if nx > 1 else 0xa209, ow, yt, O, T, n * T, (O if S == 'C' else n * T + O) << 7 | (0x10000000 if S == 'B' else 0), nout, nx)
+    bo = store(0x9a09 if nx > 1 else 0xa209, ow, yt, O, T, n * T, (O if S in 'CD' else n * T + O) << 7 | (0x10000000 if small else 0), nout, nx)
     bo[12] = nt - 1; bo[13] = pair(T - 1); bo[16] = ny - 1
-    wc, bc = (0, 1) if S == 'B' else (1, 0)
+    wc, bc = (0, 1) if small else (1, 0)
     x.blocks = [(2, bi, 'in'), (wc, bw, 'weights'), (bc, bb, 'bias'), (5, bo, 'out')]
     x.cmds = START + [BLK(2), BLK(wc), BLK(bc), BLK(5), 0x70409, CAL, 0x10404] + \
-        ([0x10408, 0x80404, 0x20408, 0x408, 0x50408, 0x402, 0x100404, 0x40404] if S == 'B' else [0x408, 0x40404, 0x20408, 0x10408, 0x50408, 0x402, 0x100404, 0x80404]) + TAIL
+        ([0x10408, 0x80404, 0x20408, 0x408, 0x50408, 0x402, 0x100404, 0x40404] if small else [0x408, 0x40404, 0x20408, 0x10408, 0x50408, 0x402, 0x100404, 0x80404]) + TAIL
     # weights: [nt][Dn/q][kh/r][q][r][kw][T][32 outputs][32*g inputs]
     raw = values(l.get('weights', 'random:5'), K * d * o); G = 32 * g; out = bytearray([zw & 255]) * (K * D * O * 1024); p = 0
     for t in range(nt):

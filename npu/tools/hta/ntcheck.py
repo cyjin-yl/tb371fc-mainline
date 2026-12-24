@@ -45,11 +45,11 @@ def decisions(spec, net):
         if len(inp) < 35: raise nf.Unsupported('other input block')
         if inp[20] != b[5][14]: raise nf.Unsupported('parts in x differ')
         if l['op'] == 'conv':
-            S = {39: 'C', 54: 'A', 57: 'B'}.get(n)
+            S = {39: 'C', 54: 'A', 57: 'B', 42: 'D'}.get(n)
             if not S: raise nf.Unsupported('unknown schedule %d' % n)
-            w = b[0 if S == 'B' else 1]; g = 1 + (inp[2] >> 29 & 1); gr = ((inp[2] >> 20 & 0x7f) + 1) // 2
+            w = b[0 if S in 'BD' else 1]; g = 1 + (inp[2] >> 29 & 1); gr = ((inp[2] >> 20 & 0x7f) + 1) // 2
             kh = l.get('k', [3, 3])[0]; Dn = nf.up(depth(spec, i), 32) // g
-            q = gr // g if S == 'B' else Dn
+            q = gr // g if S in 'BD' else Dn
             ch.append(dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
                            yt=(b[5][15] & 0xffff) + 1, ow=b[5][11], nx=b[5][14] + 1, nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
         else: ch.append(dict(ow=b[5][11], nx=b[5][14] + 1, nout=b[5][19] + 1, yt=(b[5][15] & 0xffff) + 1))

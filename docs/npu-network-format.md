@@ -66,6 +66,22 @@ down, bottom = the rest. "valid": oh = (h-kh)/sh + 1 rounded down, no padding. T
 left and right. H = (oh-1)*sh + kh and W = (ow-1)*sw + kw are the size of the **window**: all rows
 and columns the operation reads, padding included. H can be smaller than h.
 
+### Parts next to each other (nx)
+
+Each operation can be cut in x into **nx** parts of equal width. nx = 1 is the simple case. For
+nx > 1:
+
+* Choose nx. xt = up(ow, nx) = output columns of one part. ox = nx*xt = output columns in memory. If ow is
+  not a multiple of nx, the last part computes ox - ow columns too many, from padding on the right.
+* **From here on `ow` in all formulas means xt, and W = (xt-1)*sw + kw is the window of one part.** Only
+  where the text says ox, all columns count.
+* left stays the padding of the whole image. right = max((ox-1)*sw + kw - left - w, 0).
+* Each part loads its own columns; columns that two parts share are loaded twice.
+* If ox > ow, the next layer sees a tensor that is ox wide in memory, see "Chains", "Extra columns".
+
+Order of the work, outside first: output depth (nt), y (ny), x (nx) for a convolution; depth, x, y for
+depthwise and max pooling. nx multiplies loop counts and strides; the lists below contain it.
+
 ### Tensors in memory
 
 Order `[y][depth group][x][32 channels]`, one byte per value. Missing channels of the last group are
@@ -171,14 +187,14 @@ file, and `0x801` by the offset of this layer's code relative to the first code 
 
 ```
 conv A, C  480 80409 B(2) B(1) B(0) B(5) 70409 C 10404 408 40404 20408 10408 50408 402 100404 80404 800404 20404
-conv B     480 80409 B(2) B(0) B(1) B(5) 70409 C 10404 10408 80404 20408 408 50408 402 100404 40404 800404 20404
+conv B, D  480 80409 B(2) B(0) B(1) B(5) 70409 C 10404 10408 80404 20408 408 50408 402 100404 40404 800404 20404
 depthwise  480 80409 B(1) B(0) B(2) B(5) 70409 C 10404 20408 100404 10408 408 50408 402 80404 40404 800404 20404
 max pool   480 80409 B(1) B(5) 70409 C 10404 10408 50408 402 80404 800404 20404
 ```
 
 All values hexadecimal and constant. Blocks are stored in the order in which they are named here.
 Input is channel 2 for conv and 1 otherwise, output always 5. In A and C the weights are channel 1
-and the bias 0, in B weights 0 and bias 1; depthwise weights 0 and bias 2.
+and the bias 0, in B and D weights 0 and bias 1; depthwise weights 0 and bias 2.
 
 ## Quantisation
 
@@ -231,11 +247,14 @@ They move data between memory and local memory. Local memory is used as rings: w
 | 4 | address |
 | 7 | 0xffffffff |
 | 9, 10 | w if D > 1 |
+| 11 | xt*sw if nx > 1: columns from part to part |
+| 12 | xt*sw - left if nx > 1: the same for the first part, without its padding |
 | 13, 14 | only with several input parts: slots from part to part; the same for the first part (without its top padding) |
 | 15 | w * D |
 | 17 | 1 |
 | 18 | D - 1 |
 | 19 | pair(W - 1) |
+| 20 | nx - 1 |
 | 21 | pair(rows of one part - 1) |
 | 22 | number of input parts - 1 |
 | 26 | right \| left<<6 \| bottom<<12 \| top<<20 |
@@ -246,7 +265,7 @@ They move data between memory and local memory. Local memory is used as rings: w
 | 35, 36 | pair(max(left-1,0)), pair(max(right-1,0)); only in the long form |
 
 Here w is the width of the tensor **in memory** (see "Chains").
-Kind: conv 0x08008a41 | (2*groups loaded together - 1)<<20 | (0x20000000 if g = 2); depthwise
+Kind: conv (0x08008a41 if nx = 1, 0x08008641 if nx > 1) | (2*groups loaded together - 1)<<20 | (0x20000000 if g = 2); depthwise
 0x0818a641 (e = 2) or 0x0810a641 (e = 1); max pool 0x0810a601.
 
 **Weights and bias**, 30 words (0x78 bytes): [0] = 0x78, [2] = kind, [4] = address, [7] = 0xffffffff,
@@ -254,34 +273,35 @@ Kind: conv 0x08008a41 | (2*groups loaded together - 1)<<20 | (0x20000000 if g = 
 
 * Bias: kind 0x38401, n = 4*O (D instead of O for depthwise), 1 buffer.
 * Conv weights: kind 0x8601, n = slots in one chunk (see schedules), nw buffers, [18] = chunks in
-  one output part - 1, [22] = nt - 1; if nt > 1: [13] = [14] = slots in one output part. Schedule B:
-  [20] = ny - 1.
+  one output part - 1, [22] = nt - 1; if nt > 1: [13] = [14] = slots in one output part. Schedules B, D:
+  [20] = ny*nx - 1.
 * Depthwise weights: kind 0x8a601 (e = 2) or 0xa601 (e = 1), n = K, nw buffers, [15] = [17] = K*D, [18] = D-1.
 
-**Output**, 22 words (0x58 bytes). yt = rows in one output part, ny = number of these parts, T = depth groups
+**Output**, 22 words (0x58 bytes). ow = columns of one part, ox = ow*nx = columns in memory, yt = rows in one output part, ny = number of these parts, T = depth groups
 in one part:
 
 | u32 | conv | depthwise, max pool |
 |---|---|---|
 | 0 | 0x58 | 0x58 |
-| 2 | 0xa209 | 0xa609, max pool 0xa601 |
+| 2 | 0xa209 if nx = 1, 0x9a09 if nx > 1 | 0xa609, max pool 0xa601 |
 | 4 | address | address |
 | 5 | 0xffffffff | 0xffffffff |
-| 6 | ow*T | ow |
+| 6 | ox*T | ox |
 | 7 | ow | ow |
-| 8 | ow*yt*O | ow*yt*D |
-| 9 | ow*O | ow*D |
+| 8 | ox*yt*O | ox*yt*D |
+| 9 | ox*O | ox*D |
 | 10 | pair(ow-1) | pair(ow-1) |
-| 11 | ow | ow |
+| 11 | ox | ox |
 | 12 | nt - 1 | D - 1 |
 | 13 | pair(T-1) | 0 |
+| 14 | nx - 1 | nx - 1 |
 | 15 | pair(yt-1) | pair(yt-1) |
 | 16 | ny - 1 | ny - 1 |
 | 17 | pair(ow*yt*T - 1) | pair(ow*yt - 1) |
 | 18 | first slot << 7, see below | 0x20000000 \| D<<7, max pool 0x20000000 |
 | 19 | nout - 1 | nout - 1 |
 
-First slot: ow*yt*T + O in A and B (B also sets 0x10000000), O in C. The slots before it hold the
+First slot: ow*yt*T + O in A and B, O in C and D (B and D also set 0x10000000). The slots before it hold the
 bias (4 slots of 32 bytes for each group, but counted as one row: O rows) and, in A and B, the sums.
 
 ## Instructions: loops
@@ -322,12 +342,14 @@ formulas). E, tag and s1 are constants in the tables. Fields left out of the lis
   * **C**: only if K*Dn = 1. No sums are kept.
   * **A**: the weights of one output part are loaded as one chunk. The whole depth of the input is
     in local memory. q = Dn, r = kh.
+  * **D**: only if K*Dn = 1. Like C, but the weights use one half of their memory (as in B) and the other half
+    makes room for more outputs: n*T + O up to 2048. The stock compiler takes it for 1x1 with many outputs.
   * **B**: input and weights come in small pieces: q depth steps (divisor of Dn) and r kernel rows (divisor of
     kh). Simplest and most used: q = r = 1.
 
 n = ow*yt (points in one part). P = H*W. in = P*D. ws = K*D*T*32 (weight slots of one output part).
-Chunk: ch = ws in A and C, ch = 32*g*T*kw*r*q in B. line = 32*g*T.
-nin = 1 to 8, not more than 1024/in in A and C, 1024/(P*g*q) in B. nw = 1 to 8, not more than 2048/ch (B: 1024/ch).
+Chunk: ch = ws in A and C, ch = 32*g*T*kw*r*q in B, 32*g*T in D. line = 32*g*T.
+nin = 1 to 8, not more than 1024/in in A and C, 1024/(P*g*q) in B, 1024/(P*g) in D. nw = 1 to 8, not more than 2048/ch (B, D: 1024/ch).
 The largest is a safe choice; the stock compiler sometimes takes less.
 few = (n*T < 64). hold = 1<<30 | (n*T-1)<<24 if few (cut to 32 bits), else 0. last = n*T-1 if few, else 0. z = 0x100 if few, else 0.
 R(x) = x mod 1024.
@@ -350,18 +372,18 @@ then schedule A (or C) with nt = 1, yt = oh.
 ### Schedule A (54 instructions)
 
 ```
-L(0,0, nt,1,1,1,2;            s0=R(in*ny), s1=1)
-L(0,1, 1,1,1,ny,11;           s0=W*kh*g, s1=1, p0=hl(R(in),R(in)), p1=R(in)<<4)
+L(0,0, nt,1,1,1,2;            s0=R(in*nx*ny), s1=1)
+L(0,1, 1,1,nx,ny,11;          s0=W*kh*g, s1=1, p0=hl(R(in),R(in)), p1=R(in*nx)<<4)
 L(0,2, kh,1,1,Dn,11;          s0=W*g, s1=1, p0=hl(g,g), p1=P*g<<4)
 L(0,3, ow,yt,T,kw,9;          tot=n*K*Dn*T-1, ctl=40c00000|(nin-1)<<24, s0=sw*g, s1=1, p0=sh*W*g<<4, p1=g<<4, p2=80)
-L(1,0, 1,ny,nt,1,2;           ctl=80000000, p0=ws<<20)
-L(1,1, T,kw,kh,Dn,9;          tot=T*K*Dn*ny-1, ctl=c0800000|(nw-1)<<24, s0=32*g, p0=hl(line*kw,line), p1=line*K<<4, p2=80)
-L(2,0, n,T,ny,nt,0;           p0=40, p1=4*T<<4)
+L(1,0, nx,ny,nt,1,2;          ctl=80000000, p0=(ws mod 2048)<<20)
+L(1,1, T,kw,kh,Dn,9;          tot=T*K*Dn*ny*nx-1, ctl=c0800000|(nw-1)<<24, s0=32*g, p0=hl(line*kw,line), p1=(line*K mod 2048)<<4, p2=80)
+L(2,0, n,T,ny*nx,nt,0;        p0=40, p1=4*T<<4)
 L(2,1, 1,1,1,1,10;            tag=O)
-L(2,2, ow,yt,T,(K*Dn-1)*nt*ny,9;   tag=O, tot=last, ctl=hold, s0=4*T, p0=hl(4,4*ow*T), p2=z)
+L(2,2, ow,yt,T,(K*Dn-1)*nt*ny*nx,9;   tag=O, tot=last, ctl=hold, s0=4*T, p0=hl(4,4*ow*T), p2=z)
 L(3,0, 1,1,1,1,10;            tag=O)
-L(3,1, ow,yt,T,(K*Dn-1)*nt*ny,25;  tag=O, tot=last, ctl=hold, s0=4*T, p0=hl(4,4*ow*T), p2=z)
-L(3,2, nt*ny,1,1,1,10;        tag=n*T+O)
+L(3,1, ow,yt,T,(K*Dn-1)*nt*ny*nx,25;  tag=O, tot=last, ctl=hold, s0=4*T, p0=hl(4,4*ow*T), p2=z)
+L(3,2, nt*ny*nx,1,1,1,10;     tag=n*T+O)
 L(3,3, ow,yt,T,1,25;          tag=n*T+O, tot=n*T-1, ctl=40000000, s0=1, p0=hl(ow,ow*T), p1=n*T<<4, p2=80)
 ```
 
@@ -392,7 +414,7 @@ The levels of units 0 and 1 are as in A (K = kh = kw = Dn = 1), and `L(2,0, ...)
 level of unit 2. nout = 1 to 4, not more than 1024/(n*T+O).
 
 ```
-L(3,0, up(ny,nout),1,1,1,10;  tag=O)
+L(3,0, up(nt*ny*nx,nout),1,1,1,10;  tag=O)
 L(3,1, ow,yt,T,nout,25;       tag=O, tot=n*T-1, ctl=40000000|(nout-1)<<24, s0=1, p0=hl(ow,ow*T), p1=n*T<<4, p2=80)
 ```
 
@@ -416,30 +438,44 @@ QUANT(111), then the last two lines of A
 Addresses in the input and weight rings are taken modulo 1024.
 
 ```
-L(0,0, nt,1,1,1,2;            s0=R(in*ny), s1=1)
-L(0,1, kh/r,Dn/q,1,ny,11;     s0=W*g*r, s1=1, p0=hl(R(in),R(P*g*q)), p1=R(in)<<4)
+L(0,0, nt,1,1,1,2;            s0=R(in*nx*ny), s1=1)
+L(0,1, kh/r,Dn/q,nx,ny,11;    s0=W*g*r, s1=1, p0=hl(R(in),R(P*g*q)), p1=R(in*nx)<<4)
 L(0,2, r,1,q,1,11;            s0=W*g, s1=1, p0=hl(P*g,g), p1=kw*g<<4)
 L(0,3, ow,yt,T,kw,9;          tot=n*K*q*T-1, ctl=40c00000|(nin-1)<<24, s0=sw*g, s1=1, p0=sh*W*g<<4, p1=g<<4, p2=80)
-L(1,0, ny,nt,1,1,2;           s0=R(ws), p0=R(ws*ny)<<4)
-L(1,1, 1,kh/r,Dn/q,1,11;      s0=R(ch), p0=hl(R(ch*kh/r),R(ch)), p1=R(ws)<<4)
+L(1,0, ny,nt,1,1,2;           s0=R(ws*nx), p0=R(ws*nx*ny)<<4)
+L(1,1, 1,kh/r,Dn/q,nx,11;     s0=R(ch), p0=hl(R(ch*kh/r),R(ch)), p1=R(ws)<<4)
 L(1,2, T,kw,r,q,9;            tot=T*kw*r*q-1, ctl=40400000|(nw-1)<<24, s0=32*g, p0=hl(line*kw,line), p1=line*kw*r<<4, p2=80)
-L(2,0, n,T,ny,nt,0;           ctl=80000000, p0=40, p1=4*T<<4)
+L(2,0, n,T,ny*nx,nt,0;        ctl=80000000, p0=40, p1=4*T<<4)
 L(2,1, 1,1,1,1,2;             tag=O, ctl=80000000)
 L(2,2, as in A;               ctl=hold|80000000)
 L(3,0, 1,1,1,1,2;             tag=O, ctl=80000000)
 L(3,1, as in A;               ctl=hold|80000000)
-L(3,2, nt*ny,1,1,1,10;        tag=n*T+O, ctl=80000000)
+L(3,2, nt*ny*nx,1,1,1,10;     tag=n*T+O, ctl=80000000)
 L(3,3, as in A;               ctl=c0000000)
 ```
 
 The fixed instructions are those of A, with 1008ff instead of 1004ff in the second one and
 QUANT(1311) instead of QUANT(111).
 
+### Schedule D (42 instructions)
+
+Units 0 and 1 and `L(2,0, ...)` are those of B with q = r = kh = kw = 1 and Dn = 1. No other level of unit 2.
+nout = 1 in all samples.
+
+```
+L(3,0, nt*ny*nx,1,1,1,10;     tag=O, ctl=80000000)
+L(3,1, ow,yt,T,1,25;          tag=O, tot=n*T-1, ctl=c0000000, s0=1, p0=hl(ow,ow*T), p1=n*T<<4, p2=80)
+```
+
+Then the fixed instructions of C, with 1008ff instead of 1004ff in the second one. QUANT(111) as in C.
+In all samples n*T >= 64; small parts are untested.
+
 The `tot` of L(0,3) in B was only seen with r = q = 1, r = kh and q = 2; for other values it is a guess.
 
 ## Depthwise convolution (33 instructions)
 
-e = 2 if ow is even and sw = 1 (two columns at once), else 1. X = ow/e.
+e = 2 if ow is even, sw = 1 and Y*W*2 <= 1024 (two columns at once), else 1. X = ow/e. (Y is below. Use the Y that belongs
+to e = 2 for this test.)
 
 yt and ny as for conv, but the input parts are different: rows are **not** loaded twice. The input is
 one stream of parts of Y rows, and the ring keeps the old rows.
@@ -450,18 +486,18 @@ one stream of parts of Y rows, and the ring keeps the old rows.
 * bottom = max(my*Y - top - h, 0). If my > 1, input block: [13] = Y*w*D, [14] = (Y-top)*w*D, [22] = my-1.
 
 P = my*Y*W*e, y2 = ny*yt, nin = min(16, 2048/(Y*W*e)), nw = min(8, 2048/(K*e)), nout = a divisor
-of D*ny with nout*ow*yt <= 1024 (a power of two up to 8 in most samples).
+of D*ny*nx with nout*ow*yt <= 1024 (a power of two up to 8 in most samples).
 
 If ny = 1: again = (oh <= kh), late = kh. If ny > 1: again = (sh < kh), late = (kh-1)/sh rounded down.
 rows = yt + late if again, else yt.
 
 ```
-L(0,0, y2,1,D,1,2;       ctl=80040000, s0=sh*W*e, p0=hl(P mod 2048, P mod 2048))
+L(0,0, y2,nx,D,1,2;      ctl=80040000, s0=sh*W*e, p0=hl(P*nx mod 2048, P mod 2048))
 L(0,1, kw,kh,1,X,9;      tot=X*K*rows-1, ctl=c0800000|(nin-1)<<24, s0=e, p0=hl(e,W*e), p1=sw*e*e<<4, p2=80)
-L(1,0, y2,1,D,1,2;       p0=K*e<<20)
-L(1,1, kw,kh,1,X,9;      tot=X*y2*K-1, ctl=40400000|(nw-1)<<24, s0=e, p0=hl(e,kw*e), p2=80)
-L(2,0, 1,X,y2,D,0;       s0=4, s1=1, p1=4<<4)
-L(3,0, D*ny/nout,1,1,1,2; tag=D, s1=1)
+L(1,0, y2,nx,D,1,2;      p0=K*e<<20)
+L(1,1, kw,kh,1,X,9;      tot=X*y2*K*nx-1, ctl=40400000|(nw-1)<<24, s0=e, p0=hl(e,kw*e), p2=80)
+L(2,0, 1,X*nx,y2,D,0;    s0=4, s1=1, p1=4<<4)
+L(3,0, D*ny*nx/nout,1,1,1,2; tag=D, s1=1)
 L(3,1, 1,X,yt,nout,25;   tag=D, tot=X*yt-1, ctl=40000000|(nout-1)<<24, s0=1, s1=1, p0=hl(ow,e), p1=ow*yt<<4, p2=80)
 ```
 
@@ -491,10 +527,10 @@ Y, my, ny, again, late and rows as for depthwise. P = my*Y*W, y2 = ny*yt, nin = 
 nout = min(16, 1024/(ow*yt)). No constants.
 
 ```
-L(0,0, y2,1,D,1,2;       ctl=80040000, s0=sh*W, p0=hl(P mod 2048, P mod 2048))
+L(0,0, y2,nx,D,1,2;      ctl=80040000, s0=sh*W, p0=hl(P*nx mod 2048, P mod 2048))
 L(0,1, kw,kh,1,ow,9;     tot=ow*K*rows-1, ctl=c0800000|(nin-1)<<24, s0=1, p0=hl(1,W), p1=sw<<4, p2=80)     again: c = ow*yt*K
-L(3,0, D,1,1,1,2;        s0=R(ow*y2), s1=1)
-L(3,1, 1,ow,y2,1,25;     tot=ow*yt-1, ctl=40100000|(nout-1)<<24, s0=1, s1=1, p0=hl(ow,1), p1=R(ow*y2)<<4, p2=80)
+L(3,0, D,1,1,1,2;        s0=R(ow*y2*nx), s1=1)
+L(3,1, 1,ow,y2,nx,25;     tot=ow*yt-1, ctl=40100000|(nout-1)<<24, s0=1, s1=1, p0=hl(ow,1), p1=R(ow*y2)<<4, p2=80)
 7a1 ffffff80 1014ff         24000000
 28021 fffd7f80 14c420ff     27000008
 28061 fffd7f80 144420ff     27040008
