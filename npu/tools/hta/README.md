@@ -36,7 +36,7 @@ Keys of the description:
 | `op` | `conv`, `dwconv`, `maxpool`, `avgpool`, `add`, `concat`, or a name from `./run.sh -l` | |
 | `from` | input tensors of the layer, by number | the layer before |
 | `k`, `stride` | `[height, width]` | `[3,3]`, `[1,1]`; pools `[2,2]`, `[2,2]` |
-| `pad` | `same`, `valid`, `na`, `mirror_reflect`, `mirror_symmetric`, `same_caffe` | `same`; add and concat `na` |
+| `pad` | `same`, `valid`, `na`, `mirror_reflect`, `mirror_symmetric`, `same_caffe` | `same`; add and concat `na`. `na` is number 0 of the library ("not applicable"); for the other operations it gives the same as `valid` |
 | `out`, `mult` | output depth of `conv`; depth multiplier of `dwconv` | input depth, 1 |
 | `weights`, `bias` | contents, see below. Weights are bytes, order height, width, input depth, output depth. Bias is int32. | `random:5`, `random:6` |
 | `w_range`, `b_range`, `out_range` | `[min, max]`. The zero point follows from the range. `add` without `out_range` leaves the range to the library. | `[-1,1]`, `[-1,1]`, `[-4,4]` |
