@@ -57,11 +57,14 @@ def decisions(spec, net):
                 a = b[1][17]
                 begin = [T[s] if q is None else spot(i, 5) for s, q, i in zip(src, copies, at)]; first = begin[1][1] < begin[0][1]
                 c.update(first=int(first), a=a, gap=b[1][15], nin=b[1][29] + 1, nout=b[5][19] + 1, e=code_steps(net, k), at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
+            elif any(depth(spec, j, s) % 32 for s in src[:-1]):
+                mine.append((j, dict(op='conv', k=[1, 1]), k, False)); T.append(spot(k, 5)); k += 1
             elif j == len(spec['layers']) - 1:
-                if layers[k][0] != 22: raise nf.Unsupported('concat that packs channels')
                 c.update(pooled(k, layers[k][1][5])); k += 1
             else: T.append(spot(k, 1 if layers[k][0] in (22, 26, 33) else 0 if layers[k][0] == 35 else 2))
-            ch.append(c); continue
+            ch.append(c)
+            if k > len(layers): raise nf.Unsupported('operations became one layer')
+            continue
         if k >= len(layers): raise nf.Unsupported('operations became one layer')
         two = l['op'] == 'conv' and k + 1 < len(layers) and layers[k][0] == 33
         ch.append(None); mine.append((j, l, k, two)); k += 1 + two; T.append(spot(k - 1, 5))
@@ -79,10 +82,12 @@ def decisions(spec, net):
             S = {39: 'C', 54: 'A', 57: 'B', 42: 'D'}.get(n)
             if not S: raise nf.Unsupported('unknown schedule %d' % n)
             w = b[0 if S in 'BD' else 1]; g = 1 + (inp[2] >> 29 & 1); gr = ((inp[2] >> 20 & 0x7f) + 1) // 2
-            kh = l.get('k', [3, 3])[0]; Dn = nf.up(depth(spec, _), 32) // g
+            kh = l.get('k', [3, 3])[0]; joint = spec['layers'][_]; Dn = (sum(nf.up(depth(spec, _, s), 32) for s in joint.get('from', [0])) if joint['op'] == 'concat' else nf.up(depth(spec, _), 32)) // g
             q = gr // g if S in 'BD' else Dn
-            ch[_] = (dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
+            x = (dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
                            yt=(b[5][15] & 0xffff) + 1, ow=b[5][11], nx=b[5][14] + 1, nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
+            if joint['op'] == 'concat': ch[_]['pack'] = x
+            else: ch[_] = x
         else: ch[_] = pooled(i, b[5])
     # which record is for which tensor
     kind = {}
@@ -113,13 +118,13 @@ def planar(l, b, c):
     if i[24] or i[25]: x['shift'] = True
     return x
 
-def depth(spec, i):
-    """channels that operation i reads"""
+def depth(spec, i, t=None):
+    """channels that operation i reads, or those of tensor t"""
     T = [s[2] for s in spec['inputs']]; n = len(T)
     for k, l in enumerate(spec['layers'][:i + 1]):
         d = [T[a] for a in l.get('from', [len(T) - 1 if k else 0])]
         T.append(l['out'] if l['op'] == 'conv' else sum(d) if l['op'] == 'concat' else d[0])
-    return d[0]
+    return d[0] if t is None else T[t]
 
 def compare(spec, net, consts, load, patches):
     """-> dict with the bytes compared and wrong, or raises Unsupported"""

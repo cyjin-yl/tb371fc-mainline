@@ -472,7 +472,7 @@ def edgepool(l, shape, rng, ch):
     x.blocks = [(0, load_input(0x0810a641, w, D, Y, W, pads, nin, z, 1, nx, ow * sw), 'in'), (1, bw, 'weights'), (5, bo, 'out')]
     split(x.blocks[0][1], bo, w, D, Y, my, ny, pads[0])
     x.cmds = START + [BLK(0), BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x408, 0x10408, 0x50408, 0x402, 0x40404, 0x80404] + TAIL
-    table = b''.join(b''.join(bytes([weight(b * yt + y, a * ow + i)]) * K for y in range(yt) for i in range(ow)).ljust(size * 32, b'\0') for b in range(ny) for a in range(nx))
+    table = b''.join(b''.join(bytes([weight(b * yt + y, a * ow + i)]) * K for y in range(yt) for i in range(ow)).ljust(size * 32, b'\0') for a in range(nx) for b in range(ny))
     x.consts, x.shape, x.range, x.choice = (b'', table), (oh, cols, d, ow * nx), rng, dict(yt=yt, nx=nx)
     return x
 
@@ -528,6 +528,14 @@ class Tensor:
 
 def copy_layer(t, ch, out=None): return pool({'op': 'maxpool', 'k': [1, 1], 'stride': [1, 1]}, t.shape, t.range, ch or {}, out=out)
 
+def pack(depths, rng):
+    """1x1 convolution that moves channels: weight 1 from the place of a channel to its new place, else 0"""
+    o = sum(depths); d = sum(up(x, 32) * 32 for x in depths); w = bytearray(d * o); at = new = 0
+    for x in depths:
+        for i in range(x): w[(at + i) * o + new + i] = 1
+        at += up(x, 32) * 32; new += x
+    return dict(op='conv', k=[1, 1], stride=[1, 1], out=o, w_range=[0, 255], out_range=rng, weights=list(w), bias='all:0')
+
 def join(t, holder, offset, groups, ch, rng, steps):
     """Bring tensor t into the holder: its own layer writes there, or a copy is made. -> the tensor there"""
     if not ch and t.at == 'inter' and not t.home and (rng is None or list(t.range) == list(rng)): t.home = (holder, offset, groups); return t
@@ -567,12 +575,17 @@ def network(spec, choices=None, values=None, order=None, inter=None):
                 J.size = (gap + a * m) * 32; x = add(l, got[0].shape, [t.range for t in (src[::-1] if first else src)], c, values)
                 out = Tensor(x.shape, x.range); out.size = tensor_bytes(x); steps.append((x, [J], out)); T.append(out)
             else:
-                if l.get('axis', 3) != 3 or any(t.shape[2] % 32 for t in src[:-1]): raise Unsupported('concat with part of a depth group')
+                if l.get('axis', 3) != 3: raise Unsupported('concat in another direction')
                 rng = [min(t.range[0] for t in src), max(t.range[1] for t in src)]; D = sum(up(t.shape[2], 32) for t in src); W = set()
                 for t, k in zip(src, copies):
                     s = join(t, J, at, D, k, rng, steps); at += s.shape[3] * up(t.shape[2], 32) * 32; W.add(s.shape[3])
                 if len(W) > 1: raise Unsupported('concat: rows of different length')
-                J.shape = s.shape[:2] + (sum(t.shape[2] for t in src),) + s.shape[3:]; J.range = rng; J.size = s.shape[0] * at; T.append(J)
+                J.shape = s.shape[:2] + (sum(t.shape[2] for t in src),) + s.shape[3:]; J.range = rng; J.size = s.shape[0] * at
+                if any(t.shape[2] % 32 for t in src[:-1]):      # close the gaps with a 1x1 convolution
+                    J.shape = s.shape[:2] + (32 * D,) + s.shape[3:]
+                    x = conv(pack([t.shape[2] for t in src], rng), J.shape, rng, c.get('pack') or {}, values)
+                    out = Tensor(x.shape, x.range); out.size = tensor_bytes(x); steps.append((x, [J], out)); T.append(out); continue
+                T.append(J)
                 if i == len(spec['layers']) - 1:        # the output is always written by one layer
                     x = copy_layer(J, c); out = Tensor(x.shape, x.range); steps.append((x, [J], out))
             continue
