@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 08:27:52 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: add the vibration motor
+
+Voltage, resonance and the boost switch at GPIO 5 of the PM8150B are the
+values of the stock device tree.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 33 +++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 07d79cfbc..5b1589f8c 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -8,6 +8,7 @@
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/iio/qcom,spmi-vadc.h>
+ #include <dt-bindings/leds/common.h>
++#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
+ #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <dt-bindings/sound/qcom,q6asm.h>
+@@ -180,6 +181,16 @@
+ 		};
+ 	};
+ 
++	haptics_boost: regulator-haptics-boost {
++		compatible = "regulator-fixed";
++		regulator-name = "vdd_hap_boost";
++		gpio = <&pm8150b_gpios 5 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <1000>;
++		pinctrl-0 = <&haptics_boost_default>;
++		pinctrl-names = "default";
++	};
++
+ 	/* Shared HWEN of the two KTZ8866 backlight drivers (one per panel half). */
+ 	backlight_hwen: regulator-backlight-hwen {
+ 		compatible = "regulator-fixed";
+@@ -884,6 +895,16 @@
+ 	};
+ };
+ 
++&pm8150b_gpios {
++	haptics_boost_default: haptics-boost-default-state {
++		pins = "gpio5";
++		function = "normal";
++		bias-disable;
++		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
++		power-source = <1>;
++	};
++};
++
+ &pm8150b_typec {
+ 	status = "okay";
+ 	vdd-pdphy-supply = <&vreg_l2a_3p1>;
+@@ -1644,4 +1665,16 @@
+ 			#cooling-cells = <2>;
+ 		};
+ 	};
++
++	pmic@3 {
++		haptics@c000 {
++			compatible = "qcom,pm8150b-haptics";
++			reg = <0xc000>;
++			interrupts = <0x3 0xc0 0x0 IRQ_TYPE_EDGE_BOTH>;
++			interrupt-names = "short";
++			vdd-supply = <&haptics_boost>;
++			qcom,vmax-microvolt = <1697000>;
++			qcom,lra-period-us = <5880>;
++		};
++	};
+ };

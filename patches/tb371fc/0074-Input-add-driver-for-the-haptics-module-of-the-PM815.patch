@@ -1,0 +1,388 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: x <x@x>
+Date: Thu, 24 Dec 2026 08:27:52 +0000
+Subject: [PATCH] Input: add driver for the haptics module of the PM8150B
+
+Drive a linear resonant actuator with a sine and let the module follow
+its resonance. Rumble effects of the input framework set the strength.
+Registers and settings are those of the vendor kernel's qti-haptics.c.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ drivers/input/misc/Kconfig                |  11 +
+ drivers/input/misc/Makefile               |   1 +
+ drivers/input/misc/qcom-pm8150b-haptics.c | 330 ++++++++++++++++++++++
+ 3 files changed, 342 insertions(+)
+ create mode 100644 drivers/input/misc/qcom-pm8150b-haptics.c
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 169768e3d..0bb3f380e 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -225,6 +225,17 @@ config INPUT_PM8XXX_VIBRATOR
+ 	  To compile this driver as module, choose M here: the
+ 	  module will be called pm8xxx-vibrator.
+ 
++config INPUT_QCOM_PM8150B_HAPTICS
++	tristate "Qualcomm PM8150B haptics support"
++	depends on MFD_SPMI_PMIC
++	select INPUT_FF_MEMLESS
++	help
++	  This option enables support for a vibration motor (LRA) at the
++	  haptics module of the Qualcomm PM8150B.
++
++	  To compile this driver as module, choose M here: the
++	  module will be called qcom-pm8150b-haptics.
++
+ config INPUT_PMIC8XXX_PWRKEY
+ 	tristate "PMIC8XXX power key support"
+ 	depends on MFD_PM8XXX
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 1339619f0..5eecda326 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -70,6 +70,7 @@ obj-$(CONFIG_INPUT_PM8XXX_VIBRATOR)	+= pm8xxx-vibrator.o
+ obj-$(CONFIG_INPUT_PMIC8XXX_PWRKEY)	+= pmic8xxx-pwrkey.o
+ obj-$(CONFIG_INPUT_POWERMATE)		+= powermate.o
+ obj-$(CONFIG_INPUT_PWM_BEEPER)		+= pwm-beeper.o
++obj-$(CONFIG_INPUT_QCOM_PM8150B_HAPTICS)	+= qcom-pm8150b-haptics.o
+ obj-$(CONFIG_INPUT_PWM_VIBRA)		+= pwm-vibra.o
+ obj-$(CONFIG_INPUT_QNAP_MCU)		+= qnap-mcu-input.o
+ obj-$(CONFIG_INPUT_RAVE_SP_PWRBUTTON)	+= rave-sp-pwrbutton.o
+diff --git a/drivers/input/misc/qcom-pm8150b-haptics.c b/drivers/input/misc/qcom-pm8150b-haptics.c
+new file mode 100644
+index 000000000..fc613dda7
+--- /dev/null
++++ b/drivers/input/misc/qcom-pm8150b-haptics.c
+@@ -0,0 +1,330 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Haptics module of the Qualcomm PM8150B: drives a linear resonant actuator
++ *
++ * Registers and their settings are those of qti-haptics.c in the vendor kernel:
++ *   Copyright (c) 2018-2021, The Linux Foundation. All rights reserved.
++ *
++ * The module drives the motor with a sine of constant strength and follows its
++ * resonance. The waveform buffer for short patterns is not used.
++ */
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
++
++#define HAP_STATUS1		0x0a
++#define  HAP_SHORT		BIT(3)
++#define HAP_EN_CTL1		0x46
++#define  HAP_ENABLE		BIT(7)
++#define HAP_EN_CTL3		0x4a
++/* H bridge, PWM signal, current limit (2), resonance bias, DAC, PWM control */
++#define  HAP_EN_CTL3_LRA	(GENMASK(7, 2) | BIT(0))
++#define HAP_AUTO_RES_CTRL	0x4b
++/* on, by period, error step 2, recovery, delay 4 */
++#define  HAP_AUTO_RES_LRA	(BIT(7) | BIT(6) | 2 << 4 | BIT(3) | 4)
++#define HAP_CFG1		0x4c
++#define  HAP_ACTUATOR_LRA	0
++#define HAP_CFG2		0x4d
++#define  HAP_SHAPE_SINE		0
++#define HAP_SEL			0x4e
++#define  HAP_SOURCE		GENMASK(5, 4)
++#define  HAP_SOURCE_VMAX	0
++#define HAP_AUTO_RES_CFG	0x4f
++#define  HAP_AUTO_RES_CFG_MASK	(BIT(7) | BIT(3) | GENMASK(2, 0))
++/* quarter wave drive, calibrate at the end and every 8 periods */
++#define  HAP_AUTO_RES_CFG_LRA	(BIT(7) | BIT(3) | 2)
++#define HAP_VMAX_CFG		0x51
++#define  HAP_VMAX		GENMASK(5, 1)
++#define  HAP_VMAX_STEP_UV	116000
++#define HAP_ILIM_CFG		0x52
++#define  HAP_ILIM_1A		BIT(1)
++#define HAP_RATE_CFG1		0x54
++#define HAP_RATE_CFG2		0x55
++#define  HAP_RATE_STEP_US	5
++#define HAP_SC_CLR		0x59
++#define HAP_ZX_CFG		0x5a
++#define  HAP_ZX_DEBOUNCE	GENMASK(2, 0)
++#define  HAP_ZX_DEBOUNCE_80US	3
++#define HAP_PLAY		0x70
++#define  HAP_PLAYING		BIT(7)
++
++#define HAP_MAX_SHORTS		5
++
++struct pm8150b_haptics {
++	struct device *dev;
++	struct regmap *regmap;
++	u32 base;
++	u32 vmax_uv;
++	u32 period_us;
++	struct regulator *vdd;
++	struct input_dev *input;
++	struct work_struct work;
++
++	struct mutex lock;	/* everything below, and the module */
++	bool on;
++	bool suspended;
++	bool broken;
++	unsigned int shorts;
++	unsigned long last_short;
++
++	u16 strength;		/* wanted, 0 is off */
++};
++
++static int hap_write(struct pm8150b_haptics *hap, unsigned int reg, unsigned int val)
++{
++	return regmap_write(hap->regmap, hap->base + reg, val);
++}
++
++static int hap_update(struct pm8150b_haptics *hap, unsigned int reg, unsigned int mask,
++		      unsigned int val)
++{
++	return regmap_update_bits(hap->regmap, hap->base + reg, mask, val);
++}
++
++static void pm8150b_haptics_stop(struct pm8150b_haptics *hap)
++{
++	if (!hap->on)
++		return;
++
++	hap_write(hap, HAP_PLAY, 0);
++	/* the module ends the period that it has begun */
++	fsleep(hap->period_us + 1000);
++	hap_write(hap, HAP_EN_CTL1, 0);
++	regulator_disable(hap->vdd);
++	hap->on = false;
++}
++
++static int pm8150b_haptics_start(struct pm8150b_haptics *hap, u16 strength)
++{
++	u32 vmax = max(mult_frac(hap->vmax_uv, strength, U16_MAX) / HAP_VMAX_STEP_UV, 1);
++	int ret;
++
++	ret = hap_update(hap, HAP_VMAX_CFG, HAP_VMAX, FIELD_PREP(HAP_VMAX, vmax));
++	if (ret || hap->on)
++		return ret;
++
++	/* resonance tracking has changed the period */
++	ret = hap_write(hap, HAP_RATE_CFG1, (hap->period_us / HAP_RATE_STEP_US) & 0xff);
++	if (!ret)
++		ret = hap_write(hap, HAP_RATE_CFG2, (hap->period_us / HAP_RATE_STEP_US) >> 8);
++	if (!ret)
++		ret = regulator_enable(hap->vdd);
++	if (ret)
++		return ret;
++
++	hap->on = true;
++	ret = hap_write(hap, HAP_EN_CTL1, HAP_ENABLE);
++	if (!ret)
++		ret = hap_write(hap, HAP_PLAY, HAP_PLAYING);
++	if (ret)
++		pm8150b_haptics_stop(hap);
++	return ret;
++}
++
++static void pm8150b_haptics_work(struct work_struct *work)
++{
++	struct pm8150b_haptics *hap = container_of(work, struct pm8150b_haptics, work);
++	u16 strength = READ_ONCE(hap->strength);
++	int ret;
++
++	guard(mutex)(&hap->lock);
++
++	if (!strength || hap->suspended || hap->broken) {
++		pm8150b_haptics_stop(hap);
++		return;
++	}
++
++	ret = pm8150b_haptics_start(hap, strength);
++	if (ret)
++		dev_err_ratelimited(hap->dev, "cannot start: %d\n", ret);
++}
++
++static int pm8150b_haptics_play(struct input_dev *input, void *data, struct ff_effect *effect)
++{
++	struct pm8150b_haptics *hap = input_get_drvdata(input);
++
++	/* called in atomic context */
++	WRITE_ONCE(hap->strength, max(effect->u.rumble.strong_magnitude,
++				      effect->u.rumble.weak_magnitude));
++	schedule_work(&hap->work);
++	return 0;
++}
++
++static void pm8150b_haptics_close(struct input_dev *input)
++{
++	struct pm8150b_haptics *hap = input_get_drvdata(input);
++
++	cancel_work_sync(&hap->work);
++	guard(mutex)(&hap->lock);
++	pm8150b_haptics_stop(hap);
++}
++
++static irqreturn_t pm8150b_haptics_short(int irq, void *data)
++{
++	struct pm8150b_haptics *hap = data;
++	unsigned int status;
++
++	guard(mutex)(&hap->lock);
++
++	if (regmap_read(hap->regmap, hap->base + HAP_STATUS1, &status) || !(status & HAP_SHORT))
++		return IRQ_HANDLED;
++
++	hap->shorts = time_before(jiffies, hap->last_short + HZ) ? hap->shorts + 1 : 1;
++	hap->last_short = jiffies;
++	hap_write(hap, HAP_SC_CLR, BIT(0));
++	if (hap->shorts > HAP_MAX_SHORTS && !hap->broken) {
++		dev_err(hap->dev, "short circuit stays, motor switched off\n");
++		hap->broken = true;
++		pm8150b_haptics_stop(hap);
++	}
++	return IRQ_HANDLED;
++}
++
++static int pm8150b_haptics_init(struct pm8150b_haptics *hap)
++{
++	const struct reg_sequence settings[] = {
++		{ hap->base + HAP_PLAY, 0 },
++		{ hap->base + HAP_EN_CTL1, 0 },
++		{ hap->base + HAP_CFG1, HAP_ACTUATOR_LRA },
++		{ hap->base + HAP_ILIM_CFG, HAP_ILIM_1A },
++		{ hap->base + HAP_EN_CTL3, HAP_EN_CTL3_LRA },
++		{ hap->base + HAP_CFG2, HAP_SHAPE_SINE },
++		{ hap->base + HAP_AUTO_RES_CTRL, HAP_AUTO_RES_LRA },
++	};
++	int ret;
++
++	ret = regmap_multi_reg_write(hap->regmap, settings, ARRAY_SIZE(settings));
++	if (!ret)
++		ret = hap_update(hap, HAP_ZX_CFG, HAP_ZX_DEBOUNCE, HAP_ZX_DEBOUNCE_80US);
++	if (!ret)
++		ret = hap_update(hap, HAP_AUTO_RES_CFG, HAP_AUTO_RES_CFG_MASK,
++				 HAP_AUTO_RES_CFG_LRA);
++	if (!ret)
++		ret = hap_update(hap, HAP_SEL, HAP_SOURCE,
++				 FIELD_PREP(HAP_SOURCE, HAP_SOURCE_VMAX));
++	return ret;
++}
++
++static int pm8150b_haptics_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pm8150b_haptics *hap;
++	int irq, ret;
++
++	hap = devm_kzalloc(dev, sizeof(*hap), GFP_KERNEL);
++	if (!hap)
++		return -ENOMEM;
++	hap->dev = dev;
++	platform_set_drvdata(pdev, hap);
++	INIT_WORK(&hap->work, pm8150b_haptics_work);
++	ret = devm_mutex_init(dev, &hap->lock);
++	if (ret)
++		return ret;
++
++	hap->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!hap->regmap)
++		return -ENODEV;
++
++	ret = device_property_read_u32(dev, "reg", &hap->base);
++	if (!ret)
++		ret = device_property_read_u32(dev, "qcom,vmax-microvolt", &hap->vmax_uv);
++	if (!ret)
++		ret = device_property_read_u32(dev, "qcom,lra-period-us", &hap->period_us);
++	if (ret)
++		return dev_err_probe(dev, ret, "incomplete description\n");
++	if (hap->vmax_uv < HAP_VMAX_STEP_UV ||
++	    hap->vmax_uv / HAP_VMAX_STEP_UV > FIELD_MAX(HAP_VMAX) ||
++	    hap->period_us < HAP_RATE_STEP_US || hap->period_us / HAP_RATE_STEP_US > 0xfff)
++		return dev_err_probe(dev, -EINVAL, "voltage or period out of range\n");
++
++	hap->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(hap->vdd))
++		return dev_err_probe(dev, PTR_ERR(hap->vdd), "no supply\n");
++
++	ret = pm8150b_haptics_init(hap);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot set up the module\n");
++
++	irq = platform_get_irq_byname(pdev, "short");
++	if (irq < 0)
++		return irq;
++	ret = devm_request_threaded_irq(dev, irq, NULL, pm8150b_haptics_short, IRQF_ONESHOT,
++					"pm8150b-haptics", hap);
++	if (ret)
++		return dev_err_probe(dev, ret, "no interrupt\n");
++
++	hap->input = devm_input_allocate_device(dev);
++	if (!hap->input)
++		return -ENOMEM;
++	hap->input->name = "PM8150B haptics";
++	hap->input->id.bustype = BUS_HOST;
++	hap->input->close = pm8150b_haptics_close;
++	input_set_drvdata(hap->input, hap);
++	input_set_capability(hap->input, EV_FF, FF_RUMBLE);
++	ret = input_ff_create_memless(hap->input, NULL, pm8150b_haptics_play);
++	if (ret)
++		return ret;
++	return input_register_device(hap->input);
++}
++
++static void pm8150b_haptics_shutdown(struct platform_device *pdev)
++{
++	struct pm8150b_haptics *hap = platform_get_drvdata(pdev);
++
++	guard(mutex)(&hap->lock);
++	hap->suspended = true;
++	pm8150b_haptics_stop(hap);
++}
++
++static int pm8150b_haptics_suspend(struct device *dev)
++{
++	struct pm8150b_haptics *hap = dev_get_drvdata(dev);
++
++	guard(mutex)(&hap->lock);
++	hap->suspended = true;
++	pm8150b_haptics_stop(hap);
++	return 0;
++}
++
++static int pm8150b_haptics_resume(struct device *dev)
++{
++	struct pm8150b_haptics *hap = dev_get_drvdata(dev);
++
++	guard(mutex)(&hap->lock);
++	hap->suspended = false;
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(pm8150b_haptics_pm, pm8150b_haptics_suspend,
++				pm8150b_haptics_resume);
++
++static const struct of_device_id pm8150b_haptics_match[] = {
++	{ .compatible = "qcom,pm8150b-haptics" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, pm8150b_haptics_match);
++
++static struct platform_driver pm8150b_haptics_driver = {
++	.driver = {
++		.name = "qcom-pm8150b-haptics",
++		.of_match_table = pm8150b_haptics_match,
++		.pm = pm_sleep_ptr(&pm8150b_haptics_pm),
++	},
++	.probe = pm8150b_haptics_probe,
++	.shutdown = pm8150b_haptics_shutdown,
++};
++module_platform_driver(pm8150b_haptics_driver);
++
++MODULE_DESCRIPTION("Qualcomm PM8150B haptics driver");
++MODULE_LICENSE("GPL");
