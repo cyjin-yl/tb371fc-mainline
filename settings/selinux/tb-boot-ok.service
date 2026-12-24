@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=Tell the boot menu that this system started
+Requires=display-manager.service
+After=display-manager.service
+ConditionPathExists=/mnt/sd/tb371fc-linux/boot-tries
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/unlink /mnt/sd/tb371fc-linux/boot-tries

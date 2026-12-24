@@ -30,7 +30,7 @@
 //!
 //! `menu` performs kexec itself. For every other choice it prints, for /init
 //! to eval: `TB_ACTION` (root android fastboot shell poweroff) and for root
-//! `TB_ROOT` (a device, PARTLABEL=…, or image:PATH), `TB_ROOTFS`, `TB_ROOTFLAGS`.
+//! `TB_ROOT` (a device, PARTLABEL=…, or image:PATH), `TB_ROOTFS`, `TB_ROOTFLAGS`, `TB_OPTIONS`.
 
 mod bcb;
 mod bootimg;
@@ -459,11 +459,12 @@ fn act(e: &Entry, card: Option<&Path>) -> io::Result<()> {
             Ok(()) => unreachable!("kexec returned"),
             Err(err) => format!("TB_ACTION=shell\nTB_ERROR={}\n", sh_quote(&format!("kexec {}: {err}", e.id))),
         },
-        Action::Root { root, fstype, flags } => format!(
-            "TB_ACTION=root\nTB_ROOT={}\nTB_ROOTFS={}\nTB_ROOTFLAGS={}\nTB_TITLE={}\n",
+        Action::Root { root, fstype, flags, options } => format!(
+            "TB_ACTION=root\nTB_ROOT={}\nTB_ROOTFS={}\nTB_ROOTFLAGS={}\nTB_OPTIONS={}\nTB_TITLE={}\n",
             sh_quote(root),
             sh_quote(fstype),
             sh_quote(flags),
+            sh_quote(options),
             sh_quote(&e.title)
         ),
         Action::Android => "TB_ACTION=android\n".into(),

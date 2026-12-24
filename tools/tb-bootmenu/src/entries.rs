@@ -14,6 +14,8 @@
 //! image       images/debian.img          …an ext4 image file, relative to the card folder
 //! rootfstype  btrfs
 //! rootflags   subvol=root
+//! options     enforcing=0                optional; no kernel options, the kernel already runs:
+//!                                        systemd reads them, and `/init` knows enforcing=0 and selinux=0
 //!
 //! # B: kexec another arm64 payload (a kernel, U-Boot for UEFI, a XNU loader)
 //! linux       unixnu/loader.bin          arm64 Image, raw or .gz/.lz4, DTBs may be appended
@@ -50,7 +52,7 @@ use crate::ui::Kind;
 
 #[derive(Clone, Debug)]
 pub enum Action {
-    Root { root: String, fstype: String, flags: String },
+    Root { root: String, fstype: String, flags: String, options: String },
     Kexec { linux: PathBuf, initrd: Option<PathBuf>, dtb: Option<PathBuf>, options: String },
     BootImg { img: PathBuf, dtb: Option<PathBuf>, options: String },
     Android,
@@ -149,12 +151,13 @@ pub fn parse(id: &str, text: &str, card: &Path) -> Result<Entry, String> {
     } else if let Some(linux) = path("linux") {
         Action::Kexec { linux, initrd: path("initrd"), dtb: path("devicetree"), options }
     } else if let Some(img) = path("image") {
-        Action::Root { root: format!("image:{}", img.display()), fstype: "ext4".into(), flags: get("rootflags") }
+        Action::Root { root: format!("image:{}", img.display()), fstype: "ext4".into(), flags: get("rootflags"), options }
     } else if kv.contains_key("root") {
         Action::Root {
             root: get("root"),
             fstype: kv.get("rootfstype").cloned().unwrap_or_else(|| "ext4".into()),
             flags: get("rootflags"),
+            options,
         }
     } else {
         return Err(format!("{id}: needs bootimg, linux, image or root"));
@@ -223,6 +226,6 @@ pub fn adhoc(spec: &str, card: &Path) -> Option<Entry> {
         title: rel.into(),
         sub: String::new(),
         sort: String::new(),
-        action: Action::Root { root: format!("image:{}", card.join(rel).display()), fstype: "ext4".into(), flags: String::new() },
+        action: Action::Root { root: format!("image:{}", card.join(rel).display()), fstype: "ext4".into(), flags: String::new(), options: String::new() },
     })
 }

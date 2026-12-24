@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Unit]
+Description=One minute after the start, the system counts as up
+
+[Timer]
+OnBootSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

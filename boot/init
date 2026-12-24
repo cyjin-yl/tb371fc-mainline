@@ -147,6 +147,32 @@ save_logs() {
 	sync
 }
 
+# What the entry's `options` ask for, and the way back when a system does not come up.
+# The kernel runs already, so its command line cannot change. systemd takes another one
+# from the environment. libselinux does not, so SELinux is relaxed through a copy of its
+# configuration in RAM, mounted over the file for this boot only.
+#
+# boot-tries on the card counts the starts. The system deletes the file when it is up
+# (settings/selinux/tb-boot-ok.*). Two starts in a row that did not get there: the third
+# runs with SELinux permissive.
+boot_options() {
+	tries=0
+	if [ -e /newroot/etc/systemd/system/tb-boot-ok.service ]; then
+		tries=$(cat $L/boot-tries 2>/dev/null)
+		case "$tries" in ''|*[!0-9]*) tries=0 ;; esac
+		echo $((tries + 1)) > $L/boot-tries; sync
+	fi
+	mode=
+	[ "$tries" -ge 2 ] && mode=permissive
+	case " $1 " in *" selinux=0 "*) mode=disabled ;; *" enforcing=0 "*) mode=permissive ;; esac
+	c=/newroot/etc/selinux/config
+	# never switch on what the system has switched off
+	[ -n "$mode" ] && grep -qE '^SELINUX=(enforcing|permissive)' $c 2>/dev/null &&
+		sed "s/^SELINUX=.*/SELINUX=$mode/" $c > /run/selinux-config &&
+		mount --bind /run/selinux-config $c && say "TB371FC-R38B SELinux $mode for this boot (tries: $tries)"
+	[ -z "$1" ] || export SYSTEMD_PROC_CMDLINE="$(cat /proc/cmdline) $1"
+}
+
 rootboot() {
 	mkdir -p /newroot
 	case "$1" in
@@ -182,6 +208,7 @@ rootboot() {
 		cp -a /lib/firmware/. "$fw/" && mount -o remount,ro "$fw" && say "TB371FC-R38B RAM FIRMWARE READY" ||
 			{ umount "$fw"; say "TB371FC-R38B no firmware overlay"; }
 	fi
+	boot_options "$4"
 	say "TB371FC-R38B switching to $1"
 	touch /run/stay
 	save_logs
@@ -215,7 +242,7 @@ say "TB371FC-R38B boot menu: $TB_ACTION ${TB_TITLE:-} ${TB_ERROR:-}"
 case "$TB_ACTION" in android|fastboot|poweroff) ;; *) load_display_bg ;; esac
 case "$TB_ACTION" in
 root)
-	rootboot "$TB_ROOT" "$TB_ROOTFS" "$TB_ROOTFLAGS"
+	rootboot "$TB_ROOT" "$TB_ROOTFS" "$TB_ROOTFLAGS" "${TB_OPTIONS:-}"
 	;;
 android)  save_logs; umount /sd; /bin/tb-bootmenu reboot ;;
 fastboot) save_logs; umount /sd; /bin/tb-bootmenu reboot bootloader ;;
