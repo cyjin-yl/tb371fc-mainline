@@ -85,7 +85,7 @@ fn sizes(s: &Shape, p: &LayerPlan) -> Result<Sizes> {
         fail!("bad parts");
     }
     let ox = few.xt * p.nx;
-    if ox < s.ow || p.nx > 1 && (!matches!(few.xt, 32 | 64) || ox - few.xt >= s.ow) {
+    if ox < s.ow || p.nx > 1 && (!matches!(few.xt, 32 | 64 | 96) || ox - few.xt >= s.ow) {
         fail!("{} parts of {} columns for {} columns", p.nx, few.xt, s.ow);
     }
     if few.unit && (p.nx > 1 || ox != s.ow) {
@@ -383,7 +383,7 @@ const NONE: Few = Few { xt: 1, unit: false, raw: false, yt: 1, nin: 1, nout: 1 }
 pub fn firsts(s: &Shape, exact: bool) -> Vec<LayerPlan> {
     let mut v = Vec::new();
     let whole = up(s.ow, 32) * 32;
-    let mut widths = vec![(1, s.ow), (1, s.ow + 1), (1, 32), (1, 64), (1, whole), (up(s.ow, 32), 32), (up(s.ow, 64), 64)];
+    let mut widths = vec![(1, s.ow), (1, s.ow + 1), (1, 32), (1, 64), (1, whole), (up(s.ow, 32), 32), (up(s.ow, 64), 64), (up(s.ow, 96), 96)];
     widths.sort_unstable();
     widths.dedup();
     for (nx, xt) in widths {

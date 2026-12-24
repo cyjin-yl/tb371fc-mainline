@@ -2,8 +2,8 @@
 //! The free decisions of the compiler, their limits and a simple choice.
 //!
 //! The limits are those of the format description: the sizes of the local
-//! memories (table "Limits"), and the largest window widths and numbers of parts
-//! in samples. They are not known to be the limits of the hardware.
+//! memories (table "Limits"), and the largest kernels, window widths and numbers of
+//! parts in samples: those of the description, or of samples that compare.rs found equal. They are not known to be the limits of the hardware.
 
 use crate::few::{self, Few};
 use crate::graph::{Kind, Shape};
@@ -213,7 +213,7 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             let kept = 5 * n * t + 4 * o;
             let (inputs, chunk, slots, (sums, most), most_w, most_nx) = match p.schedule {
                 Schedule::A => (input * d, ws, 2048, (kept, 1024), 179, 151),
-                Schedule::C => (input * d, ws, 2048, (n * t + o, 1024), 217, 37),
+                Schedule::C => (input * d, ws, 2048, (n * t + o, 1024), 223, 53),
                 Schedule::B => {
                     if p.q == 0 || p.r == 0 || !dn.is_multiple_of(p.q) || !s.kh.is_multiple_of(p.r) {
                         fail!("q = {} and r = {} do not divide {dn} and {}", p.q, p.r, s.kh);
@@ -225,7 +225,7 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
                     if n * t < 64 {
                         fail!("schedule D needs parts of 64 points or more");
                     }
-                    (input * d, ws, 1024, (n * t + o, 2048), 161, 47)
+                    (input * d, ws, 1024, (n * t + o, 2048), 220, 47)
                 }
                 _ => fail!("a convolution needs schedule A, B, C or D"),
             };
@@ -255,8 +255,12 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
                 fail!("rounded input rows need one part and a stride above the kernel");
             }
             let depthwise = s.kind == Kind::Depthwise;
-            let (room, most_w, most_nx) = if depthwise { (495, 201, 197) } else { (504, 225, 89) };
-            within("the kernel", k, if s.kind == Kind::Average { 168 } else { 49 })?;
+            let (room, most_w, most_nx) = if depthwise { (495, 217, 197) } else { (504, 226, 107) };
+            within("the kernel", k, match s.kind {
+                Kind::Average => 168,
+                Kind::Depthwise => 49,
+                _ => 64,
+            })?;
             within("the number of depth groups", d, 8)?;
             within("the window width", z.window, most_w)?;
             within("the number of parts in x", p.nx, most_nx)?;
