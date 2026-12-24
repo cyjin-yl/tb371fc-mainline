@@ -2,7 +2,7 @@
 
 This page describes the file that the NPU firmware loads as a network, and the buffer with the
 constants that goes with it. It is enough to write a compiler for convolution, 1x1 convolution,
-depthwise convolution, max pooling and chains of these.
+depthwise convolution, max pooling and chains of these, for images up to 224 columns and from 1 channel up.
 
 ## How this was found, and how sure it is
 
@@ -33,16 +33,28 @@ new networks:
 | Round 3: depthwise | 76 of 76 | 100 % |
 | Round 3: max pool | 68 of 68 | 100 % |
 | Round 3: chains of 2 to 5 | 40 of 40 | 100 % |
-| Round 4: 64 to 224 columns, all kinds | 114 of 115 | 99.99 % |
-| Round 5: 64 to 224 columns, more rows and depth | 118 of 118 | 100 % |
+| Round 4: 64 to 224 columns, all kinds | 114 of 115 | |
+| Round 5: 64 to 224 columns, more rows and depth | 142 of 142 | 100 % |
+| Round 6: conv and 1x1, many with 1 to 15 channels | 153 of 155 | |
+| Round 7: the same, other networks | 135 of 135 | 100 % |
+| Round 7: chains that start with 1 or 3 channels | 4 of 16 | |
+| Round 8: conv and 1x1, 1 to 224 columns, 1 to 32 channels | 60 of 60 | 100 % |
+| Round 8: chains that start with 1 or 3 channels | 36 of 36 | 100 % |
 
 The constants were exact in every one of these samples. Round 3 made 328 networks: 298 are covered
-and 30 use forms that are not described here (see "Not covered"). 
+and 30 used forms that were not described then.
 
-Rounds 4 and 5 tested parts next to each other in x. The rules came from 127 samples of the earlier sweeps. In round 4,
-66 of the 115 networks have such parts, in round 5 85 of 118. The one mistake of round 4 was in a depthwise layer: two columns at once do not fit
-large windows. Schedule D was found later, from 3 samples; it then matched the other 48 samples that have it, which were
-made before. With all later fixes the encoder gives every covered sample exactly: 2065 old ones and 297 new ones.
+Rounds 4 and 5 tested parts next to each other in x. The rules came from 127 samples of the earlier sweeps. In
+round 4, 67 of the 115 networks have such parts, in round 5 79 of 142. The one mistake of round 4 was in a depthwise
+layer: two columns at once do not fit large windows.
+
+Rounds 6 to 8 tested the form for few channels and schedule D. The mistakes of round 6: the padding on the left for a
+large kernel with a stride, and more padding rows than one part has. After round 6, 96 samples were made only to find the rule
+for the padding on the left; they are not in the table. The mistakes of round 7: extra columns between the layers (11 chains),
+and schedule D with nout = 2 (1 chain). Round 8 came after the last fix. Not covered, and not counted in the table: 12 networks
+of round 6, 4 chains of round 7 and 14 of round 8, all because the stock compiler passes 16 bit values to the next operation.
+
+With all fixes the encoder gives every covered sample exactly: 2334 old ones and 1006 new ones.
 
 What this test does **not** show:
 
@@ -92,9 +104,10 @@ depthwise and max pooling. nx multiplies loop counts and strides; the lists belo
 
 Order `[y][depth group][x][32 channels]`, one byte per value. Missing channels of the last group are
 0. Size h * D * w * 32. Tested with byte patterns, in both directions, for inputs and outputs.
-Inputs of a convolution with 8 channels or fewer can have another layout in the stock compiler. To
-avoid that, always use this layout; missing channels have weights equal to the zero point, so they
-add nothing.
+For a first convolution with few channels (seen for 1 to 15) the stock compiler mostly uses another form with
+another layout of the input, see "Few channels". It is not needed: the normal form also works with few
+channels. Missing channels have weights equal to the zero point, so they add nothing. The stock compiler itself takes the normal
+form for some networks with 1 to 4 channels and large kernels (5x5 and 7x7, 128 outputs or more), and all 53 of these samples match.
 
 ## The file
 
@@ -211,7 +224,7 @@ Values are uint8. A range (min, max) gives
 
 With input scale si, weight scale sw, output scale so (index i, w, o for the zero points zi, zw, zo):
 
-* V = max(|out min|, |out max|) / (si*sw). e1 = smallest e with V / 2^e <= 32767.
+* V = max(|out min|, |out max|) / (si*sw). e1 = smallest e with floor(V / 2^e) <= 32767.
 * M = si*sw/so. Start with e2 = 15 and lower it while M * 2^(e1+e2) >= 32767.5.
 * m = rnd(M * 2^(e1+e2)). While m is even and e2 > 0: m = m/2, e2 = e2-1.
 
@@ -478,11 +491,11 @@ QUANT(1311) instead of QUANT(111).
 ### Schedule D (42 instructions)
 
 Units 0 and 1 and `L(2,0, ...)` are those of B with q = r = kh = kw = 1 and Dn = 1. No other level of unit 2.
-nout = 1 in all samples.
+nout = 1 in all samples but one, which has 2.
 
 ```
-L(3,0, nt*ny*nx,1,1,1,10;     tag=O, ctl=80000000)
-L(3,1, ow,yt,T,1,25;          tag=O, tot=n*T-1, ctl=c0000000, s0=1, p0=hl(ow,ow*T), p1=n*T<<4, p2=80)
+L(3,0, up(nt*ny*nx,nout),1,1,1,10;     tag=O, ctl=80000000)
+L(3,1, ow,yt,T,nout,25;       tag=O, tot=n*T-1, ctl=c0000000|(nout-1)<<24, s0=1, p0=hl(ow,ow*T), p1=n*T<<4, p2=80)
 ```
 
 Then the fixed instructions of C, with 1008ff instead of 1004ff in the second one. QUANT(111) as in C.
@@ -564,6 +577,120 @@ d 0 0                       40000000
 Limits seen: Y*W = 1024, ow*yt = 504, W = 225, nx = 89, K = 49, D = 8. The rings hold whole images in y, so pooling and depthwise
 need parts in x only if a few rows of the full width do not fit.
 
+## Few channels (33 + 22 instructions)
+
+An optional form for a convolution whose input has 1 to 15 channels, such as an image with three. It is
+**two layers** in the file. Layer S computes from planes and stores 16 bit results in the intermediate buffer.
+Layer P makes 8 bit from them and stores the usual layout. All 582 samples of this form match.
+
+d = input channels (not rounded), O = up(o,32), G = 2*O (groups of 16 outputs), K = kh*kw.
+
+**Input in memory**: `[d planes][h rows][wm slots]`, one byte for each value, 32 columns in a slot. There are two ways:
+
+* *Padding in memory* (simplest, most samples): each row is `left` bytes zi, the w values, then zi up to wm slots.
+  wm = up((ox-1)*sw + kw, 32).
+* *Padding made by the input unit*: each row is the w values, then filled up. wm = up(w,32). The stock compiler uses it only when
+  nx = 1 and ox = ow. F = columns that the unit adds on the left: 0, 2, 4, 5 or 6 columns are possible. F >= left, and
+  F - left is a multiple of sw. Seen: F = left for left = 0, 2, 4, 5; left = 1: F = 5 (sw = 1, 2) or 4 (sw = 3);
+  left = 3: F = 4, 5, 6 for sw = 1, 2, 3. sw = 4 was not seen with it.
+
+The missing rows at the top and bottom are never in memory, with one exception: if top > yt*sh, they are there (as zi), and
+then h = h + top + bottom and top = 0 in all formulas below.
+
+**Parts**: nx parts in x, xt = columns of one part, ox = nx*xt >= ow. If nx > 1, xt = 32 in all samples; also for nx = 1 the stock
+compiler often takes ox = 32 or 64. Extra columns come from padding. yt rows in one part, ny = up(oh,yt), Y = (yt-1)*sh + kh.
+
+```
+xs   = up(xt,32)
+part = up((xt-1)*sw + kw, 32)  slots of a row in one part; wm if the unit makes the padding
+f    = 2*part                  2*(part+1) if the unit makes the padding
+size = f*Y*d                   nin*size <= 2048,  nin = 1 to 8
+nout = 1 to 4, nout*yt*xs <= 30 (largest value seen)
+2*K*d*O <= 1024 (largest value seen: 980)
+```
+
+### Layer S
+
+```
+L(0,0, xs,G,nx,ny,2;        ctl=80000000, s0=2*sw, p0=hl(size,0), p1=size*nx<<4)
+L(0,1, kw,kh,d,yt,9;        tot=K*d*yt*xs*G-1, ctl=c0800000|(nin-1)<<24, s1=4, p0=hl(f*Y,f), p1=f*sh<<4, p2=80)
+L(1,0, xs,G,nx,ny,2;        s1=1, p0=hl(0,K*d))
+L(1,1, kw,kh,d,yt,9;        s0=1, s1=1, p0=hl(K,kw))
+L(2,0, ny,1,1,1,2;          tag=t)
+L(2,1, yt,xs,G,nx,9;        tag=t, p0=hl(2,0))
+L(3,0, yt,xs,nout,up(G*nx*ny,nout),24;   tot=yt*xs-1, ctl=40000000|(nout-1)<<24, s0=32*xs, p0=hl(32*yt*xs,32), p2=80)
+7a1 ffffff80 1074ff+((sw-1)<<8)   24000000
+7a1 ffffff80 14ff                 25000000
+a8021 fff57f80 d4ff               26000000
+a8021 fff57f80 14618ff            27000008
+a8061 fff57f80 c610ff             27040008
+150021 ffeaff80 1f080ff           28000000
+11000000 70000|e1<<10|e2<<5 0     28200000
+5400 ffffabfe 4003                29000000
+150061 ffeaff80 ff                2a000000
+(-zi&ffff)<<16|111, z16<<18 | ((-2*zw)&3ffff) | (1 if zi > 0), 80000 | m<<3 | (z16&ffff)>>14, 2b000000
+ffffffff 0 0                      2b080000
+d 0 0                             40000000
+```
+
+t = 8*yt*nout*xs. If the unit makes the padding, add (F-left)<<8 to the first word of L(0,0) and to the first word of L(0,1).
+
+The 16 bit results have s16 = f32(f32(f32(out max) - f32(out min)) / 65535) and z16 = rnd(f32(-f32(out min) / s16)). e1, e2, m come from
+"Quantisation" with so = s16 (V does not change).
+
+Input block, 32 words, channel 1: [0] = 0x80, [2] = 0x886c1, [4] = address, [7] = 0xffffffff, [9] = [10] = step, [11] = yt*sh*wm,
+[12] = (yt*sh-top)*wm, [13] = [14] = h*wm*d, [15] = h*wm, [16] = pair(part-1), [17] = wm, [18] = nx-1, [19] = pair(Y-1), [20] = ny-1,
+[21] = pair(d-1), [24] = F, [25] = code of F, [26] = top<<6 | bottom, [29] = (size-1)<<16 | (nin-1), [31] = (zi | zi<<8) & 0xffff.
+
+* step = xs*sw if xt is a multiple of 32, else wm. bottom = max((ny*yt-1)*sh + kh - top - h, 0).
+* Code of F: 0x308 for 0, 0x10f for 2, 0x10e for 4, 0x209 for 5, 0x10d for 6. [24] and [25] are 0 if the padding is in memory or if there
+  is none on both sides. F = 0 with its code was seen once, with padding on the right only.
+
+Weights, channel 2: like "Weights and bias" with kind 0x88401, n = K*d*O, 1 buffer. Bias, channel 0: kind 0x38401, [9] = [10] = 0,
+[16] = pair(4*O-1), [28] = t*128.
+
+Output block, 22 words, channel 5: [0] = 0x58, [2] = 0x38609, [4] = address, [5] = 0xffffffff, [6] = 1, [7] = 64*xs*O, [8] = ox*G*yt, [9] = ox*G,
+[11] = G, [12] = G-1, [13] = pair(32*xs-1), [14] = nx-1, [15] = pair(yt-1), [16] = ny-1, [17] = pair(32*xs*yt-1), [19] = nout-1.
+
+Commands: `480 80409 B(1) B(2) B(0) B(5) 70409 C 10404 20408 100404 408 40404 10408 50408 402 80404 800404 20404`.
+
+Constants: bias as usual. Weights `[G][d][kh][kw][16 output channels]`, one byte each, missing outputs zw: 32*K*d*O bytes.
+
+Tensor between the layers: ny*yt*ox*G slots, a row is ox*G slots, a point G slots (guess of the order: `[y][x][O][32 channels]`, 16 bit).
+
+### Layer P
+
+It is like max pooling with a 1x1 window on 16 bit values. Here **ow is the width of the result in memory** ("Extra columns" in
+"Chains"), oc the needed columns (oc = ow without extra columns; ow can be 1 more than ox). yt = rows of one part (its own choice, 2*ow*yt <= 1024),
+ny = up(oh,yt), y2 = ny*yt, part = 2*ow*yt, nin = min(16, 2048/part), nout = min(16, 1024/(ow*yt)).
+
+```
+L(0,0, y2,1,O,1,2;        ctl=80040000, s0=2*ow, p0=hl(2*ow*y2 mod 2048, 2*ow*y2 mod 2048))
+L(0,1, 1,1,2,ow,9;        tot=part-1, ctl=c0800000|(nin-1)<<24, s0=2, p0=hl(1,2*ow), p1=2<<4, p2=80)
+L(3,0, O,1,1,1,2;         s0=R(ow*y2), s1=1)
+L(3,1, 2,ow,y2,1,25;      tot=part-1, ctl=40100000|(nout-1)<<24, s1=33, p0=hl(ow,1), p1=R(ow*y2)<<4, p2=80)
+7a1 ffffff80 1014ff         24000000
+28021 fffd7f80 10c420ff     27000008
+28061 fffd7f80 104420ff     27040008
+50021 fffaff80 80ff         28000000
+SHIFT(e1)                   28200000
+1400 ffffebfe 4013          29000000
+50061 fffaff80 ff           2a000000
+(-z16&ffff)<<16|1001, zo<<18 | (1 if z16 > 0), 80000|m<<3, 2b000000
+1 0 0                       2b080000
+d 0 0                       40000000
+```
+
+If oh = 1, tot of L(0,1) is 2*part-1 and `again` with c = part (see "Depthwise convolution"). e1, e2, m come from "Quantisation" with s16
+in the place of si and 1 in the place of sw. s0 = 0 and s1 = 33 in L(3,1) are not a mistake.
+
+Input block, channel 1. Kind 0x813a601 with 35 words if O = 1, kind 0x3a601 with 32 words if O > 1. [0] = size in bytes, [4] = address,
+[7] = 0xffffffff, [15] = ox*G, [16] = pair(1), [17] = G, [18] = O-1, [19] = pair(ow-1), [21] = pair(yt-1), [22] = ny-1, [26] = (y2-oh)<<12 | (ow-oc),
+[29] = nin-1. If ny > 1: [13] = [14] = yt*ox*G. If O > 1: [9] = [10] = 2. If O = 1: [32] = [33] = 2*ox, [34] = pair(2*ow-1). If O = 1 and ow > oc,
+two words more: [35] = 0, [36] = pair(2*(ow-oc)-1).
+
+Output block and commands: those of max pooling with nx = 1 and D = O.
+
 ## Chains
 
 Put the code, the blocks and the commands of the layers one after the other as described for the
@@ -587,12 +714,16 @@ real width to compute its padding. This is not necessary.
 2. Max pooling and depthwise, one part. Then chains.
 3. nt > 1, schedule B with q = r = 1, several parts in y.
 4. Parts in x (nx > 1). Schedule D for 1x1 with many outputs.
-5. Compare every step with `ntcheck.py` or with `ntformat.py` before anything goes to the NPU.
+5. "Few channels" is optional. For 3 channels the normal form loads 32 bytes for each point, this form 3.
+6. Compare every step with `ntcheck.py` or with `ntformat.py` before anything goes to the NPU.
 
 Send only checked files to the NPU: a wrong address in a block can write to a wrong place.
 
 ## Not covered
 
-* A convolution with 8 or fewer input channels that is compiled to 2 layers. Use the normal form.
+* 16 bit values between two operations. The stock compiler leaves out the second layer of "Few channels" when a depthwise
+  convolution or some max poolings follow; these then read the 16 bit values themselves. A compiler can always write
+  the second layer.
+* The second layer of "Few channels" with parts in x (1 sample has it).
 * Average pooling, add, concat and all other operations.
 * Mirrored padding, dilation, groups, depth multiplier, batches, 16 bit values, compressed weights.
