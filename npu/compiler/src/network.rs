@@ -49,6 +49,8 @@ pub struct Compiled {
     pub output_size: usize,
     pub input: (u32, u32, u32),
     pub output: (u32, u32, u32),
+    /// Columns of the output in memory. Can be more than the output has.
+    pub output_width: u32,
     pub layers: u32,
     pub relocations: Vec<Relocation>,
     pub input_patch: Patch,
@@ -132,13 +134,13 @@ fn jobs<'a>(graph: &'a Graph, shapes: &[Shape], plans: &[LayerPlan]) -> Result<V
             fail!("layer {i}: with padding the input range must include 0");
         }
         let groups = u64::from(shape.groups_in()).max(shape.groups_out().into());
-        for (h, w) in [(shape.h, stride), (geo.written(&plan), geo.ow)] {
+        for (h, w) in [(shape.h, stride), (geo.written, geo.ox)] {
             if u64::from(h) * u64::from(w) * groups * 32 > MAX_TENSOR {
                 fail!("layer {i}: a tensor is larger than {} MiB", MAX_TENSOR >> 20);
             }
         }
         jobs.push(Job { shape, op: &l.op, plan, geo, out, stride });
-        stride = geo.ow;
+        stride = geo.ox;
     }
     Ok(jobs)
 }
@@ -277,8 +279,8 @@ pub fn compile_order(
     let count = jobs.len();
 
     let written = |j: &Job| {
-        let Geometry { ow, .. } = j.geo;
-        crate::tensor::size(j.geo.written(&j.plan), ow, j.shape.o)
+        let Geometry { ox, written, .. } = j.geo;
+        crate::tensor::size(written, ox, j.shape.o)
     };
     let between: Vec<usize> = jobs[..count - 1].iter().map(written).collect();
     let (places, intermediate_size) = match places {
@@ -336,7 +338,7 @@ pub fn compile_order(
             block_words.extend(&b.words);
         }
         n_blocks += list.len() as u32;
-        let b = plans[i].schedule == Schedule::B;
+        let b = matches!(plans[i].schedule, Schedule::B | Schedule::D);
         let (words, n) = emit::commands(&graph.layers[i].op, b, &offsets, code_at[i]);
         command_words.extend(words);
         n_commands += n;
@@ -413,6 +415,7 @@ pub fn compile_order(
         output_size: written(last),
         input: graph.input,
         output: graph.output()?,
+        output_width: last.geo.ox,
         layers: count as u32,
         input_patch: find(Buffer::Input, 1),
         output_patch: find(Buffer::Output, 1 + numbers),

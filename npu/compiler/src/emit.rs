@@ -154,7 +154,7 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
     let (d, o, k) = (s.groups_in(), s.groups_out(), s.k());
     let (kh, kw, sh, sw) = (s.kh, s.kw, s.sh, s.sw);
-    let LayerPlan { schedule, g, nt, yt, q, r, nin, nw, nout, .. } = *p;
+    let LayerPlan { schedule, g, nt, yt, nx, q, r, nin, nw, nout, .. } = *p;
     let (ow, ny, w) = (z.ow, z.ny, z.window);
     let (dn, t) = (d / g, o / nt);
     let n = ow * yt;
@@ -167,20 +167,22 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
     let last = if few { n * t - 1 } else { 0 };
     let zz = if few { 0x100 } else { 0 };
     let m = |x: u32| x % 1024;
-    let b = schedule == Schedule::B;
+    // B and D keep the weights in one half of their memory, C and D have no sums.
+    let b = matches!(schedule, Schedule::B | Schedule::D);
+    let single = matches!(schedule, Schedule::C | Schedule::D);
     // Top bit of ctl for units 2 and 3.
     let top = if b { 1 << 31 } else { 0 };
 
     let mut c = Code::new();
-    c.level(0, 0, Loop { n: [nt, 1, 1, 1], e: 2, s0: m(input * ny), s1: 1, ..Default::default() });
+    c.level(0, 0, Loop { n: [nt, 1, 1, 1], e: 2, s0: m(input * nx * ny), s1: 1, ..Default::default() });
     if b {
         let ch = line * kw * r * q;
         c.level(0, 1, Loop {
-            n: [kh / r, dn / q, 1, ny],
+            n: [kh / r, dn / q, nx, ny],
             e: 11,
             s0: w * g * r,
             s1: 1,
-            p: [hl(m(input), m(points * g * q)), m(input) << 4, 0],
+            p: [hl(m(input), m(points * g * q)), m(input * nx) << 4, 0],
             ..Default::default()
         });
         c.level(0, 2, Loop {
@@ -204,12 +206,12 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
         c.level(1, 0, Loop {
             n: [ny, nt, 1, 1],
             e: 2,
-            s0: m(ws),
-            p: [m(ws * ny) << 4, 0, 0],
+            s0: m(ws * nx),
+            p: [m(ws * nx * ny) << 4, 0, 0],
             ..Default::default()
         });
         c.level(1, 1, Loop {
-            n: [1, kh / r, dn / q, 1],
+            n: [1, kh / r, dn / q, nx],
             e: 11,
             s0: m(ch),
             p: [hl(m(ch * (kh / r)), m(ch)), m(ws) << 4, 0],
@@ -226,11 +228,11 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
         });
     } else {
         c.level(0, 1, Loop {
-            n: [1, 1, 1, ny],
+            n: [1, 1, nx, ny],
             e: 11,
             s0: w * kh * g,
             s1: 1,
-            p: [hl(m(input), m(input)), m(input) << 4, 0],
+            p: [hl(m(input), m(input)), m(input * nx) << 4, 0],
             ..Default::default()
         });
         c.level(0, 2, Loop {
@@ -252,45 +254,45 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
             ..Default::default()
         });
         c.level(1, 0, Loop {
-            n: [1, ny, nt, 1],
+            n: [nx, ny, nt, 1],
             e: 2,
             ctl: 0x8000_0000,
-            p: [ws << 20, 0, 0],
+            p: [(ws % 2048) << 20, 0, 0],
             ..Default::default()
         });
         c.level(1, 1, Loop {
             n: [t, kw, kh, dn],
             e: 9,
-            tot: t * k * dn * ny - 1,
+            tot: t * k * dn * ny * nx - 1,
             ctl: 0xc080_0000 | (nw - 1) << 24,
             s0: 32 * g,
-            p: [hl(line * kw, line), (line * k) << 4, X80],
+            p: [hl(line * kw, line), (line * k % 2048) << 4, X80],
             ..Default::default()
         });
     }
     c.level(2, 0, Loop {
-        n: [n, t, ny, nt],
+        n: [n, t, ny * nx, nt],
         ctl: top,
         p: [0x40, (4 * t) << 4, 0],
         ..Default::default()
     });
 
-    if schedule == Schedule::C {
-        let one = || Loop { n: [1; 4], e: 10, tag: o, ..Default::default() };
-        c.level(3, 0, Loop { n: [ny.div_ceil(nout), 1, 1, 1], ..one() });
+    if single {
+        let parts = (nt * ny * nx).div_ceil(nout);
+        c.level(3, 0, Loop { n: [parts, 1, 1, 1], e: 10, tag: o, ctl: top, ..Default::default() });
         c.level(3, 1, Loop {
             n: [ow, yt, t, nout],
             e: 25,
             tag: o,
             tot: n * t - 1,
-            ctl: 0x4000_0000 | (nout - 1) << 24,
+            ctl: 0x4000_0000 | top | (nout - 1) << 24,
             s0: 1,
             p: [hl(ow, ow * t), (n * t) << 4, X80],
             ..Default::default()
         });
     } else {
         let sums = |e| Loop {
-            n: [ow, yt, t, (k * dn - 1) * nt * ny],
+            n: [ow, yt, t, (k * dn - 1) * nt * ny * nx],
             e,
             tag: o,
             tot: last,
@@ -306,7 +308,7 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
         c.level(3, 0, one());
         c.level(3, 1, sums(25));
         c.level(3, 2, Loop {
-            n: [nt * ny, 1, 1, 1],
+            n: [nt * ny * nx, 1, 1, 1],
             e: 10,
             tag: n * t + o,
             ctl: top,
@@ -328,12 +330,12 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
     c.op(0x7a1, 0xffff_ff80, 0x10_1cff | f, 0x2400_0000);
     c.op(0x7a1, 0xffff_ff80, if b { 0x10_08ff } else { 0x10_04ff } | f, 0x2500_0000);
     c.op(0x2a82_8021, 0xd57d_7fa0, 0xa0df, 0x2600_0000);
-    if schedule != Schedule::C {
+    if !single {
         c.op(0x2a82_8061, 0xd57d_7fa0, if few { 0x10_a8df } else { 0xa8df }, 0x2604_0000);
     }
     c.op(0x8000_0029, 0x7fff_ff82, mm | 0x6_18fd, 0x2700_0028);
     c.op(0x8000_0069, 0x7fff_ff82, mm | 0x4_58fd, 0x2704_0018);
-    if schedule == Schedule::C {
+    if single {
         c.op(0x5505_0021, 0xaafa_ffc0, 0x10_90bf, 0x2800_0000);
         c.shift(j.out.e1, j.out.e2, 0x2820_0000);
         c.op(0x0154_1400, 0xfeab_ebff, 0x4012, 0x2900_0000);
@@ -346,7 +348,7 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
         c.op(0x0154_1401, 0xfeab_ebff, if few { 0x4012 } else { 0x12 }, 0x2900_0000);
         c.op(0x0154_1400, 0xfeab_ebff, 0x5036, 0x2904_0000);
     }
-    c.quant(&j.out, if b { 0x1311 } else { 0x111 });
+    c.quant(&j.out, if schedule == Schedule::B { 0x1311 } else { 0x111 });
     c.op(u32::MAX, 0, 0, 0x2b08_0000);
     c.finish()
 }
@@ -368,16 +370,16 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
     let (yt, w) = (p.yt, z.window);
     let x = z.ow / e;
     let points = z.my * z.rows * w * e;
-    let y2 = z.ny * yt;
+    let (y2, nx) = (z.ny * yt, p.nx);
     let (rows, c2) = again(j, x);
 
     let mut c = Code::new();
     c.level(0, 0, Loop {
-        n: [y2, 1, d, 1],
+        n: [y2, nx, d, 1],
         e: 2,
         ctl: 0x8004_0000,
         s0: s.sh * w * e,
-        p: [hl(points % 2048, points % 2048), 0, 0],
+        p: [hl(points * nx % 2048, points % 2048), 0, 0],
         ..Default::default()
     });
     c.level(0, 1, Loop {
@@ -391,7 +393,7 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
         ..Default::default()
     });
     c.level(1, 0, Loop {
-        n: [y2, 1, d, 1],
+        n: [y2, nx, d, 1],
         e: 2,
         p: [(k * e) << 20, 0, 0],
         ..Default::default()
@@ -399,21 +401,21 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
     c.level(1, 1, Loop {
         n: [s.kw, s.kh, 1, x],
         e: 9,
-        tot: x * y2 * k - 1,
+        tot: x * y2 * k * nx - 1,
         ctl: 0x4040_0000 | (p.nw - 1) << 24,
         s0: e,
         p: [hl(e, s.kw * e), 0, X80],
         ..Default::default()
     });
     c.level(2, 0, Loop {
-        n: [1, x, y2, d],
+        n: [1, x * nx, y2, d],
         s0: 4,
         s1: 1,
         p: [0, 4 << 4, 0],
         ..Default::default()
     });
     c.level(3, 0, Loop {
-        n: [d * z.ny / p.nout, 1, 1, 1],
+        n: [d * z.ny * nx / p.nout, 1, 1, 1],
         e: 2,
         tag: d,
         s1: 1,
@@ -450,17 +452,17 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
     let (d, k, ow, w, yt) = (s.groups_in(), s.k(), z.ow, z.window, p.yt);
     let points = z.my * z.rows * w;
-    let y2 = z.ny * yt;
+    let (y2, nx) = (z.ny * yt, p.nx);
     let step = (ow * y2) % 1024;
     let (rows, c2) = again(j, ow);
 
     let mut c = Code::new();
     c.level(0, 0, Loop {
-        n: [y2, 1, d, 1],
+        n: [y2, nx, d, 1],
         e: 2,
         ctl: 0x8004_0000,
         s0: s.sh * w,
-        p: [hl(points % 2048, points % 2048), 0, 0],
+        p: [hl(points * nx % 2048, points % 2048), 0, 0],
         ..Default::default()
     });
     c.level(0, 1, Loop {
@@ -473,9 +475,9 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
         again: c2,
         ..Default::default()
     });
-    c.level(3, 0, Loop { n: [d, 1, 1, 1], e: 2, s0: step, s1: 1, ..Default::default() });
+    c.level(3, 0, Loop { n: [d, 1, 1, 1], e: 2, s0: ow * y2 * nx % 1024, s1: 1, ..Default::default() });
     c.level(3, 1, Loop {
-        n: [1, ow, y2, 1],
+        n: [1, ow, y2, nx],
         e: 25,
         tot: ow * yt - 1,
         ctl: 0x4010_0000 | (p.nout - 1) << 24,
@@ -515,7 +517,7 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
     let mut i = vec![0u32; if padded { 37 } else { 35 }];
     i[0] = i.len() as u32 * 4;
     let together = match p.schedule {
-        Schedule::A | Schedule::C => d,
+        Schedule::A | Schedule::C | Schedule::D => d,
         Schedule::B => p.q * p.g,
         Schedule::Single => 1,
     };
@@ -524,7 +526,8 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
             if 2 * together - 1 > 0xff {
                 fail!("{together} depth groups loaded together do not fit");
             }
-            0x0800_8a41 | (2 * together - 1) << 20 | if p.g == 2 { 0x2000_0000 } else { 0 }
+            let kind = if p.nx > 1 { 0x0800_8641 } else { 0x0800_8a41 };
+            kind | (2 * together - 1) << 20 | if p.g == 2 { 0x2000_0000 } else { 0 }
         }
         Op::Depthwise { .. } if z.e == 2 => 0x0818_a641,
         Op::Depthwise { .. } => 0x0810_a641,
@@ -534,6 +537,11 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
     i[7] = u32::MAX;
     if d > 1 {
         (i[9], i[10]) = (w, w);
+    }
+    if p.nx > 1 {
+        i[11] = z.ow * s.sw;
+        i[12] = z.ow * s.sw - s.left;
+        i[20] = p.nx - 1;
     }
     if z.my > 1 {
         let step = if is_conv { p.yt * s.sh } else { z.rows };
@@ -571,31 +579,33 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
     };
 
     // Output
-    let (ow, yt, ny) = (z.ow, p.yt, z.ny);
+    let (ow, ox, yt, ny) = (z.ow, z.ox, p.yt, z.ny);
     let mut u = vec![0u32; 22];
     u[0] = 0x58;
     u[5] = u32::MAX;
     u[7] = ow;
-    u[8] = ow * yt * o;
-    u[9] = ow * o;
+    u[8] = ox * yt * o;
+    u[9] = ox * o;
     u[10] = pair(ow - 1);
-    u[11] = ow;
+    u[11] = ox;
+    u[14] = p.nx - 1;
     u[15] = pair(yt - 1);
     u[16] = ny - 1;
     u[19] = p.nout - 1;
     if is_conv {
-        u[2] = 0xa209;
-        u[6] = ow * t;
+        u[2] = if p.nx > 1 { 0x9a09 } else { 0xa209 };
+        u[6] = ox * t;
         u[12] = p.nt - 1;
         u[13] = pair(t - 1);
         u[17] = pair(ow * yt * t - 1);
         u[18] = match p.schedule {
             Schedule::C => o << 7,
+            Schedule::D => o << 7 | 0x1000_0000,
             Schedule::B => (ow * yt * t + o) << 7 | 0x1000_0000,
             _ => (ow * yt * t + o) << 7,
         };
     } else {
-        u[6] = ow;
+        u[6] = ox;
         u[12] = d - 1;
         u[17] = pair(ow * yt - 1);
         (u[2], u[18]) = match j.op {
@@ -608,7 +618,7 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
     Ok(match j.op {
         Op::Conv { .. } => {
             let ws = k * d * t * 32;
-            let b = p.schedule == Schedule::B;
+            let b = matches!(p.schedule, Schedule::B | Schedule::D);
             let ch = if b { 32 * p.g * t * s.kw * p.r * p.q } else { ws };
             let mut c = constant(0x8601, ch, p.nw);
             c[18] = ws / ch - 1;
@@ -617,7 +627,7 @@ pub fn blocks(j: &Job) -> Result<Vec<Block>> {
                 (c[13], c[14]) = (ws, ws);
             }
             if b {
-                c[20] = ny - 1;
+                c[20] = ny * p.nx - 1;
             }
             let bias = constant(0x38401, 4 * o, 1);
             let input = block(Role::Input, 2, i);

@@ -158,6 +158,7 @@ pub struct Loaded {
     shapes: [(u32, u32, u32); 2],
     ids: [u32; 2],
     output_size: usize,
+    output_width: u32,
 }
 
 impl Device {
@@ -233,6 +234,7 @@ impl Device {
             shapes: [c.input, c.output],
             ids: [c.input_patch.tensor, c.output_patch.tensor],
             output_size: c.output_size,
+            output_width: c.output_width,
         })
     }
 }
@@ -246,7 +248,7 @@ impl Loaded {
         }
         self.input.map.write(0, &tensor::from_nhwc(nhwc, h, w, d));
         self.start()?;
-        Ok(tensor::to_nhwc(&self.output.map.read(self.output_size), oh, ow, o))
+        Ok(tensor::to_nhwc(&self.output.map.read(self.output_size), oh, ow, self.output_width, o))
     }
 
     /// Fill the output buffer, to see that a run really writes it.

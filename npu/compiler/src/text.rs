@@ -65,15 +65,21 @@ fn plan(text: &str) -> Result<LayerPlan> {
         Some("A") => Schedule::A,
         Some("B") => Schedule::B,
         Some("C") => Schedule::C,
+        Some("D") => Schedule::D,
         Some("single") => Schedule::Single,
-        _ => fail!("plan={text}: must start with A, B, C or single"),
+        _ => fail!("plan={text}: must start with A, B, C, D or single"),
     };
     let n: Vec<u32> = w.filter_map(|x| x.parse().ok()).collect();
-    let [g, nt, yt, q, r, nin, nw, nout, wide @ 0..=1, round @ 0..=1] = n[..] else {
-        fail!("plan={text}: expected 10 numbers after the schedule");
+    // The parts in x came later; without them it is one.
+    let (n, nx) = match n[..] {
+        [ref n @ .., nx] if n.len() == 10 => (n, nx),
+        _ => (&n[..], 1),
+    };
+    let [g, nt, yt, q, r, nin, nw, nout, wide @ 0..=1, round @ 0..=1] = *n else {
+        fail!("plan={text}: expected 10 or 11 numbers after the schedule");
     };
     let (wide, round) = (wide == 1, round == 1);
-    Ok(LayerPlan { schedule, g, nt, yt, q, r, nin, nw, nout, wide, round })
+    Ok(LayerPlan { schedule, g, nt, yt, nx, q, r, nin, nw, nout, wide, round })
 }
 
 /// The text of a plan, as [`parse`] reads it.
@@ -82,11 +88,12 @@ pub fn plan_text(p: &LayerPlan) -> String {
         Schedule::A => "A",
         Schedule::B => "B",
         Schedule::C => "C",
+        Schedule::D => "D",
         Schedule::Single => "single",
     };
-    let LayerPlan { g, nt, yt, q, r, nin, nw, nout, .. } = p;
+    let LayerPlan { g, nt, yt, nx, q, r, nin, nw, nout, .. } = p;
     let (wide, round) = (u32::from(p.wide), u32::from(p.round));
-    format!("{s},{g},{nt},{yt},{q},{r},{nin},{nw},{nout},{wide},{round}")
+    format!("{s},{g},{nt},{yt},{q},{r},{nin},{nw},{nout},{wide},{round},{nx}")
 }
 
 fn weights(f: &mut Fields, dir: &Path) -> Result<Weights> {

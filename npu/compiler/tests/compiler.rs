@@ -4,7 +4,7 @@
 
 use npuc::graph::Weights;
 use npuc::reference::{Rounding, run};
-use npuc::{Bias, Graph, Layer, Op, Padding, Range, compile, tensor};
+use npuc::{Bias, Graph, Layer, Op, Padding, Range, Schedule, compile, tensor};
 
 const UNIT: Range = Range { min: 0.0, max: 255.0 };
 
@@ -26,7 +26,7 @@ fn layout() {
     assert_eq!(npu[((2 + 1) * 3 + 2) * 32 + 1], 233);
     // A missing channel.
     assert_eq!(npu[(3 + 2) * 32 + 8], 0);
-    assert_eq!(tensor::to_nhwc(&npu, h, w, d), nhwc);
+    assert_eq!(tensor::to_nhwc(&npu, h, w, w, d), nhwc);
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn refuses_what_is_not_covered() {
     let same = Padding::Same;
     refused((8, 8, 32), vec![], "1 to 5 are supported");
     refused((8, 8, 32), vec![layer(conv(32, 32, 64), (8, 8), (1, 1), same)], "more than 49");
-    refused((8, 200, 32), vec![layer(conv(32, 32, 9), (3, 3), (1, 1), same)], "window width");
+    refused((8, 225, 32), vec![layer(conv(32, 32, 9), (3, 3), (1, 1), same)], "width of the input");
     refused((8, 8, 32), vec![layer(conv(16, 32, 9), (3, 3), (1, 1), same)], "weights, expected");
     refused((8, 8, 32), vec![layer(Op::MaxPool, (2, 2), (0, 1), same)], "is not in 1 to");
     refused((8, 8, 288), vec![layer(Op::MaxPool, (2, 2), (2, 2), same)], "depth groups");
@@ -75,7 +75,7 @@ fn any_shape() {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         list[(seed >> 16) as usize % list.len()]
     };
-    let (sides, depths) = ([1, 2, 7, 8, 40, 129, 4096], [1, 8, 32, 33, 64, 200]);
+    let (sides, depths) = ([1, 2, 7, 8, 40, 129, 224, 4096], [1, 3, 8, 32, 33, 64, 200]);
     let mut good = 0;
     for _ in 0..400 {
         let (d, k) = (pick(&depths), (pick(&[1, 2, 3, 5, 7, 49]), pick(&[1, 2, 3, 7])));
@@ -97,7 +97,36 @@ fn any_shape() {
             assert!(r.value == 0 || (r.value as usize) < c.constants.len());
         }
         let (oh, ow, o) = c.output;
-        assert!(c.output_size >= tensor::size(oh, ow, o));
+        assert!(c.output_width >= ow);
+        assert!(c.output_size >= tensor::size(oh, c.output_width, o));
     }
     assert!(good > 50, "only {good} shapes compiled");
+}
+
+/// Images that need parts next to each other, and 1x1 with many outputs.
+#[test]
+fn wide_images() {
+    let plan = |input: (u32, u32, u32), o: u32, k: u32, s: u32, op: u32| {
+        let (d, n) = (input.2, k * k);
+        let op = match op {
+            0 => Op::Conv { channels: o, weights: weights(n * d * o, o, 1), out: UNIT },
+            1 => Op::Depthwise { weights: weights(n * d, d, 1), out: UNIT },
+            _ => Op::MaxPool,
+        };
+        let l = layer(op, (k, k), (s, s), Padding::Same);
+        let c = compile(&Graph { input, range: UNIT, layers: vec![l] }).unwrap();
+        let (h, w, o) = c.output;
+        assert_eq!(c.output_size % tensor::size(1, c.output_width, o), 0);
+        assert!(c.output_size >= tensor::size(h, w, o));
+        c.plans[0]
+    };
+    // The example of the format page has 16 x 16 parts. This may not be worse.
+    let p = plan((224, 224, 32), 32, 3, 1, 0);
+    assert!(p.nx * 224u32.div_ceil(p.yt) <= 256, "{p:?}");
+    assert!(plan((224, 224, 3), 32, 7, 2, 0).nx > 1);
+    assert!(plan((224, 224, 32), 32, 3, 1, 1).nx >= 1);
+    plan((224, 224, 64), 64, 3, 2, 2);
+    plan((223, 223, 32), 32, 3, 1, 0);
+    // 1024 outputs: their weights are half of the memory of schedule C.
+    assert_eq!(plan((8, 8, 32), 1024, 1, 1, 0).schedule, Schedule::D);
 }
