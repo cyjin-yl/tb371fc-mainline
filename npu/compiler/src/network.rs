@@ -244,9 +244,12 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
     Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, groups })
 }
 
+/// Code and transfer blocks of a layer.
+pub type Parts = (Vec<u8>, Vec<Vec<u32>>);
+
 /// The code of each layer of a step and its transfer blocks, as they are in the file. For tests
 /// of a single choice.
-pub fn code(j: &Job) -> Result<Vec<(Vec<u8>, Vec<Vec<u32>>)>> {
+pub fn code(j: &Job) -> Result<Vec<Parts>> {
     let one = |p: Piece| (bytes(&p.code).collect(), p.blocks.into_iter().map(|b| b.words).collect());
     Ok(emit::pieces(j)?.into_iter().map(one).collect())
 }
