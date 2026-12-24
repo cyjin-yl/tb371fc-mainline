@@ -38,9 +38,20 @@ def decisions(spec, net):
     for l in spec['layers']:
         if l['op'] not in nf.OPS: raise nf.Unsupported('operation ' + l['op'])
     layers, recs = parse(net); ch = []
-    if len(layers) != len(spec['layers']): raise nf.Unsupported('one operation became several layers')
-    where = {}
-    for i, (l, (n, b, at)) in enumerate(zip(spec['layers'], layers)):
+    where = {}; todo = list(enumerate(spec['layers'])); mine = []; k = 0
+    for j, l in todo:               # one layer of the file for each operation, or two
+        two = l['op'] == 'conv' and k + 1 < len(layers) and layers[k][0] == 33
+        mine.append((j, l, k, two)); k += 1 + two
+    if k != len(layers): raise nf.Unsupported('one operation became several layers')
+    for _, l, i, two in mine:
+        n, b, at = layers[i]
+        if two:
+            planar(l, b, layers[i + 1][1], ch)
+            for b, at in ((x[1], x[2]) for x in layers[i:i + 2]):
+                for c, o in at.items():
+                    first = b is layers[0][1]; last = b is layers[-1][1]
+                    where[o + 16] = 'const' if c in (0, 2) else 'in' if c == 1 and first else 'out' if c == 5 and last else 'inter'
+            continue
         inp = b[1 if l['op'] in ('dwconv', 'maxpool') else 2]
         if len(inp) < 35: raise nf.Unsupported('other input block')
         if inp[20] != b[5][14]: raise nf.Unsupported('parts in x differ')
@@ -48,7 +59,7 @@ def decisions(spec, net):
             S = {39: 'C', 54: 'A', 57: 'B', 42: 'D'}.get(n)
             if not S: raise nf.Unsupported('unknown schedule %d' % n)
             w = b[0 if S in 'BD' else 1]; g = 1 + (inp[2] >> 29 & 1); gr = ((inp[2] >> 20 & 0x7f) + 1) // 2
-            kh = l.get('k', [3, 3])[0]; Dn = nf.up(depth(spec, i), 32) // g
+            kh = l.get('k', [3, 3])[0]; Dn = nf.up(depth(spec, _), 32) // g
             q = gr // g if S in 'BD' else Dn
             ch.append(dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
                            yt=(b[5][15] & 0xffff) + 1, ow=b[5][11], nx=b[5][14] + 1, nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
@@ -59,6 +70,14 @@ def decisions(spec, net):
     inter = next((dict(r) for r in recs if where[r[0][0]] == 'inter'), {})
     mids = [inter[layers[i][2][5] + 16] for i in range(len(layers) - 1)]
     return ch, order, mids
+
+def planar(l, b, c, ch):
+    """decisions of a convolution with few channels, from the blocks of its two layers"""
+    i, o = b[1], b[5]; same = l.get('pad', 'same') == 'same'
+    x = dict(schedule='planar', yt=(o[15] & 0xffff) + 1, nx=o[14] + 1, ox=o[9] // o[11], nin=(i[29] & 0xffff) + 1, nout=o[19] + 1,
+             yt2=(c[5][15] & 0xffff) + 1, nin2=c[1][29] + 1, nout2=c[5][19] + 1)
+    if i[24] or i[25]: x['shift'] = next(k for k, v in nf.SHIFT.items() if v[:2] == (i[24], i[25]))
+    ch.append(x)
 
 def depth(spec, i):
     d = spec['inputs'][0][2]
@@ -83,7 +102,7 @@ def compare(spec, net, consts, load, patches):
     # arguments of the load call
     if load:
         want = sorted([u['in'][0][0], u['out'][0][0]])
-        r['load'] = load['flags'] == 44 and load['first'] == 64 + words(net[:64])[5] and load['layers'] == len(spec['layers']) and \
+        r['load'] = load['flags'] == 44 and load['first'] == 64 + words(net[:64])[5] and load['layers'] == len(info['layers']) and \
             sorted(p['loc'] for p in patches[:-1]) == want and patches[-1]['value'] == load['iova'] + load['size'] and patches[-1]['chunk'] == load['size']
     try: d = nf.network(spec, order=order, inter=mids)[0]; r['own'] = d == mine
     except (nf.Unsupported, struct.error): r['own'] = False
