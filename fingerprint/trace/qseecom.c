@@ -7,7 +7,7 @@ struct fd_info { struct { int32_t fd; uint32_t off; } d[4]; };
 static void dump(const char *t, const unsigned char *p, unsigned n)
 {
 	dprintf(2, "%s len %u:", t, n);
-	for (unsigned i = 0; i + 4 <= n && i < 96; i += 4) dprintf(2, " %x", *(const uint32_t *)(p + i));
+	for (unsigned i = 0; i + 4 <= n && i < 192; i += 4) dprintf(2, " %x", *(const uint32_t *)(p + i));
 	dprintf(2, "\n");
 }
 int QSEECom_start_app(struct handle **h, const char *path, const char *name, uint32_t size)
@@ -23,7 +23,12 @@ int QSEECom_send_cmd(struct handle *h, void *s, uint32_t sl, void *r, uint32_t r
 }
 int QSEECom_send_modified_cmd(struct handle *h, void *s, uint32_t sl, void *r, uint32_t rl, struct fd_info *f)
 {
-	for (int i = 0; i < 4; i++) dprintf(2, "QSEE fd %d at %u\n", f->d[i].fd, f->d[i].off);
+	for (int i = 0; i < 4; i++) {
+		if (f->d[i].fd <= 0) continue;
+		dprintf(2, "QSEE fd %d at %u\n", f->d[i].fd, f->d[i].off);
+		uint32_t *m = mmap(0, 4096, 3, 1, f->d[i].fd, 0);	/* PROT_READ | PROT_WRITE, MAP_SHARED */
+		if (m != (void *)-1) { dump(" buffer", (void *)m, 192); munmap(m, 4096); }
+	}
 	return QSEECom_send_cmd(h, s, sl, r, rl);
 }
 int QSEECom_set_bandwidth(struct handle *h, _Bool on) { return 0; }

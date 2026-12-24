@@ -31,6 +31,8 @@ int ioctl(int fd, int req, void *arg)
 	}
 	if (fd == ui && ui >= 0)
 		return 0;
+	if (req == 0x40086200)	/* DMA_BUF_IOCTL_SYNC on a pretend ion buffer */
+		return 0;
 	int r = syscall(SYS_ioctl, fd, req, arg);
 	dprintf(2, "SHIM ioctl fd %d %08x = %d\n", fd, req, r);
 	return r;
