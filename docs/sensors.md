@@ -98,10 +98,10 @@ One cost remains: a buffer that a client has exported as a dma-buf is leaked in 
 
 - **Hall through the DSP, not `gpio-keys`.** GPIO 175 belongs to the DSP, and it has no entry in the SM8250 table of GPIOs that can wake the CPUs. A `gpio-keys` node would take the pin from the DSP and still not wake the tablet. The 6.12 work saw no change on this pin either.
 - **A lid switch (`SW_LID`), not a private signal.** logind, UPower and GNOME know it, and libinput switches the cover's touchpad off while the cover is closed.
-- **No suspend when the cover closes.** logind would suspend by default, so the installer changes that and checks it. Stock does sleep. That needs opening the cover to wake the tablet, so it stays off until that has been tested. Then set both lines in `/etc/systemd/logind.conf.d/50-tb371fc-cover.conf` to `suspend`.
+- **On battery the cover suspends, with a charger it only locks** (since 2026-12-25). Stock always sleeps, but our charger driver stops charging during suspend, because nothing would supervise the battery. The power key wakes the tablet in every case.
 - **The lid counts as open whenever it is unknown.** The switch reads "open" until the first valid reading and while the DSP is away. The power key works in every case.
 - **The switch is a kernel driver.** Nothing upstream reports the hall sensor: the kernel has no client for this hub, and libssc has none for this sensor. Posted, not merged: "QRTR bus and Qualcomm Sensor Manager IIO drivers" (v2, July 2025), for the older hub with another protocol; our driver needs no DT node once that bus exists. Until then it follows `pmic-glink`: a node without address for a function behind a DSP's firmware, and the kernel's QMI helpers.
-- **`HandleLidSwitch=lock`, no own screen helper.** Read in logind 262, GNOME Shell, Mutter and gnome-settings-daemon 51, not tried: logind sends `Lock`; the shell shows the lock screen; gnome-settings-daemon then switches the screen off. On opening Mutter resets the idle time, and that switches it on. **This locks even with GNOME's automatic screen lock switched off.** With an external display connected logind does nothing, and Mutter moves everything there.
+- **With a charger: `HandleLidSwitchExternalPower=lock`, no own screen helper.** Read in logind 262, GNOME Shell, Mutter and gnome-settings-daemon 51, not tried: logind sends `Lock`; the shell shows the lock screen; gnome-settings-daemon then switches the screen off. On opening Mutter resets the idle time, and that switches it on. **This locks even with GNOME's automatic screen lock switched off.** With an external display connected logind does nothing, and Mutter moves everything there.
 - **Own tool in Rust without dependencies.** libssc has no hall sensor. The binary is static, 400 kB, sleeps until a message arrives and polls nothing.
 - **Packages from Fedora Mobility, except the `hexagonrpcd` program.** Fedora 45 builds iio-sensor-proxy without SSC and lacks the other two. Their signatures were checked. The libssc and hexagonrpc sources are the same as in Debian; iio-sensor-proxy is 3.9 plus one patch that keeps it running without sensors. The repository file is limited to the three packages.
 
@@ -109,7 +109,16 @@ One cost remains: a buffer that a client has exported as a dma-buf is leaked in 
 
 In suspend-to-idle the DSP's message arrives, because the GLINK interrupt stays on. But nothing reports a wakeup, so the tablet goes back to sleep and reads the message later. The driver of the switch reports one, for opening only. Patch 0050 makes the whole message channel a wakeup source, off by default; it should not be needed any more, and the udev rule no longer turns it on. If the cover does not wake the tablet, try that.
 
-Two things are open. Does the interrupt reach the CPUs in the deepest idle state? And does something else keep the DSP talking during suspend, and wake the tablet over and over? GNOME releases the accelerometer when the screen goes off, and the light sensor when the session goes idle or suspends.
+Measured on 2026-12-25 with image `std1`, `systemctl suspend` and an RTC alarm after 25 s as the safety net:
+
+| Who may wake | DSP sends | Result |
+|---|---|---|
+| cover driver only | nothing | slept 23 s, until the alarm. Nothing else woke it |
+| every DSP message (0050) | nothing | slept 23 s, until the alarm |
+| every DSP message (0050) | accelerometer all the time | did not fall asleep: 0.1 s |
+| every DSP message (0050) | one batch after 10 s | **woke after about 6.5 s, when the batch came** |
+
+So the interrupt reaches the CPUs in suspend, and an idle hub does not wake the tablet. [`tools/ssc-stream.py`](../tools/ssc-stream.py) makes the messages. **Not tested: the cover itself,** it needs a hand: the driver reports the wakeup from the same message.
 
 ### Rotation
 
@@ -148,7 +157,7 @@ cc -O2 -Wall -D_GNU_SOURCE -Iinclude -o hexagonrpcd hexagonrpcd/*.c libhexagonrp
 3. **Raw values:** `sudo ssccli --help` lists the sensors. Flat on the table the accelerometer shows about 9.8 on z. Then turn the tablet for the gyroscope and cover the light sensor.
 4. **Proxy:** `monitor-sensor`. Upright in landscape it must say `normal`. Turn the tablet a quarter each way and compare with the picture.
 5. **Hall, print only:** `sudo tb-sensors lid --print`. Close and open the cover with a hand on the power key, and note whether *closed* is `near` or `far`. On this tablet it is `near`. Start the recording before the cover moves: nothing else logs it.
-6. **Cover switch, with 0081 and 0082 in the kernel:** `sudo settings/sensors/install.sh cover`, then the `systemctl --user` commands that it prints. `libinput list-devices` shows one lid switch. Close: the screen goes off. Open: the lock screen. `journalctl -b -u systemd-logind` must not show a suspend.
+6. **Cover switch, with 0081 and 0082 in the kernel:** `sudo settings/sensors/install.sh cover`, then the `systemctl --user` commands that it prints. `libinput list-devices` shows one lid switch. Close: the screen goes off. Open: the lock screen. With a charger `journalctl -b -u systemd-logind` must not show a suspend.
 7. **GNOME:** automatic brightness in the power settings. Rotation after a boot without the cover.
 8. **Restart:** reboot, repeat 4 and 6.
 9. **Waking, last:** `cat /sys/devices/platform/cover-switch/power/wakeup` says `enabled`. `systemctl suspend`, leave it for a minute, and check that it stayed asleep. Close and open the cover: it must wake. If it wakes by itself, write `disabled` to that file.

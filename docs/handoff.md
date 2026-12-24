@@ -29,7 +29,7 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 ## Open, in this order
 
 1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed. With the enrolled finger `fprintd-verify` gave no match, then a match; another finger gave no match. The login by finger is switched on (`authselect`, `/etc/dconf/db/local.d/50-tb371fc-fingerprint`; the old state is in `~/tb-update/authselect-before-fp`). Unlocking the lock screen works (user, 2026-12-24). Next: count refusals, enrol through GNOME. Protocol and plan: [fingerprint.md](fingerprint.md).
-2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
+2. **Cover:** close it on battery, wait a minute, open it: it must wake ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
 5. **Not tested for lack of hardware:** USB host (no OTG adapter), DisplayPort output (no display). USB 3 links at high speed only.
@@ -84,7 +84,7 @@ The user's rule (2026-12-24): follow Linux best practice and GNOME's own behavio
 
 | Helper | Verdict |
 |---|---|
-| `tb-cover`, `tb-cover-screen` | Replaced by the driver `qcom-ssc-lid` (0080 to 0082) and `HandleLidSwitch=lock`; passes in QEMU, confirmed on the tablet by the user on 2026-12-24. Waking from suspend by the cover is not tested |
+| `tb-cover`, `tb-cover-screen` | Replaced by the driver `qcom-ssc-lid` (0080 to 0082) and logind; passes in QEMU, confirmed on the tablet by the user on 2026-12-24. Since 2026-12-25 it suspends on battery and locks with a charger. A message from the sensor DSP wakes the tablet (measured); the cover itself needs a hand to test |
 | Touch calibration matrix (udev) | Replaced by standard properties in the device tree (0078, 0079); the user finds touch exact (2026-12-24). The [new rule](../settings/touch/90-tb371fc-touch.rules) acts on older kernels only. The boot menu needs [its patch](../tools/tb-bootmenu/) in the same image |
 | `hexagonrpcd` in `/usr/local` | Becomes [a package](../userspace/hexagonrpc-tb371fc/build.sh); not installed yet |
 | `tb-rtc-offset` | The kernel can do it with an nvmem cell, but that writes to the PMIC's memory; stays until a safe cell is known |

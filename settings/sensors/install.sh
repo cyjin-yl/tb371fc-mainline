@@ -84,12 +84,13 @@ hub)
 	;;
 cover)
 	# The switch itself is the kernel's (qcom-ssc-lid). logind suspends on a closed lid unless
-	# told otherwise, so check that its setting is in force.
+	# told otherwise, so check that its setting is in force: lock while charging.
 	install -D -m 644 logind/50-tb371fc-cover.conf /etc/systemd/logind.conf.d/50-tb371fc-cover.conf
 	systemctl reload systemd-logind
-	for p in HandleLidSwitch HandleLidSwitchExternalPower; do
+	for want in HandleLidSwitch=suspend HandleLidSwitchExternalPower=lock; do
+		p=${want%=*}
 		busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
-			org.freedesktop.login1.Manager $p | grep -q '"lock"' ||
+			org.freedesktop.login1.Manager $p | grep -q "\"${want#*=}\"" ||
 			{ echo "logind still has another $p"; exit 1; }
 	done
 	# What did this before
