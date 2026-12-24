@@ -151,15 +151,15 @@ pub struct Loaded {
     fd: Arc<File>,
     network: u32,
     syncobj: u32,
-    input: Buffer,
+    inputs: Vec<Buffer>,
     output: Buffer,
     // The NPU uses these until the network is unloaded.
     _keep: Vec<Buffer>,
-    shapes: [(u32, u32, u32); 2],
-    ids: [u32; 2],
+    shapes: Vec<(u32, u32, u32)>,
+    forms: Vec<tensor::Form>,
+    output_shape: (u32, u32, u32),
+    output_id: u32,
     output_size: usize,
-    output_width: u32,
-    input_form: tensor::Form,
 }
 
 impl Device {
@@ -170,8 +170,10 @@ impl Device {
 
     pub fn load(&self, c: &Compiled) -> Result<Loaded> {
         let fd = &self.0;
-        let (h, w, d) = c.input;
-        let input = Buffer::new(fd, c.input_form.size(h, w, d))?;
+        let sizes = c.inputs.iter().zip(&c.input_forms);
+        let inputs = sizes
+            .map(|(&(h, w, d), form)| Buffer::new(fd, form.size(h, w, d)))
+            .collect::<Result<Vec<_>>>()?;
         let output = Buffer::new(fd, c.output_size)?;
         let mut keep = Vec::new();
         let mut address = |size: usize, data: &[u8]| -> Result<u32> {
@@ -201,15 +203,13 @@ impl Device {
             shift_value_in_bits: 0,
             loc_offset: p.place,
         };
-        let patches = [
-            patch(c.input_patch),
-            patch(c.output_patch),
-            sys::LoadPatch {
-                value: network.address + load_size as u32,
-                chunk_id: load_size as u32,
-                ..Default::default()
-            },
-        ];
+        let mut patches: Vec<sys::LoadPatch> = c.input_patches.iter().map(|p| patch(*p)).collect();
+        patches.push(patch(c.output_patch));
+        patches.push(sys::LoadPatch {
+            value: network.address + load_size as u32,
+            chunk_id: load_size as u32,
+            ..Default::default()
+        });
         let mut syncobj = sys::SyncobjCreate::default();
         sys::call(&**fd, &mut syncobj).map_err(err("SYNCOBJ_CREATE"))?;
         let mut l = sys::Load {
@@ -229,28 +229,33 @@ impl Device {
             fd: fd.clone(),
             network: l.network,
             syncobj: syncobj.handle,
-            input,
+            inputs,
             output,
             _keep: keep,
-            shapes: [c.input, c.output],
-            ids: [c.input_patch.tensor, c.output_patch.tensor],
+            shapes: c.inputs.clone(),
+            forms: c.input_forms.clone(),
+            output_shape: c.output,
+            output_id: c.output_patch.tensor,
             output_size: c.output_size,
-            output_width: c.output_width,
-            input_form: c.input_form,
         })
     }
 }
 
 impl Loaded {
-    /// Run once. Input and output are NHWC bytes.
-    pub fn run(&mut self, nhwc: &[u8]) -> Result<Vec<u8>> {
-        let [(h, w, d), (oh, ow, o)] = self.shapes;
-        if nhwc.len() != h as usize * w as usize * d as usize {
-            fail!("the input has {} bytes, expected {h}x{w}x{d}", nhwc.len());
+    /// Run once. Inputs and output are NHWC bytes.
+    pub fn run(&mut self, inputs: &[Vec<u8>]) -> Result<Vec<u8>> {
+        if inputs.len() != self.shapes.len() {
+            fail!("{} inputs, expected {}", inputs.len(), self.shapes.len());
         }
-        self.input.map.write(0, &self.input_form.from_nhwc(nhwc, h, w, d));
+        for (i, (nhwc, &(h, w, d))) in inputs.iter().zip(&self.shapes).enumerate() {
+            if nhwc.len() != h as usize * w as usize * d as usize {
+                fail!("the input has {} bytes, expected {h}x{w}x{d}", nhwc.len());
+            }
+            self.inputs[i].map.write(0, &self.forms[i].from_nhwc(nhwc, h, w, d));
+        }
         self.start()?;
-        Ok(tensor::to_nhwc(&self.output.map.read(self.output_size), oh, ow, self.output_width, o))
+        let (h, w, d) = self.output_shape;
+        Ok(tensor::to_nhwc(&self.output.map.read(self.output_size), h, w, d))
     }
 
     /// Fill the output buffer, to see that a run really writes it.
@@ -263,10 +268,12 @@ impl Loaded {
     /// takes too long, so the wait has no limit of its own.
     pub fn start(&mut self) -> Result<()> {
         let fd = &*self.fd;
-        let patches = [
-            sys::SubmitPatch { handle: self.input.handle, id: self.ids[0], offset: 0 },
-            sys::SubmitPatch { handle: self.output.handle, id: self.ids[1], offset: 0 },
-        ];
+        // Input i has the number 1 + i, see `Compiled::input_patches`.
+        let mut patches: Vec<sys::SubmitPatch> = (1..)
+            .zip(&self.inputs)
+            .map(|(id, b)| sys::SubmitPatch { handle: b.handle, id, offset: 0 })
+            .collect();
+        patches.push(sys::SubmitPatch { handle: self.output.handle, id: self.output_id, offset: 0 });
         let mut s = sys::Submit {
             network: self.network,
             patches: patches.as_ptr() as u64,

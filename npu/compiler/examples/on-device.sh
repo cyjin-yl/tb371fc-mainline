@@ -14,8 +14,8 @@ set -euo pipefail
 # From simple to complex, and with few results that are cut to 0 or 255:
 # max pool, 1x1, 3x3, depthwise, stride 2, depthwise with 64 channels,
 # convolution with 64 inputs, 1x1 + pool, depthwise + pool, depthwise + 1x1
-CASES="maxpool-012 kernel-001 outrange-003 dw-001 stride-001 dw-009 indepth-010
-       chain2-009 chain2-014 chain2-012"
+CASES=${CASES:-maxpool-012 kernel-001 outrange-003 dw-001 stride-001 dw-009 indepth-010
+       chain2-009 chain2-014 chain2-012}
 NODE=/dev/accel/accel0
 
 TMP=

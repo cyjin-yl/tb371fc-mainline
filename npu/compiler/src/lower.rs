@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! From the layers of a graph to those of the file. Concat has no instructions
+//! of its own: its inputs are written next to each other, see "Concat in depth"
+//! in the format description. Copies are added where a tensor must move.
+
+use std::borrow::Cow;
+
+use crate::graph::{Bias, Graph, Input, Kind, Layer, Op, Padding, Range, Shape, Weights};
+use crate::{Error, Result, fail, up};
+
+/// Where a tensor is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Input(usize),
+    /// in the buffer for tensors between layers
+    Between,
+    Output,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tensor {
+    pub size: (u32, u32, u32),
+    pub range: Range,
+    pub place: Place,
+}
+
+/// One operation of the file. The form for few channels makes two layers of it.
+#[derive(Debug, Clone)]
+pub struct Step<'a> {
+    /// The layer of the graph that needs it.
+    pub layer: usize,
+    pub shape: Shape,
+    pub weights: Option<Cow<'a, Weights>>,
+    pub from: Vec<usize>,
+    pub to: usize,
+    /// First depth group of the result in the tensor `to`.
+    pub group: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Lowered<'a> {
+    pub steps: Vec<Step<'a>>,
+    pub tensors: Vec<Tensor>,
+}
+
+impl Lowered<'_> {
+    pub fn readers(&self, tensor: usize) -> impl Iterator<Item = &Step<'_>> {
+        self.steps.iter().filter(move |s| s.from.contains(&tensor))
+    }
+
+    /// The same with one more copy at the end. The layer before it can then have extra
+    /// columns, which the output of a network cannot.
+    pub fn with_copy(mut self) -> Result<Self> {
+        let Some(last) = self.steps.last() else { fail!("there is no step") };
+        let (layer, from, to) = (last.layer, last.to, self.tensors.len());
+        self.tensors.push(self.tensors[from]);
+        self.tensors[from].place = Place::Between;
+        let shape = copy().shape(self.tensors[from].size)?;
+        self.steps.push(Step { layer, shape, weights: None, from: vec![from], to, group: 0 });
+        Ok(self)
+    }
+}
+
+fn copy() -> Layer {
+    Layer::new(Op::Copy { out: None }, (1, 1), (1, 1), Padding::Valid)
+}
+
+/// A concat: which tensors are written into the joint tensor at once.
+struct Joint {
+    range: Range,
+    /// first depth group of each input, and all groups
+    groups: Vec<u32>,
+    all: u32,
+    direct: Vec<bool>,
+    /// number of the joint tensor, once there is one
+    tensor: Option<usize>,
+    size: (u32, u32),
+}
+
+impl Joint {
+    fn new(graph: &Graph, l: &Layer, sizes: &[Input], readers: &[usize]) -> Result<Joint> {
+        let (h, w, _) = sizes[l.from[0]].size;
+        let mut range = sizes[l.from[0]].range;
+        let (mut groups, mut all) = (Vec::new(), 0);
+        for &t in &l.from {
+            let s = &sizes[t];
+            if (s.size.0, s.size.1) != (h, w) {
+                fail!("the inputs of a concat must have the same height and width");
+            }
+            range = Range { min: range.min.min(s.range.min), max: range.max.max(s.range.max) };
+            groups.push(all);
+            all += up(s.size.2, 32);
+        }
+        let direct = l.from.iter().map(|&t| {
+            let Some(from) = t.checked_sub(graph.inputs.len()) else { return false };
+            readers[t] == 1
+                && match graph.layers[from].op {
+                    Op::Conv { .. } | Op::Depthwise { .. } => true,
+                    Op::MaxPool | Op::AvgPool | Op::Copy { .. } => sizes[t].range == range,
+                    // They do not write rows.
+                    Op::Add { .. } | Op::Concat => false,
+                }
+        });
+        let direct = direct.collect();
+        Ok(Joint { range, groups, all, direct, tensor: None, size: (h, w) })
+    }
+
+    fn tensor(&mut self, tensors: &mut Vec<Tensor>) -> usize {
+        *self.tensor.get_or_insert_with(|| {
+            let (h, w) = self.size;
+            let size = (h, w, self.all * 32);
+            tensors.push(Tensor { size, range: self.range, place: Place::Between });
+            tensors.len() - 1
+        })
+    }
+}
+
+/// A 1x1 convolution that moves channels: output `i` is input `from[i]`.
+fn gather(from: &[u32], inputs: u32, range: Range) -> Layer {
+    let mut data = vec![0; inputs as usize * from.len()];
+    for (o, &c) in from.iter().enumerate() {
+        data[c as usize * from.len() + o] = 1;
+    }
+    let weights = Weights {
+        data,
+        range: Range { min: 0.0, max: 255.0 },
+        bias: Bias::Real(vec![0.0; from.len()]),
+    };
+    let op = Op::Conv { channels: from.len() as u32, weights, out: range };
+    Layer::new(op, (1, 1), (1, 1), Padding::Valid)
+}
+
+/// Sizes and ranges of all tensors: the inputs, then the results of the layers.
+fn sizes(graph: &Graph) -> Result<Vec<Input>> {
+    if graph.inputs.is_empty() || graph.layers.is_empty() {
+        fail!("the graph has {} inputs and {} layers", graph.inputs.len(), graph.layers.len());
+    }
+    let mut all = graph.inputs.clone();
+    for (i, l) in graph.layers.iter().enumerate() {
+        let one = || -> Result<Input> {
+            let count = match l.op {
+                Op::Add { .. } => 2..=2,
+                Op::Concat => 2..=usize::MAX,
+                _ => 1..=1,
+            };
+            if !count.contains(&l.from.len()) {
+                fail!("it cannot have {} inputs", l.from.len());
+            }
+            if l.from.iter().any(|&t| t >= all.len()) {
+                fail!("it reads a tensor that is made later");
+            }
+            let first = all[l.from[0]];
+            let (h, w, d) = first.size;
+            let mut size = (h, w, l.from.iter().map(|&t| all[t].size.2).sum());
+            let mut range = first.range;
+            match &l.op {
+                Op::Concat => {
+                    for &t in &l.from {
+                        range.min = range.min.min(all[t].range.min);
+                        range.max = range.max.max(all[t].range.max);
+                    }
+                    return Ok(Input { size, range });
+                }
+                Op::Add { .. } if all[l.from[1]].size != (h, w, d) => {
+                    fail!("the inputs of an add must have the same size");
+                }
+                Op::Conv { out, .. } | Op::Depthwise { out, .. } | Op::Add { out } => range = *out,
+                Op::Copy { out } => range = out.unwrap_or(range),
+                Op::MaxPool | Op::AvgPool => {}
+            }
+            let s = l.shape(first.size)?;
+            size = (s.oh, s.ow, s.o);
+            Ok(Input { size, range })
+        };
+        let tensor = one().map_err(|e| Error(format!("layer {i}: {e}")))?;
+        all.push(tensor);
+    }
+    Ok(all)
+}
+
+struct Lower<'a> {
+    out: Lowered<'a>,
+    layer: usize,
+}
+
+impl<'a> Lower<'a> {
+    fn tensor(&mut self, t: Input, last: bool) -> usize {
+        let place = if last { Place::Output } else { Place::Between };
+        self.out.tensors.push(Tensor { size: t.size, range: t.range, place });
+        self.out.tensors.len() - 1
+    }
+
+    fn step(&mut self, l: Cow<'a, Layer>, from: Vec<usize>, to: usize, group: u32) -> Result<()> {
+        let shape = l.shape(self.out.tensors[from[0]].size)?;
+        let weights = match l {
+            Cow::Borrowed(l) => l.op.weights().map(Cow::Borrowed),
+            Cow::Owned(l) => match l.op {
+                Op::Conv { weights, .. } => Some(Cow::Owned(weights)),
+                _ => None,
+            },
+        };
+        self.out.steps.push(Step { layer: self.layer, shape, weights, from, to, group });
+        Ok(())
+    }
+
+    fn copy(&mut self, from: usize, to: usize, group: u32) -> Result<()> {
+        self.step(Cow::Owned(copy()), vec![from], to, group)
+    }
+}
+
+pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
+    let sizes = sizes(graph)?;
+    let first = graph.inputs.len();
+    let mut readers = vec![0; sizes.len()];
+    for t in graph.layers.iter().flat_map(|l| &l.from) {
+        readers[*t] += 1;
+    }
+    if let Some(t) = readers[..sizes.len() - 1].iter().position(|&n| n == 0) {
+        match t.checked_sub(first) {
+            Some(i) => fail!("layer {i}: nobody reads the result"),
+            None => fail!("nobody reads input {t}"),
+        }
+    }
+    let mut joints: Vec<Option<Joint>> = Vec::new();
+    // For each tensor: the concat that it is written into, and its place in the list there.
+    let mut into = vec![None; sizes.len()];
+    for (i, l) in graph.layers.iter().enumerate() {
+        joints.push(None);
+        if l.op == Op::Concat {
+            let j = Joint::new(graph, l, &sizes, &readers)
+                .map_err(|e| Error(format!("layer {i}: {e}")))?;
+            for (k, &t) in l.from.iter().enumerate().filter(|(k, _)| j.direct[*k]) {
+                into[t] = Some((i, k));
+            }
+            joints[i] = Some(j);
+        }
+    }
+
+    let tensors: Vec<Tensor> = graph
+        .inputs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| Tensor { size: t.size, range: t.range, place: Place::Input(i) })
+        .collect();
+    // The tensor of the file for each one of the graph.
+    let mut now: Vec<usize> = (0..first).collect();
+    let mut w = Lower { out: Lowered { steps: vec![], tensors }, layer: 0 };
+    for (i, l) in graph.layers.iter().enumerate() {
+        let last = i + 1 == graph.layers.len();
+        w.layer = i;
+        let mut one = || -> Result<usize> {
+            if let Some(j) = &mut joints[i] {
+                let joint = j.tensor(&mut w.out.tensors);
+                for (k, &t) in l.from.iter().enumerate() {
+                    if !j.direct[k] {
+                        w.copy(now[t], joint, j.groups[k])?;
+                    }
+                }
+                let depths = l.from.iter().map(|&t| sizes[t].size.2);
+                // Channels that do not fill a group leave a gap in front of the next input.
+                if depths.clone().rev().skip(1).any(|d| d % 32 != 0) {
+                    let from: Vec<u32> = depths
+                        .zip(&j.groups)
+                        .flat_map(|(d, g)| (0..d).map(move |c| g * 32 + c))
+                        .collect();
+                    let to = w.tensor(sizes[first + i], last);
+                    let close = gather(&from, j.all * 32, j.range);
+                    w.step(Cow::Owned(close), vec![joint], to, 0)?;
+                    return Ok(to);
+                }
+                w.out.tensors[joint].size.2 = sizes[first + i].size.2;
+                if !last {
+                    return Ok(joint);
+                }
+                let to = w.tensor(sizes[first + i], true);
+                w.copy(joint, to, 0)?;
+                return Ok(to);
+            }
+            let mut from: Vec<usize> = l.from.iter().map(|&t| now[t]).collect();
+            if matches!(l.op, Op::Add { .. }) {
+                // Both must be in the buffer for tensors between layers.
+                for (t, &g) in from.iter_mut().zip(&l.from) {
+                    if matches!(w.out.tensors[*t].place, Place::Input(_)) {
+                        let to = w.tensor(sizes[g], false);
+                        w.copy(*t, to, 0)?;
+                        *t = to;
+                    }
+                }
+                if from[0] == from[1] {
+                    fail!("an add of a tensor with itself is not supported");
+                }
+            }
+            let (to, group) = match into[first + i] {
+                None => (w.tensor(sizes[first + i], last), 0),
+                Some((c, k)) => {
+                    let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
+                    (j.tensor(&mut w.out.tensors), j.groups[k])
+                }
+            };
+            w.step(Cow::Borrowed(l), from, to, group)?;
+            Ok(to)
+        };
+        now.push(one().map_err(|e| Error(format!("layer {i}: {e}")))?);
+    }
+    debug_assert!(w.out.steps.iter().all(|s| s.shape.kind != Kind::Add || s.from.len() == 2));
+    Ok(w.out)
+}

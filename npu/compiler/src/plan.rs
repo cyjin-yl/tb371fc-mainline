@@ -2,11 +2,11 @@
 //! The free decisions of the compiler, their limits and a simple choice.
 //!
 //! The limits are those of the format description: the sizes of the local
-//! memories (table "Limits"), and the largest window widths and numbers of parts
-//! in samples. They are not known to be the limits of the hardware.
+//! memories (table "Limits"), and the largest kernels, window widths and numbers of
+//! parts in samples: those of the description, or of samples that compare.rs found equal. They are not known to be the limits of the hardware.
 
 use crate::few::{self, Few};
-use crate::graph::{Op, Shape};
+use crate::graph::{Kind, Shape};
 use crate::{Result, fail, up};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,8 +17,20 @@ pub enum Schedule {
     D,
     /// Two layers for a first convolution with few input channels.
     Few,
-    /// Depthwise convolution and max pooling have only one.
+    /// Add works on a list of slots.
+    Add,
+    /// The other operations have only one.
     Single,
+}
+
+/// The choices that only an add has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Add {
+    /// slots of one part, and slots at once
+    pub a: u32,
+    pub e: u32,
+    /// factors of the two inputs, in the ratio of their scales
+    pub weights: [u32; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,12 +52,13 @@ pub struct LayerPlan {
     pub nw: u32,
     pub nout: u32,
     /// one more output column than needed; only with one part in x and not for
-    /// the last layer
+    /// the output of the network
     pub wide: bool,
     /// one part, stride above kernel: round the input rows up to the stride
     pub round: bool,
     /// only for the form for few channels
     pub few: Option<Few>,
+    pub add: Option<Add>,
 }
 
 /// Sizes that follow from the shape and the plan.
@@ -70,7 +83,25 @@ pub struct Geometry {
     pub e: u32,
 }
 
-pub fn geometry(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
+impl Geometry {
+    /// For layers that do not cut the image into parts.
+    pub(crate) fn whole(columns: u32, rows: u32) -> Geometry {
+        Geometry {
+            ow: columns,
+            ox: columns,
+            ny: 1,
+            my: 1,
+            rows,
+            written: rows,
+            window: columns,
+            bottom: 0,
+            right: 0,
+            e: 1,
+        }
+    }
+}
+
+pub fn geometry(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
     if p.yt == 0 || p.yt > s.oh {
         fail!("{} output rows in one part, the output has {}", p.yt, s.oh);
     }
@@ -93,7 +124,7 @@ pub fn geometry(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
     let mut e = 1;
     let my;
     let read;
-    if matches!(op, Op::Conv { .. }) {
+    if s.kind == Kind::Conv {
         my = ny;
         read = (ny * p.yt - 1) * s.sh + s.kh;
     } else {
@@ -103,8 +134,9 @@ pub fn geometry(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
         my = up(full, rows);
         ny = ny.max(((my * rows - s.kh) / s.sh + 1) / p.yt);
         read = my * rows;
-        let two = ow.is_multiple_of(2) && s.sw == 1 && rows * window * 2 <= 1024;
-        if two && matches!(op, Op::Depthwise { .. }) {
+        // 16 bit values take the room of the second column anyway.
+        let two = ow.is_multiple_of(2) && s.sw == 1 && (s.bytes == 2 || rows * window * 2 <= 1024);
+        if two && s.kind == Kind::Depthwise {
             e = 2;
         }
     }
@@ -114,7 +146,7 @@ pub fn geometry(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
     }
     // Rows from the first part to the second one, without the padding at the top.
     if my > 1 {
-        let step = if matches!(op, Op::Conv { .. }) { p.yt * s.sh } else { rows };
+        let step = if s.kind == Kind::Conv { p.yt * s.sh } else { rows };
         if s.top > step || s.top >= rows {
             fail!("too much padding at the top for parts of {} rows", p.yt);
         }
@@ -141,19 +173,25 @@ fn buffers(what: &str, n: u32, most: u32, fit: u32) -> Result<()> {
 }
 
 /// Refuse a plan that is not covered by the format description.
-pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
-    within("the width of the input", s.w, 224)?;
+pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
     if p.schedule == Schedule::Few {
-        return few::check(s, op, p);
+        return few::check(s, p);
     }
-    if p.few.is_some() {
-        fail!("this schedule is not the form for few channels");
+    if p.few.is_some() || p.add.is_some() != (s.kind == Kind::Add) {
+        fail!("the plan is for another operation");
     }
-    let z = geometry(s, op, p)?;
+    if let Some(a) = &p.add {
+        return check_add(s, p, a);
+    }
+    within("the width of the input", s.w, 224)?;
+    let z = geometry(s, p)?;
     let (d, o, k) = (s.groups_in(), s.groups_out(), s.k());
     let (n, input) = (z.ow * p.yt, z.rows * z.window);
-    match op {
-        Op::Conv { .. } => {
+    if s.bytes == 2 && !matches!(s.kind, Kind::Depthwise | Kind::Max) {
+        fail!("this operation cannot read 16 bit values");
+    }
+    match s.kind {
+        Kind::Conv => {
             let dn = d / p.g.max(1);
             if !(p.g == 1 || p.g == 2 && d % 2 == 0) {
                 fail!("g = {} with {d} depth groups", p.g);
@@ -174,26 +212,27 @@ pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
             // has to fit beside or instead of the other half of the weights.
             let kept = 5 * n * t + 4 * o;
             let (inputs, chunk, slots, (sums, most), most_w, most_nx) = match p.schedule {
-                Schedule::A => (input * d, ws, 2048, (kept, 1024), 179, 107),
-                Schedule::C => (input * d, ws, 2048, (n * t + o, 1024), 217, 22),
+                Schedule::A => (input * d, ws, 2048, (kept, 1024), 179, 151),
+                Schedule::C => (input * d, ws, 2048, (n * t + o, 1024), 223, 53),
                 Schedule::B => {
                     if p.q == 0 || p.r == 0 || !dn.is_multiple_of(p.q) || !s.kh.is_multiple_of(p.r) {
                         fail!("q = {} and r = {} do not divide {dn} and {}", p.q, p.r, s.kh);
                     }
                     let chunk = 32 * p.g * t * s.kw * p.r * p.q;
-                    (input * p.g * p.q, chunk, 1024, (kept, 2048), 203, 103)
+                    (input * p.g * p.q, chunk, 1024, (kept, 2048), 204, 191)
                 }
                 Schedule::D => {
                     if n * t < 64 {
                         fail!("schedule D needs parts of 64 points or more");
                     }
-                    (input * d, ws, 1024, (n * t + o, 2048), 161, 4)
+                    (input * d, ws, 1024, (n * t + o, 2048), 220, 47)
                 }
                 _ => fail!("a convolution needs schedule A, B, C or D"),
             };
             if p.schedule != Schedule::B && (p.q, p.r) != (1, 1) {
                 fail!("q and r are only for schedule B");
             }
+            within("the kernel", k, if p.schedule == Schedule::B { 315 } else { 49 })?;
             within("the window width", z.window, most_w)?;
             within("the number of parts in x", p.nx, most_nx)?;
             within("the input of one part (slots)", inputs, 1024)?;
@@ -203,7 +242,7 @@ pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
             buffers("weight", p.nw, 8, slots / chunk)?;
             let fit = match p.schedule {
                 Schedule::C => 1024 / (n * t + o),
-                Schedule::D => ((2048 - o) / (n * t)).min(2),
+                Schedule::D => (2048 / (n * t + o)).min(2),
                 _ => 1,
             };
             buffers("output", p.nout, 4, fit)?;
@@ -215,30 +254,78 @@ pub fn check(s: &Shape, op: &Op, p: &LayerPlan) -> Result<Geometry> {
             if p.round && !(z.ny == 1 && s.kh < s.sh && z.rows < s.h) {
                 fail!("rounded input rows need one part and a stride above the kernel");
             }
-            let depthwise = matches!(op, Op::Depthwise { .. });
-            let (inputs, room, most_w, most_nx) =
-                if depthwise { (input * z.e, 495, 201, 197) } else { (input, 504, 225, 89) };
+            let depthwise = s.kind == Kind::Depthwise;
+            let (room, most_w, most_nx) = if depthwise { (495, 217, 197) } else { (504, 226, 107) };
+            within("the kernel", k, match s.kind {
+                Kind::Average => 168,
+                Kind::Depthwise => 49,
+                _ => 64,
+            })?;
             within("the number of depth groups", d, 8)?;
             within("the window width", z.window, most_w)?;
             within("the number of parts in x", p.nx, most_nx)?;
+            let inputs = input * if s.bytes == 2 { 2 } else { z.e };
             within("the input of one part (slots)", inputs, 1024)?;
             within("the output of one part (slots)", n, room)?;
-            buffers("input", p.nin, 16, 2048 / inputs)?;
+            let ring = if s.kind == Kind::AveragePadded { 1024 } else { 2048 };
+            buffers("input", p.nin, 16, ring / inputs)?;
+            buffers("output", p.nout, 16, 1024 / n)?;
             if depthwise {
-                buffers("weight", p.nw, 8, 2048 / (k * z.e))?;
-                buffers("output", p.nout, 16, 1024 / n)?;
-                if (d * z.ny * p.nx) % p.nout != 0 {
+                buffers("weight", p.nw, 8, 1024 / (k * z.e.max(s.bytes)))?;
+                if !(d * z.ny * p.nx).is_multiple_of(p.nout) {
                     fail!("{} output buffers for {} parts", p.nout, d * z.ny * p.nx);
                 }
-            } else {
-                buffers("output", p.nout, 16, 1024 / n)?;
-                if p.nw != 1 {
-                    fail!("pooling has no weights");
-                }
+            } else if p.nw != 1 {
+                fail!("pooling has no buffers for weights");
+            }
+            if s.kind == Kind::AveragePadded {
+                // Two buffers in the memory of 2048 slots that the other operations use for weights.
+                within("the table of weights of one part (slots)", up(n * k, 32), 1024)?;
             }
         }
     }
     Ok(z)
+}
+
+fn check_add(s: &Shape, p: &LayerPlan, add: &Add) -> Result<Geometry> {
+    let one = LayerPlan { nin: 1, nout: 1, ..*p };
+    if one != (LayerPlan { schedule: Schedule::Add, add: Some(*add), ..ONE }) {
+        fail!("an add has no such choice");
+    }
+    let &Add { a, e, weights } = add;
+    if !matches!(e, 2 | 4 | 8 | 16) || a == 0 || !a.is_multiple_of(e) {
+        fail!("parts of {a} slots, {e} at once");
+    }
+    if s.bytes != 1 {
+        fail!("this operation cannot read 16 bit values");
+    }
+    within("one part (slots)", a, 256)?;
+    buffers("input", p.nin, 8, 512 / a)?;
+    buffers("output", p.nout, 8, 1008 / a)?;
+    if weights.iter().any(|&w| w == 0 || w > 32767) {
+        fail!("the factors {weights:?} do not fit: the ranges of the inputs differ too much");
+    }
+    Ok(Geometry::whole(s.stride, s.h))
+}
+
+/// Slots that an add writes, and reads of each input. Can be more than the tensor has.
+pub(crate) fn add_slots(s: &Shape, a: &Add) -> u32 {
+    (s.h * s.groups_in() * s.stride).next_multiple_of(a.a)
+}
+
+/// The largest parts, and factors for inputs with these scales.
+pub fn choose_add(s: &Shape, scales: [f32; 2]) -> Result<LayerPlan> {
+    let n = s.h * s.groups_in() * s.stride;
+    // Few parts, then little room after the tensor.
+    let parts = (1..=128).map(|half| 2 * half);
+    let a = parts.min_by_key(|&a| (up(n, a), a)).unwrap_or(2);
+    let largest = f64::from(scales[0].max(scales[1]));
+    let weights = scales.map(|x| crate::quant::rnd(8192.0 * f64::from(x) / largest) as u32);
+    let add = Some(Add { a, e: 2, weights });
+    let (nin, nout) = ((512 / a).min(8), (1008 / a).min(8));
+    let p = LayerPlan { schedule: Schedule::Add, nin, nout, add, ..ONE };
+    check(s, &p)?;
+    Ok(p)
 }
 
 fn divisors(n: u32) -> impl Iterator<Item = u32> {
@@ -259,25 +346,27 @@ pub(crate) const ONE: LayerPlan = LayerPlan {
     wide: false,
     round: false,
     few: None,
+    add: None,
 };
 
-/// Call `f` for every allowed plan of a layer with one buffer of each kind.
-fn shapes(s: &Shape, op: &Op, last: bool, f: &mut dyn FnMut(LayerPlan, Geometry)) {
+/// Call `f` for every allowed plan of a layer with one buffer of each kind. With
+/// `exact` the result has no extra columns.
+fn shapes(s: &Shape, exact: bool, f: &mut dyn FnMut(LayerPlan, Geometry)) {
     let (d, o) = (s.groups_in(), s.groups_out());
     let mut one = |p: LayerPlan| {
-        if let Ok(z) = check(s, op, &p) {
+        if let Ok(z) = check(s, &p) {
             f(p, z);
         }
     };
     for yt in 1..=s.oh {
         // Two values that give the same number of parts differ only in rows
         // nobody needs, but the stock compiler can choose any of them.
-        for (nx, wide) in (1..=s.ow).map(|nx| (nx, false)).chain((!last).then_some((1, true))) {
+        for (nx, wide) in (1..=s.ow).map(|nx| (nx, false)).chain([(1, true)]) {
             let p = LayerPlan { yt, nx, wide, ..ONE };
-            if geometry(s, op, &p).is_err() {
+            if geometry(s, &p).map_or(true, |z| exact && z.ox > s.ow) {
                 continue;
             }
-            if !matches!(op, Op::Conv { .. }) {
+            if s.kind != Kind::Conv {
                 one(p);
                 one(LayerPlan { round: true, ..p });
                 continue;
@@ -300,9 +389,9 @@ fn shapes(s: &Shape, op: &Op, last: bool, f: &mut dyn FnMut(LayerPlan, Geometry)
 }
 
 /// The largest numbers of buffers for input, weights and output.
-fn most_buffers(s: &Shape, op: &Op, p: &LayerPlan) -> (u32, u32, u32) {
+fn most_buffers(s: &Shape, p: &LayerPlan) -> (u32, u32, u32) {
     let most = |set: &dyn Fn(u32) -> LayerPlan| {
-        (1..=16).rev().find(|&n| check(s, op, &set(n)).is_ok()).unwrap_or(1)
+        (1..=16).rev().find(|&n| check(s, &set(n)).is_ok()).unwrap_or(1)
     };
     (
         most(&|nin| LayerPlan { nin, ..*p }),
@@ -311,16 +400,16 @@ fn most_buffers(s: &Shape, op: &Op, p: &LayerPlan) -> (u32, u32, u32) {
     )
 }
 
-/// Every plan that [`check`] accepts, without the form for few channels. For tests: there can be many.
-pub fn all(s: &Shape, op: &Op, last: bool) -> Vec<LayerPlan> {
+/// Every plan that [`check`] accepts, without the form for few channels and add. For tests: there can be many.
+pub fn all(s: &Shape, exact: bool) -> Vec<LayerPlan> {
     let mut v = Vec::new();
-    shapes(s, op, last, &mut |p, _| {
-        let (a, b, c) = most_buffers(s, op, &p);
+    shapes(s, exact, &mut |p, _| {
+        let (a, b, c) = most_buffers(s, &p);
         for nin in 1..=a {
             for nw in 1..=b {
                 for nout in 1..=c {
                     let p = LayerPlan { nin, nw, nout, ..p };
-                    if check(s, op, &p).is_ok() {
+                    if check(s, &p).is_ok() {
                         v.push(p);
                     }
                 }
@@ -331,12 +420,13 @@ pub fn all(s: &Shape, op: &Op, last: bool) -> Vec<LayerPlan> {
 }
 
 /// The plan with the fewest parts; then the one that can load ahead. Parts in x
-/// are taken if they save much input that is loaded twice.
-pub fn choose(s: &Shape, op: &Op) -> Result<LayerPlan> {
-    let conv = matches!(op, Op::Conv { .. });
+/// are taken if they save much input that is loaded twice. With `exact` the result
+/// has no extra columns. Not for add.
+pub fn choose(s: &Shape, exact: bool) -> Result<LayerPlan> {
+    let conv = s.kind == Kind::Conv;
     // The best plan with one part in x, and with more: (work, cost, plan).
     let mut best: [Option<(u64, u64, LayerPlan)>; 2] = [None; 2];
-    shapes(s, op, true, &mut |p, z| {
+    shapes(s, exact, &mut |p, z| {
         let parts = u64::from(p.nt * p.nx * z.ny.max(z.my));
         let loaded = u64::from(p.nt * p.nx * z.my) * u64::from(z.rows * z.window);
         let work = 1000 * parts + 8 * loaded;
@@ -346,16 +436,16 @@ pub fn choose(s: &Shape, op: &Op) -> Result<LayerPlan> {
         if best.is_some_and(|(_, c, _)| least >= c) {
             return;
         }
-        let (nin, nw, nout) = most_buffers(s, op, &p);
+        let (nin, nw, nout) = most_buffers(s, &p);
         // Most samples have no more than 8 output buffers for depthwise.
-        let most = if matches!(op, Op::Depthwise { .. }) { nout.min(8) } else { nout };
+        let most = if s.kind == Kind::Depthwise { nout.min(8) } else { nout };
         let p = LayerPlan { nin, nw, ..p };
-        let fits = |nout: &u32| check(s, op, &LayerPlan { nout: *nout, ..p }).is_ok();
+        let fits = |nout: &u32| check(s, &LayerPlan { nout: *nout, ..p }).is_ok();
         let Some(nout) = (1..=most).rev().find(fits) else { return };
         let p = LayerPlan { nout, ..p };
         let u = |b: bool| u64::from(b);
         let slow = 300 * u(p.schedule == Schedule::B)
-            + 200 * (u(nin < 2) + u(nw < 2 && !matches!(op, Op::MaxPool)))
+            + 200 * (u(nin < 2) + u(nw < 2 && (conv || s.kind == Kind::Depthwise)))
             + 100 * u((p.g == 2) != (s.groups_in() == 2 && conv));
         // Same number of parts: take equal ones, not a small last one.
         let rest = u64::from(z.written - s.oh.min(z.written) + (z.ox - s.ow)) + u(p.round);
@@ -379,7 +469,7 @@ pub fn choose(s: &Shape, op: &Op) -> Result<LayerPlan> {
                 nt: if conv { s.groups_out() } else { 1 },
                 ..ONE
             };
-            check(s, op, &p)?;
+            check(s, &p)?;
             fail!("no plan inside the known limits")
         }
     }

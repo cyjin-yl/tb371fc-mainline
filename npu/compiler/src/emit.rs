@@ -2,24 +2,33 @@
 //! Code, transfer blocks and commands of one layer.
 
 use crate::few;
-use crate::graph::{Op, Shape};
-use crate::plan::{Geometry, LayerPlan, Schedule};
-use crate::quant::Output;
+use crate::graph::{Kind, Shape, Weights};
+use crate::plan::{Geometry, LayerPlan, Schedule, add_slots};
+use crate::quant::{Output, Quant};
 use crate::{Result, fail};
 
+/// The factors of the output stage of one layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Factors {
+    /// quantisation of the (first) input
+    pub input: Quant,
+    pub out: Output,
+    /// Form for few channels: `out` makes 16 bits, this makes 8 bits from them.
+    pub second: Option<Output>,
+    /// Average pooling with padding: one weight for each output place.
+    pub means: Vec<u8>,
+}
+
 /// Everything the emitter needs to know about a layer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Job<'a> {
     pub shape: Shape,
-    pub op: &'a Op,
+    pub weights: Option<&'a Weights>,
     pub plan: LayerPlan,
     pub geo: Geometry,
-    /// Factors of the output stage; for pooling only `zi` is used.
-    pub out: Output,
-    /// Width of the input in memory; larger than `shape.w` after an extra column.
-    pub stride: u32,
-    /// Factors of the two steps of the form for few channels.
-    pub steps: Option<(Output, Output)>,
+    pub f: Factors,
+    /// Depth groups of the tensor that the output is a part of.
+    pub groups: u32,
 }
 
 /// One layer of the file. The form for few channels has two for one operation.
@@ -162,19 +171,16 @@ pub fn pieces(j: &Job) -> Result<Vec<Piece>> {
     if j.plan.schedule == Schedule::Few {
         return few::pieces(j);
     }
-    let code = match j.op {
-        Op::Conv { .. } => conv(j),
-        Op::Depthwise { .. } => depthwise(j),
-        Op::MaxPool => pool(j),
-    }?;
-    let commands = match j.op {
-        Op::Conv { .. } if matches!(j.plan.schedule, Schedule::B | Schedule::D) => HALF,
-        Op::Conv { .. } => WHOLE,
-        Op::Depthwise { .. } => DEPTHWISE,
-        Op::MaxPool => POOL,
+    let half = matches!(j.plan.schedule, Schedule::B | Schedule::D);
+    let (code, commands) = match j.shape.kind {
+        Kind::Conv => (conv(j), if half { HALF } else { WHOLE }),
+        Kind::Depthwise => (depthwise(j), DEPTHWISE),
+        Kind::Max | Kind::Average => (pool(j), if j.shape.kind == Kind::Max { POOL } else { AVERAGE }),
+        Kind::AveragePadded => (average_padded(j), AVERAGE_PADDED),
+        Kind::Add => return Ok(vec![add(j)?]),
     };
-    let written = crate::tensor::size(j.geo.written, j.geo.ox, j.shape.o);
-    Ok(vec![Piece { code, blocks: blocks(j)?, commands, written, room: written }])
+    let written = crate::tensor::size(j.geo.written, j.geo.ox, j.groups * 32);
+    Ok(vec![Piece { code: code?, blocks: blocks(j)?, commands, written, room: written }])
 }
 
 fn conv(j: &Job) -> Result<Vec<u32>> {
@@ -197,6 +203,13 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
     // B and D keep the weights in one half of their memory, C and D have no sums.
     let b = matches!(schedule, Schedule::B | Schedule::D);
     let single = matches!(schedule, Schedule::C | Schedule::D);
+    // How often the sums are added up. A count has 16 bits: if it is too large, some
+    // of the parts are counted one level further out.
+    let (mut sums, mut outer, mut parts) = ((k * dn - 1) * nt * ny * nx, 1, nt * ny * nx);
+    while sums > 65535 && parts > 1 {
+        let f = (2..).find(|f| parts.is_multiple_of(*f)).unwrap_or(parts);
+        (sums, outer, parts) = (sums / f, outer * f, parts / f);
+    }
     // Top bit of ctl for units 2 and 3.
     let top = if b { 1 << 31 } else { 0 };
 
@@ -319,7 +332,7 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
         });
     } else {
         let sums = |e| Loop {
-            n: [ow, yt, t, (k * dn - 1) * nt * ny * nx],
+            n: [ow, yt, t, sums],
             e,
             tag: o,
             tot: last,
@@ -329,7 +342,7 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
             ..Default::default()
         };
         let e = if b { 2 } else { 10 };
-        let one = || Loop { n: [1; 4], e, tag: o, ctl: top, ..Default::default() };
+        let one = || Loop { n: [outer, 1, 1, 1], e, tag: o, ctl: top, ..Default::default() };
         c.level(2, 1, one());
         c.level(2, 2, sums(9));
         c.level(3, 0, one());
@@ -364,18 +377,18 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
     c.op(0x8000_0069, 0x7fff_ff82, mm | 0x4_58fd, 0x2704_0018);
     if single {
         c.op(0x5505_0021, 0xaafa_ffc0, 0x10_90bf, 0x2800_0000);
-        c.shift(j.out.e1, j.out.e2, 0x2820_0000);
+        c.shift(j.f.out.e1, j.f.out.e2, 0x2820_0000);
         c.op(0x0154_1400, 0xfeab_ebff, 0x4012, 0x2900_0000);
         c.op(0x5505_0069, 0xaafa_ffc0, 0xbf, 0x2a00_0000);
     } else {
         c.op(0x5505_0061, 0xaafa_ffc0, 0x10_11bf, 0x2800_0000);
         c.op(0x0800_0000, 0x0001_0000, 0, 0x2820_0000);
         c.op(0x5505_0029, 0xaafa_ffc0, 0x14_90bf, 0x2804_0000);
-        c.shift(j.out.e1, j.out.e2, 0x2824_0000);
+        c.shift(j.f.out.e1, j.f.out.e2, 0x2824_0000);
         c.op(0x0154_1401, 0xfeab_ebff, if few { 0x4012 } else { 0x12 }, 0x2900_0000);
         c.op(0x0154_1400, 0xfeab_ebff, 0x5036, 0x2904_0000);
     }
-    c.quant(&j.out, if schedule == Schedule::B { 0x1311 } else { 0x111 });
+    c.quant(&j.f.out, if schedule == Schedule::B { 0x1311 } else { 0x111 });
     c.op(u32::MAX, 0, 0, 0x2b08_0000);
     c.finish()
 }
@@ -396,7 +409,10 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
     let (d, k, e) = (s.groups_in(), s.k(), z.e);
     let (yt, w) = (p.yt, z.window);
     let x = z.ow / e;
-    let points = z.my * z.rows * w * e;
+    let wide = s.bytes == 2;
+    // Slots from column to column: of the input, and with two columns at once of the weights too.
+    let b = if wide { 2 } else { e };
+    let points = z.my * z.rows * w * b;
     let (y2, nx) = (z.ny * yt, p.nx);
     let (rows, c2) = again(j, x);
 
@@ -405,7 +421,7 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
         n: [y2, nx, d, 1],
         e: 2,
         ctl: 0x8004_0000,
-        s0: s.sh * w * e,
+        s0: s.sh * w * b,
         p: [hl(points * nx % 2048, points % 2048), 0, 0],
         ..Default::default()
     });
@@ -414,15 +430,15 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
         e: 9,
         tot: x * k * rows - 1,
         ctl: 0xc080_0000 | (p.nin - 1) << 24,
-        s0: e,
-        p: [hl(e, w * e), (s.sw * e * e) << 4, X80],
+        s0: b,
+        p: [hl(b, w * b), (s.sw * e * b) << 4, X80],
         again: c2,
         ..Default::default()
     });
     c.level(1, 0, Loop {
         n: [y2, nx, d, 1],
         e: 2,
-        p: [(k * e) << 20, 0, 0],
+        p: [(k * b) << 20, 0, 0],
         ..Default::default()
     });
     c.level(1, 1, Loop {
@@ -430,8 +446,8 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
         e: 9,
         tot: x * y2 * k * nx - 1,
         ctl: 0x4040_0000 | (p.nw - 1) << 24,
-        s0: e,
-        p: [hl(e, s.kw * e), 0, X80],
+        s0: b,
+        p: [hl(b, s.kw * b), 0, X80],
         ..Default::default()
     });
     c.level(2, 0, Loop {
@@ -461,104 +477,343 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
     });
     let two = e == 2;
     let either = |a, b| if two { a } else { b };
-    c.op(0x7a1, 0xffff_ff80, either(0x10_a4ff, 0x10_64ff), 0x2400_0000);
-    c.op(0x7a1, 0xffff_ff80, either(0x10_d4ff, 0x10_64ff), 0x2500_0000);
+    // One column at once, of 16 or of 8 bit values.
+    let one = |a, b| if wide { a } else { b };
+    c.op(0x7a1, 0xffff_ff80, either(0x10_a4ff, one(0x10_54ff, 0x10_64ff)), 0x2400_0000);
+    c.op(0x7a1, 0xffff_ff80, either(0x10_d4ff, one(0x10_54ff, 0x10_64ff)), 0x2500_0000);
     c.op(0x2_8021, 0xfffd_7f80, either(0xe0ff, 0xa0ff), 0x2600_0000);
-    c.op(0x2_8021, 0xfffd_7f80, either(0x146_18ff, 0xd46_18ff), 0x2700_0008);
-    c.op(0x2_8061, 0xfffd_7f80, either(0xc6_10ff, 0xcc6_10ff), 0x2704_0008);
+    c.op(0x2_8021, 0xfffd_7f80, either(0x146_18ff, one(0x946_18ff, 0xd46_18ff)), 0x2700_0008);
+    c.op(0x2_8061, 0xfffd_7f80, either(0xc6_10ff, one(0x8c6_10ff, 0xcc6_10ff)), 0x2704_0008);
     c.op(0x5_0021, 0xfffa_ff80, either(0x30_80ff, 0x10_80ff), 0x2800_0000);
-    c.shift(j.out.e1 + either(0, 5), j.out.e2, 0x2820_0000);
+    c.shift(j.f.out.e1 + either(0, one(4, 5)), j.f.out.e2, 0x2820_0000);
     c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
     c.op(0x5_0061, 0xfffa_ff80, 0xff, 0x2a00_0000);
-    c.quant(&j.out, 0x1111);
+    c.quant(&j.f.out, 0x1111);
     c.op(either(0xf, u32::MAX), 0, 0, 0x2b08_0000);
     c.finish()
 }
 
+/// Max pooling and average pooling without padding.
 fn pool(j: &Job) -> Result<Vec<u32>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
     let (d, k, ow, w, yt) = (s.groups_in(), s.k(), z.ow, z.window, p.yt);
-    let points = z.my * z.rows * w;
+    let b = s.bytes;
+    let wide = b == 2;
+    let points = z.my * z.rows * w * b;
     let (y2, nx) = (z.ny * yt, p.nx);
-    let step = (ow * y2) % 1024;
-    let (rows, c2) = again(j, ow);
+    let (rows, c2) = again(j, ow * b);
 
     let mut c = Code::new();
     c.level(0, 0, Loop {
         n: [y2, nx, d, 1],
         e: 2,
         ctl: 0x8004_0000,
-        s0: s.sh * w,
+        s0: s.sh * w * b,
         p: [hl(points * nx % 2048, points % 2048), 0, 0],
         ..Default::default()
     });
     c.level(0, 1, Loop {
-        n: [s.kw, s.kh, 1, ow],
+        n: [s.kw, s.kh, b, ow],
+        e: 9,
+        tot: ow * b * k * rows - 1,
+        ctl: 0xc080_0000 | (p.nin - 1) << 24,
+        s0: b,
+        p: [hl(1, w * b), (s.sw * b) << 4, X80],
+        again: c2,
+        ..Default::default()
+    });
+    if s.kind == Kind::Average {
+        // The total stands in the second place only.
+        let c2 = k * d * nx * ow * y2 - 1;
+        c.level(1, 0, Loop { n: [k, d * nx * ow, y2, 1], p: [0, 0, X80], ..Default::default() });
+        let at = c.words.len() - 8;
+        c.words[at..at + 4].copy_from_slice(&[0, c2 << 18, 0x4740_0000 | c2 >> 14, 0x2120_0000]);
+    }
+    c.level(3, 0, Loop { n: [d, 1, 1, 1], e: 2, s0: ow * y2 * nx % 1024, s1: 1, ..Default::default() });
+    c.level(3, 1, Loop {
+        n: [b, ow, y2, nx],
+        e: 25,
+        tot: b * ow * yt - 1,
+        ctl: 0x4010_0000 | (p.nout - 1) << 24,
+        s0: if wide { 0 } else { 1 },
+        s1: if wide { 33 } else { 1 },
+        p: [hl(ow, 1), (ow * y2 % 1024) << 4, X80],
+        ..Default::default()
+    });
+    if s.kind == Kind::Average {
+        c.op(0x7a1, 0xffff_ff80, 0x10_64ff, 0x2400_0000);
+        c.op(0x7a1, 0xffff_ff80, 0x10_10ff, 0x2500_0000);
+        c.op(0x2_8021, 0xfffd_7f80, 0xc46_10ff, 0x2700_0008);
+        c.op(0x2_8061, 0xfffd_7f80, 0xcc6_10ff, 0x2704_0008);
+        c.op(0x5_0021, 0xfffa_ff80, 0x10_80ff, 0x2800_0000);
+        c.shift(j.f.out.e1, j.f.out.e2, 0x2820_0000);
+    } else {
+        let either = |a, b| if wide { a } else { b };
+        c.op(0x7a1, 0xffff_ff80, 0x10_14ff, 0x2400_0000);
+        c.op(0x2_8021, 0xfffd_7f80, either(0x10c4_20ff, 0x14c4_20ff), 0x2700_0008);
+        c.op(0x2_8061, 0xfffd_7f80, either(0x1044_20ff, 0x1444_20ff), 0x2704_0008);
+        c.op(0x5_0021, 0xfffa_ff80, either(0x80ff, 0xc0ff), 0x2800_0000);
+        let first = if wide { 0x5100_0000 } else { 0x1100_0000 };
+        c.op(first, 0x7_0000 | j.f.out.e1 << 10 | j.f.out.e2 << 5, 0, 0x2820_0000);
+    }
+    c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
+    c.op(0x5_0061, 0xfffa_ff80, 0xff, 0x2a00_0000);
+    if s.kind == Kind::Average {
+        c.quant(&j.f.out, 0x1011);
+        c.op(u32::MAX, 0, 0, 0x2b08_0000);
+    } else {
+        c.quant(&j.f.out, 0x1001);
+        c.op(1, 0, 0, 0x2b08_0000);
+    }
+    c.finish()
+}
+
+/// Slots of the weights of one part of an average pooling with padding.
+pub(crate) fn mean_slots(s: &Shape, p: &LayerPlan, z: &Geometry) -> u32 {
+    (z.ow * p.yt * s.k()).div_ceil(32)
+}
+
+/// Average pooling with padding: a depthwise convolution with other weights for each output place.
+fn average_padded(j: &Job) -> Result<Vec<u32>> {
+    let (s, p, z) = (&j.shape, &j.plan, &j.geo);
+    let (d, k, ow, w, yt) = (s.groups_in(), s.k(), z.ow, z.window, p.yt);
+    let points = z.my * z.rows * w;
+    let (nx, ny, y2, part) = (p.nx, z.ny, z.ny * yt, ow * yt);
+    let size = mean_slots(s, p, z);
+    let more = ny > 1 && s.sh < s.kh;
+    let rows = yt + if more { (s.kh - 1) / s.sh } else { 0 };
+    let again = if more { part * k } else { 0 };
+    // Strides of the weights count bytes: four numbers of 16 bits from bit 1 on of s0 and s1.
+    let bytes = |n: [u32; 4]| {
+        let x = n.iter().rev().fold(0u128, |x, &n| x << 16 | u128::from(n)) << 1;
+        ((x as u32 & 0x3ffff) >> 6, x as u32 & 0x3f, (x >> 18) as u32, (x >> 50) as u32)
+    };
+    if ow * k > 0xffff || 32 * size > 0xffff {
+        fail!("the table of weights is too large");
+    }
+
+    let mut c = Code::new();
+    c.level(0, 0, Loop {
+        n: [nx, d, 1, 1],
+        e: 2,
+        s0: points % 1024,
+        p: [hl(0, points * nx % 1024), 0, 0],
+        ..Default::default()
+    });
+    c.level(0, 1, Loop {
+        n: [ow, 1, yt, ny],
+        e: 11,
+        ctl: 0x20_0000,
+        s0: s.sw,
+        p: [hl(w * s.sh, 0), (w * s.sh * yt) << 4, 0],
+        ..Default::default()
+    });
+    c.level(0, 2, Loop {
+        n: [s.kw, s.kh, 1, 1],
         e: 9,
         tot: ow * k * rows - 1,
-        ctl: 0xc080_0000 | (p.nin - 1) << 24,
+        ctl: 0x4040_0000 | (p.nin - 1) << 24,
         s0: 1,
-        p: [hl(1, w), s.sw << 4, X80],
-        again: c2,
+        p: [hl(1, w), 0, X80],
+        again,
+        ..Default::default()
+    });
+    c.level(1, 0, Loop {
+        n: [nx, d, 1, 1],
+        e: 2,
+        ctl: 0x8000_0000,
+        s0: size * ny % 2048,
+        p: [hl(0, size * ny * nx % 2048), 0, 0],
+        ..Default::default()
+    });
+    let (s0, s1, p0, p1) = bytes([k, ow * k, ow * k, 32 * size]);
+    c.level(1, 1, Loop {
+        n: [ow, 1, yt, ny],
+        e: 11,
+        ctl: 0x8010_0000,
+        s0,
+        s1,
+        p: [p0, p1, 0],
+        ..Default::default()
+    });
+    let (s0, s1, p0, p1) = bytes([1, s.kw, 0, k]);
+    c.level(1, 2, Loop {
+        n: [s.kw, s.kh, 1, 1],
+        e: 9,
+        tot: part * k - 1,
+        ctl: 0xc180_0000,
+        s0,
+        s1,
+        p: [p0, p1, X80],
+        again,
         ..Default::default()
     });
     c.level(3, 0, Loop { n: [d, 1, 1, 1], e: 2, s0: ow * y2 * nx % 1024, s1: 1, ..Default::default() });
     c.level(3, 1, Loop {
         n: [1, ow, y2, nx],
         e: 25,
-        tot: ow * yt - 1,
+        tot: part - 1,
         ctl: 0x4010_0000 | (p.nout - 1) << 24,
         s0: 1,
         s1: 1,
-        p: [hl(ow, 1), step << 4, X80],
+        p: [hl(ow, 1), (ow * y2 % 1024) << 4, X80],
         ..Default::default()
     });
-    c.op(0x7a1, 0xffff_ff80, 0x10_14ff, 0x2400_0000);
-    c.op(0x2_8021, 0xfffd_7f80, 0x14c4_20ff, 0x2700_0008);
-    c.op(0x2_8061, 0xfffd_7f80, 0x1444_20ff, 0x2704_0008);
-    c.op(0x5_0021, 0xfffa_ff80, 0xc0ff, 0x2800_0000);
-    c.op(0x1100_0000, 0x7_0020, 0, 0x2820_0000);
-    c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
-    c.op(0x5_0061, 0xfffa_ff80, 0xff, 0x2a00_0000);
-    let zero = j.out.zi;
-    c.op(
-        (zero.wrapping_neg() as u32 & 0xffff) << 16 | 0x1001,
-        (zero as u32) << 18 | u32::from(zero > 0),
-        0x8_0010,
-        0x2b00_0000,
-    );
+    c.op(0x7a1, 0xffff_ff80, 0x10_18ff, 0x2400_0000);
+    c.op(0x7a1, 0xffff_ff80, 0x10_68ff, 0x2500_0000);
+    c.op(0x280_0021, 0xfd7f_ff80, 0x446_10ff, 0x2700_0008);
+    c.op(0x280_0061, 0xfd7f_ff80, 0x4c6_10ff, 0x2704_0008);
+    c.op(0x500_0021, 0xfaff_ff80, 0xc0ff, 0x2800_0000);
+    c.op(0x1100_0000, 0x7_0000 | j.f.out.e2 << 5, 0, 0x2820_0000);
+    c.op(0x14_0000, 0xffeb_fffe, 0x4013, 0x2900_0000);
+    c.op(0x500_0061, 0xfaff_ff80, 0xff, 0x2a00_0000);
+    c.quant(&j.f.out, 0x1011);
     c.op(1, 0, 0, 0x2b08_0000);
     c.finish()
 }
 
-/// Output block of depthwise convolution and pooling: `ow` columns in one part, `ox` in memory.
-pub(crate) fn pool_output(ow: u32, ox: u32, nx: u32, yt: u32, ny: u32, d: u32, nout: u32) -> Block {
+/// Word of the first block of an add: slots from the first input to the second.
+pub(crate) const GAP_WORD: usize = 15;
+
+/// Sum of two tensors. The address of the input is that of the tensor that is
+/// first in memory, and [`GAP_WORD`] is still 0.
+fn add(j: &Job) -> Result<Piece> {
+    let (p, out) = (&j.plan, &j.f.out);
+    let Some(choice) = &p.add else { fail!("an add needs its own plan") };
+    let (a, e) = (choice.a, choice.e);
+    let slots = add_slots(&j.shape, choice);
+    let (m, x, t) = (slots / a, a / e, p.nout * a / 4);
+
+    let mut c = Code::new();
+    c.level(0, 0, Loop {
+        n: [2, x, m, 1],
+        tot: 2 * x - 1,
+        ctl: 0xc080_0000 | (p.nin - 1) << 24,
+        s0: 2 * a,
+        p: [hl(4 * a, 2 * e), (4 * a * m % 2048) << 4, X80],
+        ..Default::default()
+    });
+    c.level(1, 0, Loop { n: [2, x, m, 1], s0: 2, ..Default::default() });
+    c.level(2, 0, Loop { n: [1, x, m, 1], tag: t, s1: 1, ..Default::default() });
+    c.level(3, 0, Loop {
+        n: [x, p.nout, m.div_ceil(p.nout), 1],
+        e: 24,
+        tot: x - 1,
+        ctl: 0x4000_0000 | (p.nout - 1) << 24,
+        s0: e,
+        s1: 1,
+        p: [hl(0, a), 0, X80],
+        ..Default::default()
+    });
+    c.op(0x7a1, 0xffff_ff80, if e == 2 { 0x10_a0ff } else { 0x10_00ff }, 0x2400_0000);
+    c.op(0x7a1, 0xffff_ff80, 0x10ff, 0x2500_0000);
+    c.op(0xa1, 0xffff_ff00, 0xd0ff, 0x2600_0000);
+    c.op(0xa1, 0xffff_ff00, 0x146_18ff, 0x2700_0008);
+    c.op(0xe1, 0xffff_ff00, 0xc6_10ff, 0x2704_0008);
+    c.op(0x121, 0xffff_fe80, (2 * e - 1) << 20 | 0x80ff, 0x2800_0000);
+    c.shift(out.e1, out.e2, 0x2820_0000);
+    c.op(4, 0xffff_fffa, 0x4003, 0x2900_0000);
+    c.op(0x161, 0xffff_fe80, 0xff, 0x2a00_0000);
+    c.quant(out, 0x111);
+    c.op(((1u64 << (2 * e)) - 1) as u32, 0, 0, 0x2b08_0000);
+
+    let mut i = constant(0x88601, a, p.nin);
+    if m == 1 {
+        (i[9], i[10]) = (0, 0);
+    }
+    i[17] = a;
+    i[18] = m - 1;
+    i[21] = pair(1);
+    let mut bias = constant(0x38401, 4, 1);
+    bias[28] = t * 128;
     let mut u = vec![0u32; 22];
     u[0] = 0x58;
-    u[2] = 0xa601;
+    u[2] = 0x8609;
     u[5] = u32::MAX;
-    u[6] = ox;
-    u[7] = ow;
-    u[8] = ox * yt * d;
-    u[9] = ox * d;
-    u[10] = pair(ow - 1);
-    u[11] = ox;
-    u[12] = d - 1;
-    u[14] = nx - 1;
-    u[15] = pair(yt - 1);
-    u[16] = ny - 1;
-    u[17] = pair(ow * yt - 1);
+    (u[6], u[11]) = (a, a);
+    u[7] = slots;
+    (u[10], u[17]) = (pair(a - 1), pair(a - 1));
+    u[12] = m - 1;
     u[18] = 0x2000_0000;
-    u[19] = nout - 1;
-    Block { role: Role::Output, channel: 5, words: u }
+    u[19] = p.nout - 1;
+    let room = slots as usize * 32;
+    Ok(Piece {
+        code: c.finish()?,
+        blocks: vec![
+            Block { role: Role::Input, channel: 1, words: i },
+            Block { role: Role::Bias, channel: 2, words: bias },
+            Block { role: Role::Weights, channel: 0, words: constant(0x38401, 4, 1) },
+            Block { role: Role::Output, channel: 5, words: u },
+        ],
+        commands: ADD,
+        written: room,
+        room,
+    })
+}
+
+/// Block for bias and weights: `n` slots at once.
+pub(crate) fn constant(kind: u32, n: u32, buffers: u32) -> Vec<u32> {
+    let mut c = vec![0u32; 30];
+    c[0] = 0x78;
+    c[2] = kind;
+    c[7] = u32::MAX;
+    (c[9], c[10]) = (n, n);
+    c[16] = pair(n - 1);
+    c[29] = buffers - 1;
+    c
+}
+
+/// Input block for 16 bit values, which have two slots for each point.
+fn input16(j: &Job) -> Vec<u32> {
+    let (s, p, z) = (&j.shape, &j.plan, &j.geo);
+    let (d, depthwise) = (s.groups_in(), s.kind == Kind::Depthwise);
+    let (g, row) = (2 * d, 2 * d * s.stride);
+    let padded = s.left != 0 || z.right != 0;
+    let mut i = vec![0u32; if d > 1 { 32 } else if padded { 37 } else { 35 }];
+    i[0] = i.len() as u32 * 4;
+    i[2] = if d > 1 { 0x3a601 } else { 0x813_a601 } | if depthwise { 0x40 } else { 0 };
+    i[7] = u32::MAX;
+    if d > 1 {
+        (i[9], i[10]) = (2, 2);
+    }
+    if p.nx > 1 {
+        i[11] = z.ow * s.sw * g;
+        i[12] = (z.ow * s.sw - s.left) * g;
+        i[20] = p.nx - 1;
+    }
+    if z.my > 1 {
+        i[13] = z.rows * row;
+        i[14] = (z.rows - s.top) * row;
+        i[22] = z.my - 1;
+    }
+    i[15] = row;
+    i[16] = pair(1);
+    i[17] = g;
+    i[18] = d - 1;
+    i[19] = pair(z.window - 1);
+    i[21] = pair(z.rows - 1);
+    i[26] = z.right | s.left << 6 | z.bottom << 12 | s.top << 20;
+    i[29] = p.nin - 1;
+    if depthwise {
+        i[31] = j.f.out.zi as u32 & 0xffff;
+    }
+    if d == 1 {
+        (i[32], i[33]) = (row, row);
+        i[34] = pair(2 * z.window - 1);
+        if padded {
+            i[35] = pair((2 * s.left).saturating_sub(1));
+            i[36] = pair((2 * z.right).saturating_sub(1));
+        }
+    }
+    i
 }
 
 /// Transfer blocks in the order of the file, addresses 0.
 fn blocks(j: &Job) -> Result<Vec<Block>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
     let (d, o, k) = (s.groups_in(), s.groups_out(), s.k());
-    let (w, t) = (j.stride, o / p.nt);
-    let is_conv = matches!(j.op, Op::Conv { .. });
+    let (w, t) = (s.stride, o / p.nt);
+    let is_conv = s.kind == Kind::Conv;
     let block = |role, channel, words| Block { role, channel, words };
 
     // Input
@@ -568,19 +823,19 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
     let together = match p.schedule {
         Schedule::A | Schedule::C | Schedule::D => d,
         Schedule::B => p.q * p.g,
-        Schedule::Single | Schedule::Few => 1,
+        _ => 1,
     };
-    i[2] = match j.op {
-        Op::Conv { .. } => {
+    i[2] = match s.kind {
+        Kind::Conv => {
             if 2 * together - 1 > 0xff {
                 fail!("{together} depth groups loaded together do not fit");
             }
             let kind = if p.nx > 1 { 0x0800_8641 } else { 0x0800_8a41 };
             kind | (2 * together - 1) << 20 | if p.g == 2 { 0x2000_0000 } else { 0 }
         }
-        Op::Depthwise { .. } if z.e == 2 => 0x0818_a641,
-        Op::Depthwise { .. } => 0x0810_a641,
-        Op::MaxPool => 0x0810_a601,
+        Kind::Depthwise if z.e == 2 => 0x0818_a641,
+        Kind::Max => 0x0810_a601,
+        _ => 0x0810_a641,
     };
     i[3] = p.nt - 1;
     i[7] = u32::MAX;
@@ -605,8 +860,8 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
     i[21] = pair(z.rows - 1);
     i[26] = z.right | s.left << 6 | z.bottom << 12 | s.top << 20;
     i[29] = p.nin - 1;
-    if !matches!(j.op, Op::MaxPool) {
-        let zi = j.out.zi as u32;
+    if s.kind != Kind::Max {
+        let zi = j.f.out.zi as u32;
         i[31] = (zi | zi << 8) & 0xffff;
     }
     (i[32], i[33]) = (w * together, w * together);
@@ -615,22 +870,29 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
         i[35] = pair(s.left.saturating_sub(1));
         i[36] = pair(z.right.saturating_sub(1));
     }
-
-    let constant = |kind: u32, n: u32, buffers: u32| {
-        let mut c = vec![0u32; 30];
-        c[0] = 0x78;
-        c[2] = kind;
-        c[7] = u32::MAX;
-        (c[9], c[10]) = (n, n);
-        c[16] = pair(n - 1);
-        c[29] = buffers - 1;
-        c
-    };
+    if s.bytes == 2 {
+        i = input16(j);
+    }
 
     // Output
     let (ow, ox, yt, ny) = (z.ow, z.ox, p.yt, z.ny);
-    let mut output = pool_output(ow, ox, p.nx, yt, ny, o, p.nout);
-    let u = &mut output.words;
+    let mut u = vec![0u32; 22];
+    u[0] = 0x58;
+    u[2] = 0xa601;
+    u[5] = u32::MAX;
+    u[6] = ox;
+    u[7] = ow;
+    u[8] = ox * yt * j.groups;
+    u[9] = ox * j.groups;
+    u[10] = pair(ow - 1);
+    u[11] = ox;
+    u[12] = d - 1;
+    u[14] = p.nx - 1;
+    u[15] = pair(yt - 1);
+    u[16] = ny - 1;
+    u[17] = pair(ow * yt - 1);
+    u[18] = 0x2000_0000;
+    u[19] = p.nout - 1;
     if is_conv {
         u[2] = if p.nx > 1 { 0x9a09 } else { 0xa209 };
         u[6] = ox * t;
@@ -643,13 +905,14 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
             Schedule::B => (ow * yt * t + o) << 7 | 0x1000_0000,
             _ => (ow * yt * t + o) << 7,
         };
-    } else if matches!(j.op, Op::Depthwise { .. }) {
+    } else if s.kind == Kind::Depthwise {
         u[2] = 0xa609;
         u[18] |= d << 7;
     }
+    let output = block(Role::Output, 5, u);
 
-    Ok(match j.op {
-        Op::Conv { .. } => {
+    Ok(match s.kind {
+        Kind::Conv => {
             let ws = k * d * t * 32;
             let b = matches!(p.schedule, Schedule::B | Schedule::D);
             let ch = if b { 32 * p.g * t * s.kw * p.r * p.q } else { ws };
@@ -670,8 +933,8 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
                 vec![input, block(Role::Weights, 1, c), block(Role::Bias, 0, bias), output]
             }
         }
-        Op::Depthwise { .. } => {
-            let mut c = constant(if z.e == 2 { 0x8a601 } else { 0xa601 }, k, p.nw);
+        Kind::Depthwise => {
+            let mut c = constant(if z.e == 2 || s.bytes == 2 { 0x8a601 } else { 0xa601 }, k, p.nw);
             (c[15], c[17]) = (k * d, k * d);
             c[18] = d - 1;
             vec![
@@ -681,7 +944,22 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
                 output,
             ]
         }
-        Op::MaxPool => vec![block(Role::Input, 1, i), output],
+        Kind::Average => {
+            vec![block(Role::Input, 1, i), block(Role::Weights, 0, constant(0x8401, 1, 8)), output]
+        }
+        Kind::AveragePadded => {
+            let (size, parts) = (mean_slots(s, p, z), p.nx * ny);
+            let mut c = constant(0xa601, size, 2);
+            (c[9], c[10]) = (0, 0);
+            if parts > 1 {
+                (c[13], c[14]) = (size, size);
+            }
+            (c[15], c[17]) = (size, size);
+            c[18] = d - 1;
+            c[22] = parts - 1;
+            vec![block(Role::Input, 0, i), block(Role::Weights, 1, c), output]
+        }
+        Kind::Max | Kind::Add => vec![block(Role::Input, 1, i), output],
     })
 }
 
@@ -696,7 +974,17 @@ const HALF: &[u32] = &[
 const DEPTHWISE: &[u32] = &[
     0x10404, 0x20408, 0x100404, 0x10408, 0x408, 0x50408, 0x402, 0x80404, 0x40404, 0x800404, 0x20404,
 ];
-pub(crate) const POOL: &[u32] = &[0x10404, 0x10408, 0x50408, 0x402, 0x80404, 0x800404, 0x20404];
+const POOL: &[u32] = &[0x10404, 0x10408, 0x50408, 0x402, 0x80404, 0x800404, 0x20404];
+const AVERAGE: &[u32] = &[
+    0x10404, 0x10408, 0x408, 0x50408, 0x402, 0x80404, 0x40404, 0x800404, 0x20404,
+];
+const AVERAGE_PADDED: &[u32] = &[
+    0x10404, 0x408, 0x10408, 0x50408, 0x402, 0x40404, 0x80404, 0x800404, 0x20404,
+];
+/// Also for the first layer of the form for few channels.
+pub(crate) const ADD: &[u32] = &[
+    0x10404, 0x20408, 0x100404, 0x408, 0x40404, 0x10408, 0x50408, 0x402, 0x80404, 0x800404, 0x20404,
+];
 
 /// Commands of a layer as words, and how many commands they are.
 /// `blocks` are channel and place of the transfer blocks, `after` see [`Piece`].

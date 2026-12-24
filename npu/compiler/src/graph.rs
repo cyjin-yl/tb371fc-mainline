@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The input of the compiler: a chain of layers on 8 bit NHWC data.
+//! The input of the compiler: layers on 8 bit NHWC tensors.
 
 use crate::{Result, fail, up};
 
@@ -53,28 +53,62 @@ pub enum Op {
     Depthwise { weights: Weights, out: Range },
     /// Keeps the range of its input.
     MaxPool,
+    /// Mean of the real values in the window; keeps the range of its input.
+    AvgPool,
+    /// The same values, in another range if there is one.
+    Copy { out: Option<Range> },
+    /// Sum of two tensors of the same size.
+    Add { out: Range },
+    /// Tensors next to each other in depth. The range includes those of all inputs.
+    Concat,
 }
 
+/// Kernel, stride and padding have no meaning for copy, add and concat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer {
     pub op: Op,
+    /// The tensors it reads: first the inputs of the graph have numbers, then
+    /// the results of the layers.
+    pub from: Vec<usize>,
     /// height, width
     pub kernel: (u32, u32),
     pub stride: (u32, u32),
     pub padding: Padding,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Input {
+    /// height, width, channels
+    pub size: (u32, u32, u32),
+    pub range: Range,
+}
+
+/// The last layer makes the output.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Graph {
-    /// height, width, channels
-    pub input: (u32, u32, u32),
-    pub range: Range,
+    pub inputs: Vec<Input>,
     pub layers: Vec<Layer>,
 }
 
-/// Sizes of one layer, without any choice of the compiler.
+/// What a layer of the file does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Conv,
+    Depthwise,
+    /// Also a copy, which is a window of one value.
+    Max,
+    /// Without padding.
+    Average,
+    /// With padding: every output place has its own weight.
+    AveragePadded,
+    Add,
+}
+
+/// Sizes of one layer, without any choice of the compiler except how its input
+/// lies in memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
+    pub kind: Kind,
     pub h: u32,
     pub w: u32,
     pub d: u32,
@@ -87,6 +121,10 @@ pub struct Shape {
     pub sw: u32,
     pub top: u32,
     pub left: u32,
+    /// Columns of the input in memory; more than `w` after extra columns.
+    pub stride: u32,
+    /// Bytes of one input value: 2 after a convolution that keeps its 16 bit results.
+    pub bytes: u32,
 }
 
 impl Shape {
@@ -116,32 +154,33 @@ fn axis(n: u32, k: u32, s: u32, padding: Padding) -> Result<(u32, u32)> {
 }
 
 impl Graph {
-    /// Check the graph and compute the sizes of all layers.
-    pub fn shapes(&self) -> Result<Vec<Shape>> {
-        if self.layers.is_empty() || self.layers.len() > 5 {
-            fail!("{} layers; 1 to 5 are supported", self.layers.len());
+    /// Layers that read the results of each other in order.
+    pub fn chain(size: (u32, u32, u32), range: Range, mut layers: Vec<Layer>) -> Graph {
+        for (i, l) in layers.iter_mut().enumerate() {
+            l.from = vec![i];
         }
-        let (mut h, mut w, mut d) = self.input;
-        let mut shapes = Vec::new();
-        for (i, l) in self.layers.iter().enumerate() {
-            let s = l.shape(h, w, d).map_err(|e| crate::Error(format!("layer {i}: {e}")))?;
-            (h, w, d) = (s.oh, s.ow, s.o);
-            shapes.push(s);
-        }
-        Ok(shapes)
+        Graph { inputs: vec![Input { size, range }], layers }
     }
+}
 
-    /// height, width, channels of the result
-    pub fn output(&self) -> Result<(u32, u32, u32)> {
-        let shapes = self.shapes()?;
-        let s = shapes[shapes.len() - 1];
-        Ok((s.oh, s.ow, s.o))
+impl Op {
+    pub(crate) fn weights(&self) -> Option<&Weights> {
+        match self {
+            Op::Conv { weights, .. } | Op::Depthwise { weights, .. } => Some(weights),
+            _ => None,
+        }
     }
 }
 
 impl Layer {
-    fn shape(&self, h: u32, w: u32, d: u32) -> Result<Shape> {
-        let ((kh, kw), (sh, sw)) = (self.kernel, self.stride);
+    pub fn new(op: Op, kernel: (u32, u32), stride: (u32, u32), padding: Padding) -> Layer {
+        Layer { op, from: vec![], kernel, stride, padding }
+    }
+
+    /// Sizes for an input of `h`, `w`, `d`. Not for concat.
+    pub(crate) fn shape(&self, (h, w, d): (u32, u32, u32)) -> Result<Shape> {
+        let point = matches!(self.op, Op::Copy { .. } | Op::Add { .. });
+        let ((kh, kw), (sh, sw)) = if point { ((1, 1), (1, 1)) } else { (self.kernel, self.stride) };
         let o = match &self.op {
             Op::Conv { channels, .. } => *channels,
             _ => d,
@@ -151,17 +190,24 @@ impl Layer {
                 fail!("size {n} is not in 1 to {MAX_SIDE}");
             }
         }
-        if kh * kw > 49 {
-            fail!("kernel {kh}x{kw}: more than 49 values are not supported");
+        // The largest window in any sample.
+        if kh * kw > 315 {
+            fail!("kernel {kh}x{kw}: more than 315 values are not supported");
         }
         let (oh, top) = axis(h, kh, sh, self.padding)?;
         let (ow, left) = axis(w, kw, sw, self.padding)?;
-        let s = Shape { h, w, d, oh, ow, o, kh, kw, sh, sw, top, left };
-        let (weights, count) = match &self.op {
-            Op::Conv { weights, .. } => (weights, (s.k() * d) as usize * o as usize),
-            Op::Depthwise { weights, .. } => (weights, (s.k() * d) as usize),
-            Op::MaxPool => return Ok(s),
+        let kind = match self.op {
+            Op::Conv { .. } => Kind::Conv,
+            Op::Depthwise { .. } => Kind::Depthwise,
+            Op::MaxPool | Op::Copy { .. } => Kind::Max,
+            Op::AvgPool if (oh - 1) * sh + kh > h || (ow - 1) * sw + kw > w => Kind::AveragePadded,
+            Op::AvgPool => Kind::Average,
+            Op::Add { .. } => Kind::Add,
+            Op::Concat => fail!("concat is not a layer of the file"),
         };
+        let s = Shape { kind, h, w, d, oh, ow, o, kh, kw, sh, sw, top, left, stride: w, bytes: 1 };
+        let Some(weights) = self.op.weights() else { return Ok(s) };
+        let count = (s.k() * d) as usize * if kind == Kind::Conv { o as usize } else { 1 };
         if weights.data.len() != count {
             fail!("{} weights, expected {count}", weights.data.len());
         }

@@ -5,37 +5,30 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use npuc::plan::choose;
 use npuc::reference::{Rounding, run_plans};
-use npuc::text::{parse, plan_text};
-use npuc::{Compiled, Error, Graph, Result, compile_with, drm, fail};
+use npuc::text::{Parsed, parse, plan_texts};
+use npuc::{Compiled, Error, Lowered, Result, compile_with, drm, fail};
 
 const USAGE: &str = "\
 npuc compile GRAPH OUT-DIR          write network, constants and patch list
-npuc reference GRAPH INPUT OUTPUT   run in software
+npuc reference GRAPH INPUT OUTPUT   run in software; several inputs: names with commas
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash
 npuc check GRAPH HASH               run on the NPU with test inputs, compare with software;
                                     fails if a byte differs by more than 1";
 
-fn load(path: &str) -> Result<(Graph, Compiled)> {
+fn load(path: &str) -> Result<Parsed> {
     let path = Path::new(path);
     let text = std::fs::read_to_string(path).map_err(|e| Error(format!("{e}")))?;
-    let p = parse(&text, path.parent().unwrap_or(Path::new(".")))?;
-    let shapes = p.graph.shapes()?;
-    let mut plans = Vec::new();
-    for (i, plan) in p.plans.iter().enumerate() {
-        plans.push(match plan {
-            Some(p) => *p,
-            None => choose(&shapes[i], &p.graph.layers[i].op)
-                .map_err(|e| Error(format!("layer {i}: {e}")))?,
-        });
-    }
-    let c = compile_with(&p.graph, &plans)?;
-    Ok((p.graph, c))
+    parse(&text, path.parent().unwrap_or(Path::new(".")))
 }
 
 fn read(path: &str) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| Error(format!("{path}: {e}")))
+}
+
+/// One file for each input of the graph.
+fn read_all(paths: &str) -> Result<Vec<Vec<u8>>> {
+    paths.split(',').map(read).collect()
 }
 
 fn write(path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
@@ -62,16 +55,26 @@ fn noise(n: usize, seed: u32) -> Vec<u8> {
     (0..n).map(|_| next()).collect()
 }
 
-fn check(graph: &Graph, c: &Compiled, hash: &str) -> Result<()> {
+fn check(l: &Lowered, c: &Compiled, hash: &str) -> Result<()> {
     let mut npu = device(c, hash)?;
-    let (h, w, d) = c.input;
-    let n = (h * w * d) as usize;
-    let smooth = (0..n).map(|i| (i / d as usize + i % d as usize * 7) as u8).collect();
-    let inputs = [noise(n, 1), noise(n, 2), noise(n, 3), smooth, vec![128; n]];
+    // Five times the data for all inputs.
+    let inputs: Vec<Vec<Vec<u8>>> = (0..5u32)
+        .map(|kind| {
+            let one = |(at, &(h, w, d)): (u32, &(u32, u32, u32))| {
+                let (n, d) = ((h * w * d) as usize, d as usize);
+                match kind {
+                    3 => (0..n).map(|i| (i / d + i % d * 7) as u8).collect(),
+                    4 => vec![128; n],
+                    _ => noise(n, 1 + kind + 10 * at),
+                }
+            };
+            (0..).zip(&c.inputs).map(one).collect()
+        })
+        .collect();
     let mut results = Vec::new();
     for input in &inputs {
         // Filled with other bytes, to notice places that are not written.
-        npu.fill_output(!run_plans(graph, &c.plans, input, Rounding::default())?[0]);
+        npu.fill_output(!run_plans(l, &c.plans, input, Rounding::default())?[0]);
         results.push(npu.run(input)?);
     }
     // Largest difference and number of unequal bytes with the rounding that fits best.
@@ -79,7 +82,7 @@ fn check(graph: &Graph, c: &Compiled, hash: &str) -> Result<()> {
     for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
         let (mut equal, mut one, mut worst, mut all) = (0, 0, 0u8, 0);
         for (input, got) in inputs.iter().zip(&results) {
-            for (a, b) in run_plans(graph, &c.plans, input, Rounding { first, second })?.iter().zip(got) {
+            for (a, b) in run_plans(l, &c.plans, input, Rounding { first, second })?.iter().zip(got) {
                 let diff = a.abs_diff(*b);
                 equal += usize::from(diff == 0);
                 one += usize::from(diff == 1);
@@ -110,7 +113,9 @@ fn main_() -> Result<()> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
         ["compile", graph, out] => {
-            let (_, c) = load(graph)?;
+            let parsed = load(graph)?;
+            let (l, plans) = parsed.steps()?;
+            let c = compile_with(&l, &plans)?;
             let out = Path::new(out);
             write(out.join("network.bin"), &c.file)?;
             write(out.join("constants.bin"), &c.constants)?;
@@ -125,22 +130,26 @@ fn main_() -> Result<()> {
                 text += &format!("{:?} place {:#x} value {:#x}\n", r.buffer, r.place, r.value);
             }
             write(out.join("patches.txt"), text.as_bytes())?;
-            for p in &c.plans {
-                println!("plan={}", plan_text(p));
+            for p in plan_texts(&l, &c.plans) {
+                println!("plan={p}");
             }
             println!("hash {:016x}", c.hash());
         }
         ["reference", graph, input, output] => {
-            let (g, c) = load(graph)?;
-            write(output, &run_plans(&g, &c.plans, &read(input)?, Rounding::default())?)?;
+            let parsed = load(graph)?;
+            let (l, plans) = parsed.steps()?;
+            write(output, &run_plans(&l, &plans, &read_all(input)?, Rounding::default())?)?;
         }
         ["run", graph, input, output, hash] => {
-            let (_, c) = load(graph)?;
-            write(output, &device(&c, hash)?.run(&read(input)?)?)?;
+            let parsed = load(graph)?;
+            let (l, plans) = parsed.steps()?;
+            let c = compile_with(&l, &plans)?;
+            write(output, &device(&c, hash)?.run(&read_all(input)?)?)?;
         }
         ["check", graph, hash] => {
-            let (g, c) = load(graph)?;
-            check(&g, &c, hash)?;
+            let parsed = load(graph)?;
+            let (l, plans) = parsed.steps()?;
+            check(&l, &compile_with(&l, &plans)?, hash)?;
         }
         _ => fail!("{USAGE}"),
     }
