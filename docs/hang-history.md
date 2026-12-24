@@ -1,8 +1,8 @@
-# Silent hang: handoff (2026-12-20, 13:56)
+# Log: the silent hang, and the bring-up after it
 
-**Status (2026-12-23): SOLVED.** Stable 7.3.4–7.3.9 gave the ADSP memory that Linux was still using; v7.3.10 has the upstream fix, and with our series it passed the reproducer 6 of 6 times. Two later images with every DSP enabled also ran under memory load (158 s and 170 s) without a hang. The final clean image (`clean3`) has not had its own memory-load run. Read [the cause](hang-testing.md#the-cause) first; the last entries below have the current state. If a hang ever comes back, always check first that the DTB comes from the same 7.3.10 build. The older leads in this file are history.
+**This is history. The hang is solved** ([the cause](hang-testing.md#the-cause)), and the current state is in [handoff.md](handoff.md). The first part follows the hunt for the freeze on 7.3.9, 2026-12-20 to 2026-12-22; the dated entries after it record the images and tests on v7.3.10. Statements like "next" or "open" were true on their date.
 
-Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step's detail is in [debugging.md](debugging.md). How to run and judge the tests: [hang-testing.md](hang-testing.md).
+Each step's detail is in [debugging.md](debugging.md). How to run and judge the tests: [hang-testing.md](hang-testing.md).
 
 ## Symptom
 
@@ -42,7 +42,7 @@ Where the investigation of the TB371FC silent freeze on 7.3.9 stands. Each step'
 
 ## Restore when done
 
-- `/etc/gdm/custom.conf` from `custom.conf.tb-bak`;
+- ~~`/etc/gdm/custom.conf` from `custom.conf.tb-bak`~~ (done on 2026-12-24; automatic login kept the keyring locked);
 - `~/.config/monitors.xml` from `monitors.xml.tb-bak-144`;
 - `/root/hangwatch.orig`;
 - `/etc/systemd/system.conf.d/tb-wdt.conf` (now `RuntimeWatchdogSec=0` for wdtd);
@@ -299,4 +299,3 @@ The 7.3.10 build moved to the NVMe root disk. On `/tank/hot` it made about 10 ob
   - Mutter's `PanelOrientationManaged` is false with the keyboard cover attached, so the picture will probably not turn then (Mutter turns it in touch mode only). Next: the user closes and opens the cover (screen off and on), and turns the tablet without the keyboard.
 - **14:52 (12-24) Image `mode1`** (sha256 `8bb501cb…09483d`): `quiet1` plus patch 0060, a tablet-mode switch for the keyboard cover ([sensors.md](sensors.md#rotation)). Flashed from Fedora. Rollback: `recovery_a-before-tb371fc-mode1.img` in `~/tb-update` (that is `quiet1`).
   - Next, with the user: take the cover off, turn the tablet, put it back. Boot once with the cover off.
-- **Fingerprint reader, not started.** The stock device tree has a `goodix,fingerprint` node with an interrupt (GPIO 23), a reset line (GPIO 85) and a supply, and no data bus. So the image data most likely goes straight to the secure world, where a signed program of the vendor does the matching. Android ROMs reuse that program and the vendor's service. Plan: power, reset and interrupt in a kernel driver; a channel to the secure world (check whether mainline's QSEECOM or QCOMTEE driver works on this firmware); a backend for fprintd. Not known: the protocol of the program.

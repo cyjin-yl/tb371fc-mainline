@@ -100,7 +100,9 @@ The tablet falls back to Android after the restart. On the host, `hang-loop.sh I
 
 These are debug components in the card's root filesystem: `/usr/local/sbin/tb-debug-hangwatch`, `/etc/systemd/system/tb-debug-*.service`, `/etc/systemd/system.conf.d/tb-debug-watchdog.conf`, `/root/autotest`, `/usr/local/sbin/tb-wdtd.py` with `tb-wdtd.service`, and `/etc/systemd/system.conf.d/tb-wdt.conf`. Remove them, together with the serial root shell, when the investigation ends.
 
-## System hangs (open)
+## System hangs (solved in v7.3.10)
+
+**Kept as history.** Cause and fix: [hang-testing.md](hang-testing.md#the-cause). The guesses below come from before that.
 
 **Symptom.** Under sustained load, mostly heavy downloads over Wi-Fi (a large `dnf` install), the desktop freezes and needs a forced restart. Shutdown has also shown RCU errors.
 

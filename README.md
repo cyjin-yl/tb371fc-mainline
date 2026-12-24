@@ -5,7 +5,7 @@ Shared hardware facts, the toolchain, device-testing rules and pitfalls are in [
 
 ## Base
 
-The kernel base is pinned in [`KERNEL_BASE`](KERNEL_BASE). It is now **v7.3.10**, which fixes the memory-pressure hang of 7.3.4–7.3.9 ([the cause](docs/hang-testing.md#the-cause)); do not go back to those releases. On 2026-12-18, 7.4 is at rc7, and the 2026 LTS is most likely 7.4, so the series will be rebased to whichever release is announced as LTS. The reasons are in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
+The kernel base is pinned in [`KERNEL_BASE`](KERNEL_BASE). It is now **v7.3.10**. Do not go below it: 7.3.4 to 7.3.9 freeze under memory load ([why](docs/hang-testing.md#the-cause)). On 2026-12-18, 7.4 is at rc7, and the 2026 LTS is most likely 7.4, so the series will be rebased to whichever release is announced as LTS. The reasons are in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
 
 ## Goal
 
@@ -40,12 +40,12 @@ On top of that:
 | [`patches/hexagonrpc/`](patches/hexagonrpc/) | Patches for `hexagonrpcd` 0.5.0, the file server of the sensor DSP (GPL-3.0-or-later). |
 | [`settings/sensors/`](settings/sensors/), [`tools/tb-sensors/`](tools/tb-sensors/) | Motion, light and compass sensors and the cover switch on Fedora ([docs/sensors.md](docs/sensors.md)). |
 | [`patches/npu/`](patches/npu/) | NPU clock controller and device tree node. Both work on hardware. Applied only with `NPU=1`. |
-| [`npu/`](npu/) | The NPU driver, out of tree until it is complete. |
+| [`npu/`](npu/) | The NPU driver, built into the kernel by [`into-kernel.sh`](npu/into-kernel.sh), and the open compiler. |
 | [`configs/tb371fc_defconfig`](configs/tb371fc_defconfig) | Kernel configuration (`savedefconfig` form). Only the Qualcomm platform is enabled. |
 | [`configs/cmdline.txt`](configs/cmdline.txt) | Kernel command line built into the boot image. |
 | [`boot/`](boot/) | Ramdisk contents: `init`, the late module list, and the [firmware manifest](boot/firmware.txt), which gives the source of every file. |
 | [`tools/`](tools/) | Build, ramdisk, image and porting tools. [`tools/migration/`](tools/migration/) keeps the one-shot generator of the first board DT from the 6.12 sources. The DT itself now lives in the series and is edited there. |
-| [`docs/`](docs/) | The import log (each 6.12 change and what became of it), the migration plan, the NPU work, [debugging](docs/debugging.md) (USB kernel console, open hangs, camera user space), and [how to test the hang](docs/hang-testing.md). |
+| [`docs/`](docs/) | The import log (each 6.12 change and what became of it), the migration plan, the NPU work, [debugging](docs/debugging.md) (USB kernel console, camera user space), [how to hunt a hard freeze](docs/hang-testing.md). Start with the [handoff](docs/handoff.md). |
 
 ## Build
 
@@ -71,14 +71,21 @@ Before rebasing the series onto a new upstream release, run [`tools/syncheck.sh`
 
 ## Status
 
-- **2026-12-18**: the series is imported onto 7.3.9 and the board DT is written.
-- **Static checks**: every imported file passes the syntax check, and nothing in the series is misplaced.
-- **Build**: the first full build with the trimmed config is running.
-- **Device**: Fedora/GNOME runs on 7.3 (display, 144 Hz, touch, pen, cover, audio, Bluetooth, Wi-Fi, charger, both cameras). Open: a check of the camera colours by eye ([docs/debugging.md](docs/debugging.md)), the NPU ([docs/npu.md](docs/npu.md)).
-- **2026-12-22**: the series moved to 7.3.10. **The hangs under memory load are solved**: 7.3.4–7.3.9 gave the ADSP memory that Linux was still using, and 7.3.10 carries the upstream fix. It passed the reproducer 6 of 6 times ([the cause](docs/hang-testing.md#the-cause)).
-- **2026-12-23**: 3 A charging. **The NPU runs networks**: recordings from stock Android give the same bytes on Linux ([docs/npu.md](docs/npu.md)). Suspend works, with the root on the SD card too ([docs/debugging.md](docs/debugging.md)). Current state, next step and how to debug: the end of [docs/hang-handoff.md](docs/hang-handoff.md).
-- **2026-12-24**: the sensor DSP finds all its sensors, and its client runs since patches 0051 and 0052 are in the image. The cover works as a lid switch and, with 0060, as a tablet-mode switch; waking is untested ([docs/sensors.md](docs/sensors.md)). Both cameras are right (0046, 0047). A boot gives 6 kernel warnings instead of 1178 ([docs/debugging.md](docs/debugging.md#coloured-messages-at-boot)).
-- **Next**: the devices still switched off, then graphics performance, in the order of [docs/next-steps.md](docs/next-steps.md).
+2026-12-24, on the tablet with Fedora 45 and GNOME 51. Details, open work and rollback: **[docs/handoff.md](docs/handoff.md)**.
+
+| Area | State |
+|---|---|
+| Display (up to 144 Hz), touch, pen, keyboard cover | Work |
+| Speakers, microphones, Wi-Fi, Bluetooth, SD card, UFS | Work |
+| Cameras | Both work, colours right |
+| Charging, suspend | 3 A; suspend works with the root on the SD card |
+| Sensors | Motion, light (automatic brightness), compass; the cover as a lid switch; rotation with the keyboard off. Waking still to be tested |
+| NPU | Runs networks from the stock compiler and from [our open one](npu/compiler/) with the expected bytes |
+| Boot menu | Lit, volume and power keys; no touch yet |
+| Stability | The memory-load freeze of 7.3.4 to 7.3.9 is gone; five kernel warnings per boot |
+| Pen charging | Driver runs; needs a recheck on the current image |
+| USB 3, USB host, DisplayPort | Enabled. USB 3 links at high speed only; the other two are untested |
+| Fingerprint reader | Not started |
 
 ## Licence
 

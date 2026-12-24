@@ -1,6 +1,8 @@
 # Testing the TB371FC hang: a guide
 
-How to reproduce, judge and narrow down the system hang on the 7.3 kernel, and how to run it unattended. The running log of results is [hang-handoff.md](hang-handoff.md); the detail and the lessons learned are in [debugging.md](debugging.md).
+**The hang is solved: v7.3.10 has the fix ([the cause](#the-cause)).** This guide stays for the next hard freeze, whatever its cause.
+
+How to reproduce, judge and narrow down the system hang of 7.3.4 to 7.3.9, and how to run it unattended. The running log of results is [hang-history.md](hang-history.md); the detail and the lessons learned are in [debugging.md](debugging.md).
 
 ## What you need
 
@@ -79,7 +81,7 @@ Make one `variants.txt` line per variant: `name|NOTRIM|EXTRA|REF`.
 
 Then run `variants.sh`: it logs to `variant.log`, skips variants that already have a final result, and stops at `stuck`.
 
-What has been ruled out so far (results in hang-handoff.md):
+What has been ruled out so far (results in hang-history.md):
 
 | Variant | Result | Conclusion |
 |---|---|---|

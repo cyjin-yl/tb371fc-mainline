@@ -113,7 +113,7 @@ Two things are open. Does the interrupt reach the CPUs in the deepest idle state
 
 The panel is landscape, the sensors use Android's portrait axes. The matrix in the [udev rule](../settings/sensors/udev/81-tb371fc-sensors.rules) was worked out from the touch calibration and iio-sensor-proxy's source, not measured. If the picture is upside down, use `0, -1, 0; 1, 0, 0; 0, 0, 1`.
 
-GNOME rotates only while no pointer device exists, or while a tablet-mode switch is on (Mutter, `update_touch_mode()`). The cover's controller stays on the bus when the cover is taken off, so its touchpad never goes away, and the picture did not turn. Patch 0060 makes the kernel report `SW_TABLET_MODE`: on with the cover off, off with the cover on. With the cover on GNOME does not rotate; stock does.
+GNOME rotates only while no pointer device exists, or while a tablet-mode switch is on (Mutter, `update_touch_mode()`). The cover's controller stays on the bus when the cover is taken off, so its touchpad never goes away, and the picture did not turn. Patch 0060 makes the kernel report `SW_TABLET_MODE`: on with the cover off, off with the cover on. **The user confirms on `mode1` that the picture now turns** (2026-12-24); it turns without an animation. With the cover on GNOME does not rotate; stock does.
 
 How the signal was found: taking the cover off gave one interrupt and no report in `/dev/hidraw*`. A test build of `i2c-hid` that prints only what the HID core drops (never reports 1 to 5, which are keys and touches) showed report 6: `06 00` for off, `06 03` for on, again after each reset. Report 7 (`07 01`) follows an attach; its meaning is not known.
 

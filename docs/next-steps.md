@@ -1,14 +1,12 @@
 # Next: remaining devices and graphics performance
 
-Plan from 2026-12-22, after the move to v7.3.10. 7.3.10 passed the hang reproducer on 2026-12-22 (6 of 6, see [hang-handoff.md](hang-handoff.md)), so this work is open. Nothing here is done until its row says so.
-
-**On 2026-12-23 the user chose to enable all devices at once** (patch 0018: CDSP, SLPI, Type-C, USB 3, host role). DisplayPort follows as a second image, because it can darken the internal panel. If something breaks, disable nodes in the DTB one at a time; the kernel stays the same.
+Plan from 2026-12-22. **The order of the open work is in [handoff.md](handoff.md)**; this page keeps the background of each item. All devices were enabled at once on 2026-12-23 (patch 0018, DisplayPort with 0020). If something breaks, disable nodes in the DTB one at a time; the kernel stays the same.
 
 For the performance work: **one change per image.** After each one, run the reproducer once and check the desktop. If a hang comes back, it is then clear which change brought it.
 
 ## Devices
 
-Camera, sound, Wi-Fi, Bluetooth, touch, pen and the GPU are enabled in the normal image. Only the hang-test cmdline (`cmdline-ml12u.txt`) blacklists camera and sound. These nodes are still `disabled` in the board DT:
+Camera, sound, Wi-Fi, Bluetooth, touch, pen and the GPU are enabled in the normal image. Only the hang-test cmdline (`cmdline-ml12u.txt`) blacklists camera and sound. These nodes were still `disabled` when the plan was written; the second table has their state now:
 
 | Order | Device | DT nodes | What is known |
 |---|---|---|---|
@@ -17,12 +15,12 @@ Camera, sound, Wi-Fi, Bluetooth, touch, pen and the GPU are enabled in the norma
 | 3 | USB 3, device mode | `usb_1_qmpphy`, PS5169 redriver | 6.12 (R226) reached SuperSpeed, with one plug orientation only and 3–6 MB/s over the network gadget. The USB console and adb use this port, so keep a USB 2 image ready. |
 | 4 | USB host, PD, DP output | `pm8150b_typec`, `pm8150b_vbus`, `mdss_dp` | Unfinished on 6.12: PD attach timing was unsolved. Corrected 2026-12-23: the charger driver does not touch the Type-C (0x1500), PD (0x1700) or OTG registers, so both can run together. |
 
-State on 2026-12-23 (image `all2`, patches 0018 to 0020):
+State (2026-12-24):
 
 | Device | State |
 |---|---|
 | CDSP | Running. |
-| SLPI | Running, and its sensor service is announced. It finds all its sensors, and the client runs since image `sens1`. Rotation, cover and waking are untested: [sensors.md](sensors.md). |
+| SLPI | Running, and its sensor service is announced. It finds all its sensors, and the client runs since image `sens1`. The cover works as a lid switch, automatic brightness works; waking is untested: [sensors.md](sensors.md). |
 | Type-C attach | Works at boot, with 0019. |
 | USB 3, device mode | Bound, but links at high speed. Try a known USB 3 cable, then the R226 PHY tables. |
 | USB host | Enabled, **not tested**: the user has no OTG adapter. |
