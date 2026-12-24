@@ -33,10 +33,16 @@ new networks:
 | Round 3: depthwise | 76 of 76 | 100 % |
 | Round 3: max pool | 68 of 68 | 100 % |
 | Round 3: chains of 2 to 5 | 40 of 40 | 100 % |
+| Round 4: 64 to 224 columns, all kinds | 114 of 115 | 99.99 % |
+| Round 5: 64 to 224 columns, more rows and depth | 118 of 118 | 100 % |
 
 The constants were exact in every one of these samples. Round 3 made 328 networks: 298 are covered
-and 30 use forms that are not described here (see "Not covered"). With all later fixes, the encoder
-gives 1902 of 1902 covered sweep samples and 242 of 242 covered corpus samples exactly.
+and 30 use forms that are not described here (see "Not covered"). 
+
+Rounds 4 and 5 tested parts next to each other in x. The rules came from 127 samples of the earlier sweeps. In round 4,
+66 of the 115 networks have such parts, in round 5 85 of 118. The one mistake of round 4 was in a depthwise layer: two columns at once do not fit
+large windows. Schedule D was found later, from 3 samples; it then matched the other 48 samples that have it, which were
+made before. With all later fixes the encoder gives every covered sample exactly: 2065 old ones and 297 new ones.
 
 What this test does **not** show:
 
@@ -354,20 +360,32 @@ The largest is a safe choice; the stock compiler sometimes takes less.
 few = (n*T < 64). hold = 1<<30 | (n*T-1)<<24 if few (cut to 32 bits), else 0. last = n*T-1 if few, else 0. z = 0x100 if few, else 0.
 R(x) = x mod 1024.
 
-### Limits seen in samples
+### Limits
 
-| | A | B | C |
-|---|---|---|---|
-| input slots of one part: H*W*D (B: H*W*g*q) | 1024 | 980 | 510 |
-| weight chunk ch | 1920 | 960 | 352 |
-| n*T + O | 205 | 409 | 982 |
-| window width W | 64 | 59 | 59 |
-| K | 49 | 49 | 1 |
+The first four rows were true in all 1613 convolution layers of the samples, and there are samples at or just below each
+of them. So they look like the sizes of the local memories (guess): 1024 slots of input; 2048 slots that weights
+use alone in A and C, and share half and half with sums and outputs in B and D; 1024 slots for sums and output in A and C.
 
-Local memory seems to be 1024 slots of input, 2048 slots of weights (A, C; 1024 in B) and 1024 slots for
-sums and output (guess). Prefer at least 2 buffers: input <= 512, weights <= 1024 (B: 512). Larger
-values than in the table are untested. **Simplest class**: one part, H*W*D <= 512, K*D*O*32 <= 1024, n*O + O <= 200,
-then schedule A (or C) with nt = 1, yt = oh.
+| | A | B | C | D |
+|---|---|---|---|---|
+| input slots of one part, times nin: H*W*D (B: H*W*g*q) | 1024 | 1024 | 1024 | 1024 |
+| weight chunk ch, times nw | 2048 | 1024 | 2048 | 1024 |
+| sums and output: 5*n*T + 4*O | 1024 | 2048 | - | - |
+| output: nout*n*T + O | - | - | 1024 | 2048 |
+| largest window width W seen | 179 | 203 | 217 | 161 |
+| largest nx seen | 107 | 103 | 22 | 4 |
+| largest K seen | 49 | 49 | 1 | 1 |
+
+(5 slots for each point: 4 for the sum of 32 channels with 32 bits, 1 for the output. Also 4 slots of bias for
+each group.) Input is 1024/P for each buffer in B and D. Prefer at least 2 buffers of input.
+The loop counts have 16 bits, the strides s0, p0 and p1 have 12 bits, sizes in `pair` 16 bits, left and right 6 bits.
+**Simplest class**: one part, H*W*D <= 512, K*D*O*32 <= 1024, 5*n*O + 4*O <= 1024, then schedule A
+(or C) with nt = 1, yt = oh.
+
+**Wide images.** Take the smallest number of input slots, nx*ny*H*W with H and W of one part, among the pairs (nx, yt)
+that fit the table. Wide and flat parts, such as 3 rows, read their shared rows often. Square parts are better for
+large kernels. Example: 224 x 224 x 32, kernel 3x3, stride 1, "same", 32 outputs, schedule A: n*1*5 + 4 <= 1024 gives
+n <= 204 and H*W <= 512 (2 buffers). nx = 16, xt = 14, yt = 14 gives W = H = 16, 256 slots, 16*16 parts.
 
 ### Schedule A (54 instructions)
 
@@ -519,7 +537,7 @@ If `again`: c = X*K*yt goes into the **first** instruction of L(0,1): its low 14
 | f 0 0 | ffffffff 0 0 | 2b080000 |
 | d 0 0 | same | 40000000 |
 
-Limits seen: Y*W*e = 966, ow*yt = 495, W = 85, K = 49, D = 8. A depth multiplier is not covered.
+Limits seen: Y*W*e = 1017 (limit probably 1024), ow*yt = 495, W = 201, nx = 197, K = 49, D = 8. A depth multiplier is not covered.
 
 ## Max pooling (22 instructions)
 
@@ -543,7 +561,8 @@ QUANT for max pooling
 d 0 0                       40000000
 ```
 
-Limits seen: Y*W = 1024, ow*yt = 504, W = 85, K = 49, D = 8.
+Limits seen: Y*W = 1024, ow*yt = 504, W = 225, nx = 89, K = 49, D = 8. The rings hold whole images in y, so pooling and depthwise
+need parts in x only if a few rows of the full width do not fit.
 
 ## Chains
 
@@ -567,16 +586,13 @@ real width to compute its padding. This is not necessary.
 1. Schedule A, one part, g = nt = 1, inside the simplest class. Then C. Then g = 2 for D = 2.
 2. Max pooling and depthwise, one part. Then chains.
 3. nt > 1, schedule B with q = r = 1, several parts in y.
-4. Compare every step with `ntcheck.py` or with `ntformat.py` before anything goes to the NPU.
+4. Parts in x (nx > 1). Schedule D for 1x1 with many outputs.
+5. Compare every step with `ntcheck.py` or with `ntformat.py` before anything goes to the NPU.
 
 Send only checked files to the NPU: a wrong address in a block can write to a wrong place.
 
 ## Not covered
 
-* Parts next to each other (in x). They use u32[11], [12] and [20] of the input block and [14] of
-  the output block. Needed when W is too large for one part: with schedule B and kernel 3x3, W must be 170 or less
-  to have 512 slots for one output row. The stock compiler also uses them for small sizes.
 * A convolution with 8 or fewer input channels that is compiled to 2 layers. Use the normal form.
-* A variant of the 1x1 convolution with 42 instructions, seen for some large outputs. Use C.
 * Average pooling, add, concat and all other operations.
 * Mirrored padding, dilation, groups, depth multiplier, batches, 16 bit values, compressed weights.

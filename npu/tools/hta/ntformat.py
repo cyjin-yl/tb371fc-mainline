@@ -165,10 +165,9 @@ def choose_conv(K, D, O, oh, ow, kh, kw, sh, sw, only=None):
             for nt in range(1, O + 1):
                 if O % nt: continue
                 T = O // nt; w = 32 * K * D * T; c = dict(nt=nt, yt=yt, nx=nx, ow=xt * nx)
-                if K * Dn == 1 and P * D <= 512 and n * T + O <= 982: c.update(schedule='C', g=g, q=1, r=1)
-                elif n * T + O > 400: continue
-                elif K * Dn > 1 and P * D <= 512 and w <= 1024: c.update(schedule='A', g=g, q=Dn, r=kh)
-                elif K * D > 1 and P <= 512 and 32 * T * K // kh <= 512: c.update(schedule='B', g=1, q=1, r=1)
+                if K * Dn == 1 and P * D <= 512 and n * T + O <= 1024: c.update(schedule='C', g=g, q=1, r=1)
+                elif 5 * n * T + 4 * O <= 1024 and K * Dn > 1 and P * D <= 512 and w <= 1024: c.update(schedule='A', g=g, q=Dn, r=kh)
+                elif 5 * n * T + 4 * O <= 2048 and K * D > 1 and P <= 512 and 32 * T * K // kh <= 512: c.update(schedule='B', g=1, q=1, r=1)
                 else: continue
                 best = cost, c; break
     if not best: raise Unsupported('no schedule fits')
