@@ -405,7 +405,8 @@ fn structure(graph: &str, dir: &Path, out: &str) -> Result<bool> {
     let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
     let mut other: Vec<String> = Vec::new();
     let (mut layer, mut words) = (0, 0);
-    if ours.len() != s.network.len() || c.constants.is_empty() {
+    // The header has the size of the file. The buffer of the sample is longer.
+    if ours.len() > s.network.len() || c.constants.is_empty() {
         other.push("size of the file".into());
     }
     let mut differs = |at: usize, fields: &[(&'static str, u32)], what: &dyn Fn() -> String| {
@@ -433,7 +434,13 @@ fn structure(graph: &str, dir: &Path, out: &str) -> Result<bool> {
             let size = word(&ours, start + code) as usize;
             for i in (0..size).step_by(4) {
                 // From the third row of 16 bytes on there is one instruction in each.
-                let tag = word(&ours, start + code + (i & !15) + 12);
+                let row = start + code + (i & !15);
+                // SHIFT has one of two places, and one of two first words.
+                let tag = match (word(&ours, row), word(&ours, row + 12)) {
+                    (0x5100_0000 | 0x1100_0000, 0x2820_0000 | 0x2824_0000) => 0x2820_0000,
+                    (_, 0x2820_0000) => 0,
+                    (_, tag) => tag,
+                };
                 let fields: &[(&str, u32)] = match (i >= 48, tag, i % 16) {
                     (true, 0x2820_0000, 4) => &[("shifts e1, e2", 0x7fe0)],
                     (true, 0x2b00_0000, 0) => &[("zero point of the input", 0xffff_0000)],
