@@ -43,7 +43,7 @@ def decisions(spec, net):
     for i, (l, (n, b, at)) in enumerate(zip(spec['layers'], layers)):
         inp = b[1 if l['op'] in ('dwconv', 'maxpool') else 2]
         if len(inp) < 35: raise nf.Unsupported('other input block')
-        if inp[20] or b[5][14]: raise nf.Unsupported('parts in x')
+        if inp[20] != b[5][14]: raise nf.Unsupported('parts in x differ')
         if l['op'] == 'conv':
             S = {39: 'C', 54: 'A', 57: 'B'}.get(n)
             if not S: raise nf.Unsupported('unknown schedule %d' % n)
@@ -51,8 +51,8 @@ def decisions(spec, net):
             kh = l.get('k', [3, 3])[0]; Dn = nf.up(depth(spec, i), 32) // g
             q = gr // g if S == 'B' else Dn
             ch.append(dict(schedule=S, g=g, nt=w[22] + 1, q=q, r=kh * Dn // q // (w[18] + 1) if S == 'B' else kh,
-                           yt=(b[5][15] & 0xffff) + 1, ow=b[5][7], nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
-        else: ch.append(dict(ow=b[5][7], nout=b[5][19] + 1, yt=(b[5][15] & 0xffff) + 1))
+                           yt=(b[5][15] & 0xffff) + 1, ow=b[5][11], nx=b[5][14] + 1, nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
+        else: ch.append(dict(ow=b[5][11], nx=b[5][14] + 1, nout=b[5][19] + 1, yt=(b[5][15] & 0xffff) + 1))
         for c, o in at.items():
             where[o + 16] = 'in' if b[c] is inp and i == 0 else 'out' if c == 5 and i == len(layers) - 1 else 'inter' if b[c] is inp or c == 5 else 'const'
     order = [where[r[0][0]] for r in recs][1:]
@@ -86,7 +86,7 @@ def compare(spec, net, consts, load, patches):
         r['load'] = load['flags'] == 44 and load['first'] == 64 + words(net[:64])[5] and load['layers'] == len(spec['layers']) and \
             sorted(p['loc'] for p in patches[:-1]) == want and patches[-1]['value'] == load['iova'] + load['size'] and patches[-1]['chunk'] == load['size']
     try: d = nf.network(spec, order=order, inter=mids)[0]; r['own'] = d == mine
-    except nf.Unsupported: r['own'] = False
+    except (nf.Unsupported, struct.error): r['own'] = False
     return r
 
 def corpus(d):
