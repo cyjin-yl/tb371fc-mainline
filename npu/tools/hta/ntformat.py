@@ -295,13 +295,14 @@ def planar(l, shape, ch, values, rng):
     ny = up(oh, yt); xs = up(xt, 32); Y = (yt - 1) * sh + kh
     if pt > yt * sh: h, pt, pb = h + pt + pb, 0, 0      # then the rows of the padding are in memory too
     # columns in memory: with the padding, or without it when the input unit makes it
-    wm = up(w, 32) if shift else up((ox - 1) * sw + kw, 32)
-    part = wm if shift else up((xt - 1) * sw + kw, 32); f = 2 * (part + shift); step = wm if xt % 32 else xs * sw
+    wm = up(w, 32) if shift else up((ox - 1) * sw + kw, 32)     # it can be less than the image: the rest is not in memory
+    if not shift and xt % 32: wm = max(wm, up(w, 32))
+    part = wm if shift or nx == 1 else up((xt - 1) * sw + kw, 32); f = 2 * (part + shift); step = wm if xt % 32 else xs * sw
     size = f * Y * d; nin = c.get('nin') or min(8, 2048 // size); nout = c.get('nout') or min(4, 30 // (yt * xs))
     if ch == {} and (not nin or not nout or 2 * K * d * T > 1024 or ow > 512): raise Unsupported('planar form: too large')
     s1 = left_columns(pl, sw) if shift else 0; s2 = SHIFT[s1] if shift else 0; lo = s1 - pl << 8 if shift else 0
     tag = 8 * yt * nout * xs
-    I = level(0, 0, xs, G, nx, ny, 2, ctl=0x80000000, s0=2 * sw, p0=hl(size, 0), p1=size * nx << 4)
+    I = level(0, 0, xs, G, nx, ny, 2, ctl=0x80000000, s0=2 * sw, p0=hl(size, 0), p1=size * nx % 2048 << 4)
     I += level(0, 1, kw, kh, d, yt, 9, tot=K * d * yt * xs * G - 1, ctl=0xc0800000 | nin - 1 << 24, s1=4, p0=hl(f * Y, f), p1=f * sh << 4, p2=0x80)
     for k in (0, 3): I[k] = (I[k][0] | lo,) + I[k][1:]
     I += level(1, 0, xs, G, nx, ny, 2, s1=1, p0=hl(0, K * d))
@@ -507,7 +508,7 @@ def edgepool(l, shape, rng, ch):
     I += level(0, 1, ow, 1, yt, ny, 11, ctl=0x200000, s0=sw, p0=hl(W * sh, 0), p1=W * sh * yt << 4)
     more = sh < kh and ny > 1
     I += level(0, 2, kw, kh, 1, 1, 9, tot=ow * K * (yt + (kh - 1) // sh if more else yt) - 1, ctl=0x40400000 | nin - 1 << 24, s0=1, p0=hl(1, W), p2=0x80)
-    I += level(1, 0, nx, D, 1, 1, 2, ctl=0x80000000, s0=size * ny, p0=hl(0, size * ny * nx))
+    I += level(1, 0, nx, D, 1, 1, 2, ctl=0x80000000, s0=size * ny % 2048, p0=hl(0, size * ny * nx % 2048))
     # strides of the weights are in bytes here; 16 bits each, one after the other from bit 1 of s
     I += level(1, 1, ow, 1, yt, ny, 11, ctl=0x80100000, s1=2 * K | (row & 1) << 17, p0=row >> 1 | (row & 1) << 15 | row >> 1 << 16, p1=size << 4)
     I += level(1, 2, kw, kh, 1, 1, 9, tot=part * K - 1, ctl=0xc1800000, s1=2 | (kw & 1) << 17, p0=kw >> 1 | (K & 1) << 31, p1=K >> 1, p2=0x80)
