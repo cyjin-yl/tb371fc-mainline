@@ -4,9 +4,10 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 
 ## On the tablet
 
-- Image **`hap4`** in `recovery_a` (sha256 `1846ea8c…5f01d1d`): v7.3.10 with every patch up to 0077. Flashed and booted on 2026-12-24.
-- Rollback: `~/tb-update/recovery_a-before-tb371fc-hap4.img` on the tablet (that is `hap3`: the same without patch 0077, so the fingerprint program fails after about 15 starts).
-- After the boot: no failed unit, not tainted, five kernel lines at warning level or above.
+- Image **`std1`** in `recovery_a` (sha256 `508d4ffd…aef795a7`): v7.3.10 with every patch up to 0082, the Fedora options in `configs/` and the boot menu with `patches/tb-bootmenu`. Flashed and booted on 2026-12-24.
+- Rollback: `~/tb-update/recovery_a-before-tb371fc-std1.img` on the tablet (that is `hap4`, patches to 0077). It has no cover switch, because `tb-cover` is gone; touch still works through the udev rule for old kernels.
+- After the boot: no failed unit, not tainted, six kernel lines at warning level or above. New is one `qcom_smd_qrtr ... invalid ipcrouter packet` when the sensor DSP starts (11 s); sensors and cover work, the cause is not known.
+- Tried by the user on this image: touch in the corners, the cover (locks, screen off and on), unlocking the lock screen with the finger.
 - **The memory-load hang is solved** since v7.3.10 ([the cause](hang-testing.md#the-cause)). No work is open on it. If a freeze ever comes back, first check that the DTB comes from the same build as the kernel.
 
 ## What works, and how it is known
@@ -26,7 +27,7 @@ State of 2026-12-24, 18:25. Read this first when you take over. How each point w
 
 ## Open, in this order
 
-1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed. With the enrolled finger `fprintd-verify` gave no match, then a match; another finger gave no match. The login by finger is switched on (`authselect`, `/etc/dconf/db/local.d/50-tb371fc-fingerprint`; the old state is in `~/tb-update/authselect-before-fp`). Next: try the lock screen, count refusals, enrol through GNOME. Protocol and plan: [fingerprint.md](fingerprint.md).
+1. **Fingerprint reader.** Our `libfprint` driver ([`userspace/libfprint-tb371fc`](../userspace/libfprint-tb371fc/)) is installed. With the enrolled finger `fprintd-verify` gave no match, then a match; another finger gave no match. The login by finger is switched on (`authselect`, `/etc/dconf/db/local.d/50-tb371fc-fingerprint`; the old state is in `~/tb-update/authselect-before-fp`). Unlocking the lock screen works (user, 2026-12-24). Next: count refusals, enrol through GNOME. Protocol and plan: [fingerprint.md](fingerprint.md).
 2. **Hall sensor as a kernel driver** that reports the lid switch, in place of the `tb-cover` service. Then suspend on closing and wake on opening ([sensors.md](sensors.md)).
 3. **Recheck** pen charging and sound by ear on the current image.
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.

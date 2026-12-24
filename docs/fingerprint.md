@@ -142,7 +142,7 @@ The simulation answers as we understand the program, so it shows only that our s
 
 ### To switch it on
 
-Done on this tablet on 2026-12-24. Unlocking on the lock screen and the login screen has not been tried yet.
+Done on this tablet on 2026-12-24. Unlocking the lock screen works (tried by the user on the same day). The login screen after a boot asks for the password, which also opens the keyring.
 
 1. **Kernel with patch 0077.** Image `hap3` has 0076. There the program fails after about 15 starts of the sensor, until the module is loaded again.
 2. **Take over the enrolled finger** instead of enrolling again. `fprintd` wants a name for it, and only its owner knows which one it is:
