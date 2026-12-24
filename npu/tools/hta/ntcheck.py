@@ -13,24 +13,35 @@ import ntformat as nf
 
 def words(b): return struct.unpack('<%dI' % (len(b) // 4), b[:len(b) // 4 * 4])
 
+def chunks(net):
+    """[(place in the file, words)]"""
+    h = words(net[:64]); at = 64; out = []
+    while at:
+        after = words(net[at:at + 64])[1]; out.append((at, words(net[at:after or h[10]]))); at = after
+    return out
+
 def parse(net):
-    """layers [(instruction count, {channel: block words}, {channel: offset of block})], relocation records"""
-    c = words(net[64:64 + words(net[:64])[5]]); n, at = c[3] >> 16, 16; layers = []
-    for i in range(n):
-        size = c[at]; code = [c[j:j + 4] for j in range(at + 12, at + size // 4, 4)]
-        layers.append([next(k for k, x in enumerate(code) if x[3] == 0x40000000) + 1, {}, {}]); at += size // 4
-    p = c[8] // 4; cur = -1
-    for _ in range(c[7] >> 16):
-        x = c[p]; p += 1
-        if x == 0x480: cur += 1
-        if x & 0xffff in (0x801, 0x803):
-            if x & 2:
-                o = c[6] + c[p]; layers[cur][1][x >> 16] = c[o // 4:(o + c[o // 4]) // 4]; layers[cur][2][x >> 16] = o
-            p += 1
+    """layers [(instruction count, {channel: block words}, {channel: place of the block in the file})], relocation records"""
+    layers = []; begin = chunks(net)
+    for base, c in begin:
+        cur = len(layers) - 1; at = 16
+        for i in range(c[3] >> 16):
+            size = c[at]; code = [c[j:j + 4] for j in range(at + 12, at + size // 4, 4)]
+            layers.append([next(k for k, x in enumerate(code) if x[3] == 0x40000000) + 1, {}, {}]); at += size // 4
+        p = c[8] // 4
+        for _ in range(c[7] >> 16):
+            x = c[p]; p += 1
+            if x == 0x480: cur += 1
+            if x & 0xffff in (0x801, 0x803):
+                if x & 2:
+                    o = c[6] + c[p]; layers[cur][1][x >> 16] = c[o // 4:(o + c[o // 4]) // 4]; layers[cur][2][x >> 16] = base + o
+                p += 1
     recs = []; o = words(net[:64])[10]
     for i in range(words(net[:64])[8]):
-        size, _, _, k = struct.unpack_from('<HHIH', net, o)
-        recs.append([struct.unpack_from('<II', net, o + 20 + 18 * j) for j in range(k)]); o += size
+        size, _, _, k = struct.unpack_from('<HHIH', net, o); recs.append([])
+        for j in range(k):
+            n, _, _, _, loc, v = struct.unpack_from('<IHHHII', net, o + 10 + 18 * j); recs[-1].append((begin[n - 1][0] + loc, v))
+        o += size
     return layers, recs
 
 def decisions(spec, net):
@@ -56,7 +67,7 @@ def decisions(spec, net):
                 if n != 24: raise nf.Unsupported('other form of add')
                 a = b[1][17]
                 begin = [T[s] if q is None else spot(i, 5) for s, q, i in zip(src, copies, at)]; first = begin[1][1] < begin[0][1]
-                c.update(first=int(first), a=a, gap=b[1][15], nin=b[1][29] + 1, nout=b[5][19] + 1, e=code_steps(net, k), at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
+                c.update(first=int(first), a=a, gap=b[1][15], nin=b[1][29] + 1, nout=b[5][19] + 1, e=(code(net, k)[10][3] & 0x3ffff) >> 6, at=spot(k, 0)[1]); T.append(spot(k, 5)); k += 1
             elif any(depth(spec, j, s) % 32 for s in src[:-1]):
                 mine.append((j, dict(op='conv', k=[1, 1]), k, False)); T.append(spot(k, 5)); k += 1
             elif j == len(spec['layers']) - 1:
@@ -87,7 +98,10 @@ def decisions(spec, net):
                            yt=(b[5][15] & 0xffff) + 1, ow=b[5][11], nx=b[5][14] + 1, nin=inp[29] + 1, nw=w[29] + 1, nout=b[5][19] + 1))
             if joint['op'] == 'concat': ch[_]['pack'] = x
             else: ch[_] = x
-        else: ch[_] = pooled(i, b[5])
+        else:
+            ch[_] = pooled(i, b[5])
+            if l['op'] == 'dwconv' and not wide.get(_ - 1): ch[_]['e'] = 1 + (inp[2] >> 19 & 1)
+            if n == 26 and ch[_]['yt'] <= l.get('k', [2, 2])[0]: ch[_]['again'] = code(net, i)[3][3] & 0x3fff0 != 0
     # which record is for which tensor
     kind = {}
     for i, (n, b, at) in enumerate(layers):
@@ -98,16 +112,21 @@ def decisions(spec, net):
     for j in range(len(recs)):
         if kind[j] == {'in'}: order.append('in%d' % seen); seen += 1
         else: order.append('inter' if len(kind[j]) == 2 else next(iter(kind[j])))
-    info = nf.network(spec, ch, values=lambda w, n, bits=8: [0] * n, order=order)[2]
+    info = nf.network(spec, ch, values=lambda w, n, bits=8: [0] * n, order=order, cuts=cuts(net))[2]
     if seen != ni: raise nf.Unsupported('unused input')
     mids = [place[loc][1] - o for loc, o in info['first'] if loc in place]
     return ch, order, mids if len(mids) == len(info['first']) else None
 
-def code_steps(net, k):
-    """slots at once of an add layer: from the stride of its output loop"""
-    c = words(net[64:64 + words(net[:64])[5]]); at = 16
+def code(net, k):
+    """instructions of layer k"""
+    for _, c in chunks(net):
+        if k < c[3] >> 16: break
+        k -= c[3] >> 16
+    at = 16
     for _ in range(k): at += c[at] // 4
-    return (c[at + 12 + 4 * 10 + 3] & 0x3ffff) >> 6
+    return [c[j:j + 4] for j in range(at + 12, at + c[at] // 4, 4)]
+
+def cuts(net): return [c[3] >> 16 for _, c in chunks(net)]
 
 def planar(l, b, c):
     """decisions of a convolution with few channels, from the blocks of its two layers"""
@@ -131,22 +150,22 @@ def compare(spec, net, consts, load, patches):
     ch, order, mids = decisions(spec, net)
     for c in ch:        # the weights of an add are a free decision too
         if c and 'at' in c and consts: v = struct.unpack_from('<64h', consts, c['at']); c['w'] = v[0], v[32]
-    mine, c, info = nf.network(spec, ch, order=order, inter=mids)
+    mine, c, info = nf.network(spec, ch, order=order, inter=mids, cuts=cuts(net))
     # the sample has the constants (and intermediate) addresses filled in: do the same
     a = bytearray(mine); u = info['use']
     for k in ('const', 'inter'):
         if u[k]:
-            loc, v = u[k][0]; base = struct.unpack_from('<I', net, 64 + loc)[0] - v & 0xffffffff
+            loc, v = u[k][0]; base = struct.unpack_from('<I', net, loc)[0] - v & 0xffffffff
             if base & 0xfff: base = 1           # must be the start of a mapping
-            for loc, v in u[k]: struct.pack_into('<I', a, 64 + loc, base + v & 0xffffffff)
+            for loc, v in u[k]: struct.pack_into('<I', a, loc, base + v & 0xffffffff)
     r = dict(bytes=max(len(net), len(a)), at=[i for i in range(max(len(net), len(a))) if i >= len(net) or i >= len(a) or net[i] != a[i]])
     r['wrong'] = len(r['at']); r['cbytes'] = len(c)
     r['cwrong'] = sum(x != y for x, y in zip(c.ljust(len(consts or b''), b'\0'), (consts or b'').ljust(len(c), b'\0')))
     # arguments of the load call
     if load:
-        want = sorted(a for k in u if k[:2] in ('in', 'ou') and k != 'inter' for a, _ in u[k])
-        r['load'] = load['flags'] == 44 and load['first'] == 64 + words(net[:64])[5] and load['layers'] == len(info['layers']) and \
-            sorted(p['loc'] for p in patches[:-1]) == want and patches[-1]['value'] == load['iova'] + load['size'] and patches[-1]['chunk'] == load['size']
+        want = sorted(a for k, x in info['patches'].items() if k[:2] in ('in', 'ou') and k != 'inter' for a in x)
+        r['load'] = load['flags'] == 44 and load['first'] == 64 + info['first_chunk'] and load['layers'] == len(info['layers']) and \
+            sorted((p['chunk'], p['loc']) for p in patches[:-1]) == want and patches[-1]['value'] == load['iova'] + load['size'] and patches[-1]['chunk'] == load['size']
     try: d = nf.network(spec, order=order, inter=mids)[0]; r['own'] = d == mine
     except (nf.Unsupported, struct.error): r['own'] = False
     return r

@@ -39,6 +39,8 @@ def window(n, k, s, same):
 
 # ---- instructions -----------------------------------------------------------------------------
 def hl(hi, lo): return (hi << 4 & 0xffff) << 16 | lo << 4 & 0xffff
+def sign(z): return (z & 0x1ffff) >> 14        # upper 3 bits of the 17 bit zero point of the result
+def borrow(z): return -z >> 16 & 1             # the zero point of the input is subtracted; bit 16 of the 17 bit number -z
 def pair(x): return (x & 0xffff) * 0x10001
 
 def level(unit, lv, A, B, C, D, E, tag=0, tot=0, ctl=0, s0=0, s1=0, p0=0, p1=0, p2=0):
@@ -248,7 +250,7 @@ def conv(l, shape, rng, ch, values):
               (0x01541401, 0xfeabebff, 0x4012 if few else 0x12, 0x29000000), (0x01541400, 0xfeabebff, 0x5036, 0x29040000)]
     else:
         I += [(0x55050021, 0xaafaffc0, 0x1090bf, 0x28000000), shift + (0x28200000,), (0x01541400, 0xfeabebff, 0x4012, 0x29000000), (0x55050069, 0xaafaffc0, 0xbf, 0x2a000000)]
-    I += [((-zi & 0xffff) << 16 | (0x1311 if S == 'B' else 0x111), (zo << 18 | -2 * zw & 0x3ffff | (zi > 0)) & NONE, 0x80000 | mul << 3, 0x2b000000), (NONE, 0, 0, 0x2b080000)] + END
+    I += [((-zi & 0xffff) << 16 | (0x1311 if S == 'B' else 0x111), (zo << 18 | -2 * zw & 0x3ffff | borrow(zi)) & NONE, 0x80000 | mul << 3 | sign(zo), 0x2b000000), (NONE, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     groups = q * g if small else D
     bi = load_input((0x08008641 if nx > 1 else 0x08008a41) | 2 * groups - 1 << 20 | (0x20000000 if g == 2 else 0), w, D, H, W, pads, nin, zi, groups, nx, ow * sw)
@@ -322,7 +324,7 @@ def planar(l, shape, ch, values, rng):
     I += [(0x7a1, 0xffffff80, 0x1074ff + (sw - 1 << 8), 0x24000000), (0x7a1, 0xffffff80, 0x14ff, 0x25000000), (0xa8021, 0xfff57f80, 0xd4ff, 0x26000000),
           (0xa8021, 0xfff57f80, 0x14618ff, 0x27000008), (0xa8061, 0xfff57f80, 0xc610ff, 0x27040008), (0x150021, 0xffeaff80, 0x1f080ff, 0x28000000),
           (0x11000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000), (0x5400, 0xffffabfe, 0x4003, 0x29000000), (0x150061, 0xffeaff80, 0xff, 0x2a000000),
-          ((-zi & 0xffff) << 16 | 0x111, z16 << 18 & NONE | -2 * zw & 0x3ffff | (zi > 0), 0x80000 | mul << 3 | (z16 & 0xffff) >> 14, 0x2b000000), (NONE, 0, 0, 0x2b080000)] + END
+          ((-zi & 0xffff) << 16 | 0x111, z16 << 18 & NONE | -2 * zw & 0x3ffff | borrow(zi), 0x80000 | mul << 3 | sign(z16), 0x2b000000), (NONE, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     bi = [0] * 32; bi[0] = 0x80; bi[2] = 0x886c1; bi[7] = NONE; bi[9] = bi[10] = step; bi[17] = wm; bi[11] = yt * sh * wm; bi[12] = (yt * sh - pt) * wm
     bi[13] = bi[14] = h * wm * d; bi[15] = h * wm; bi[16] = pair(part - 1); bi[18] = nx - 1; bi[19] = pair(Y - 1); bi[20] = ny - 1; bi[21] = pair(d - 1)
@@ -372,7 +374,7 @@ def wide_pool(l, x, ch):
     J += level(3, 1, 2, ow, oh2, nx, 25, tot=2 * part - 1, ctl=0x40100000 | nout - 1 << 24, s1=33, p0=hl(ow, 1), p1=ow * oh2 % 1024 << 4, p2=0x80)
     J += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x10c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x104420ff, 0x27040008),
           (0x50021, 0xfffaff80, 0x80ff, 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000), (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
-          ((-z16 & 0xffff) << 16 | 0x1001, zero(outr) << 18 & NONE | (z16 > 0), 0x80000 | mul << 3, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
+          ((-z16 & 0xffff) << 16 | 0x1001, zero(outr) << 18 & NONE | borrow(z16), 0x80000 | mul << 3 | sign(zero(outr)), 0x2b000000), (1, 0, 0, 0x2b080000)] + END
     y = Layer(); y.code = J; bo = store(0xa601, ow, yt, T, 1, part, 0x20000000, nout, nx); bo[12] = T - 1
     bi = load_wide(0x813a601 if T == 1 else 0x3a601, x, W, Y, pads, nin, 0, nx, ow * sw); split_wide(bi, bo, row, Y, my, ny, pads[0])
     y.blocks = [(1, bi, 'in'), (5, bo, 'out')]; y.cmds = START + [BLK(1), BLK(5), 0x70409, CAL, 0x10404, 0x10408, 0x50408, 0x402, 0x80404] + TAIL
@@ -400,7 +402,7 @@ def wide_dwconv(l, x, ch, values):
           (0x28021, 0xfffd7f80, 0xe0ff if two else 0xa0ff, 0x26000000), (0x28021, 0xfffd7f80, 0x14618ff if two else 0x94618ff, 0x27000008), (0x28061, 0xfffd7f80, 0xc610ff if two else 0x8c610ff, 0x27040008),
           (0x50021, 0xfffaff80, 0x3080ff if two else 0x1080ff, 0x28000000), (0x51000000, 0x70000 | (e1 if two else e1 + 4) << 10 | e2 << 5, 0, 0x28200000),
           (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
-          ((-z16 & 0xffff) << 16 | 0x1111, (zo << 18 | -2 * zw & 0x3ffff | (z16 > 0)) & NONE, 0x80000 | mul << 3, 0x2b000000), (0xf if two else NONE, 0, 0, 0x2b080000)] + END
+          ((-z16 & 0xffff) << 16 | 0x1111, (zo << 18 | -2 * zw & 0x3ffff | borrow(z16)) & NONE, 0x80000 | mul << 3 | sign(zo), 0x2b000000), (0xf if two else NONE, 0, 0, 0x2b080000)] + END
     y = Layer(); y.code = I; bw = load_const(0x8a601, K, nw); bw[15] = bw[17] = K * D; bw[18] = D - 1
     bo = store(0xa609, ow, yt, D, 1, part, 0x20000000 | D << 7, nout, nx); bo[12] = D - 1
     bi = load_wide(0x813a641 if D == 1 else 0x3a641, x, W, Y, pads, nin, z16, nx, ow * sw); split_wide(bi, bo, row, Y, my, ny, pads[0])
@@ -417,8 +419,8 @@ def dwconv(l, shape, rng, ch, values):
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
     if l.get('mult', 1) != 1: raise Unsupported('depth multiplier')
     D = up(d, 32); K, n = kh * kw, oh * ow
-    e = 2 if ow % 2 == 0 and sw == 1 else 1     # output columns made together
-    if ch.get('yt') and e == 2:                 # two only if the window fits then
+    e = ch.get('e') or (2 if ow % 2 == 0 and sw == 1 else 1)     # output columns made together
+    if ch.get('yt') and e == 2 and not ch.get('e'):      # two only if the window fits then
         yt = ch['yt']; Y = (yt - 1) * sh + kh
         if (up(Y, sh) * sh if yt < oh or kh < sh and up(Y, sh) * sh < h else Y) * W * 2 > 1024: e = 1
     X = ow // e
@@ -442,7 +444,7 @@ def dwconv(l, shape, rng, ch, values):
           (0x28021, 0xfffd7f80, 0xe0ff if two else 0xa0ff, 0x26000000), (0x28021, 0xfffd7f80, 0x14618ff if two else 0xd4618ff, 0x27000008), (0x28061, 0xfffd7f80, 0xc610ff if two else 0xcc610ff, 0x27040008),
           (0x50021, 0xfffaff80, 0x3080ff if two else 0x1080ff, 0x28000000), (0x51000000, 0x70000 | (e1 if two else e1 + 5) << 10 | e2 << 5, 0, 0x28200000),
           (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
-          ((-zi & 0xffff) << 16 | 0x1111, (zo << 18 | -2 * zw & 0x3ffff | (zi > 0)) & NONE, 0x80000 | mul << 3, 0x2b000000), (0xf if two else NONE, 0, 0, 0x2b080000)] + END
+          ((-zi & 0xffff) << 16 | 0x1111, (zo << 18 | -2 * zw & 0x3ffff | borrow(zi)) & NONE, 0x80000 | mul << 3 | sign(zo), 0x2b000000), (0xf if two else NONE, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     bw = load_const(0x8a601 if two else 0xa601, K, nw); bw[15] = bw[17] = K * D; bw[18] = D - 1
     bo = store(0xa609, ow, yt, D, 1, part, 0x20000000 | D << 7, nout, nx); bo[12] = D - 1
@@ -459,12 +461,12 @@ def pool(l, shape, rng, ch, average=False, out=None):
     """Max pooling; average pooling without padding; with a 1x1 window a copy, to another range if out is given"""
     ch = columns(l, shape, ch)
     h, w, d, kh, kw, sh, sw, oh, H, ow, W, pads, nx = head(l, shape, ch)
-    if average and any(pads): raise Unsupported('average pooling with padding')
+    if average and any(head(l, shape, {})[11]): raise Unsupported('average pooling with padding')
     D = up(d, 32); K, n = kh * kw, oh * ow
     yt, ny, Y, my, pads = rows(ch, h, H, W, kh, sh, oh, ow, pads, 1, average)
     P, oh2, part = my * Y * W, ny * yt, ow * yt
     nin, nout = min(16, 2048 // (Y * W)), min(16, 1024 // part)
-    first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); z = zero(rng); zo = zero(out or rng)
+    first, late = (yt <= kh, kh) if ny == 1 else (sh < kh, (kh - 1) // sh); first = ch.get('again', first); z = zero(rng); zo = zero(out or rng)
     e1, e2, m = requant(scale(rng), 1, out) if out else requant(scale(rng) / K, 1, rng) if average else (0, 1, 2)
     I = level(0, 0, oh2, nx, D, 1, 2, ctl=0x80040000, s0=sh * W, p0=hl(P * nx % 2048, P % 2048))
     I += level(0, 1, kw, kh, 1, ow, 9, tot=ow * K * (yt + late if first else yt) - 1, ctl=0xc0800000 | nin - 1 << 24, s0=1, p0=hl(1, W), p1=sw << 4, p2=0x80)
@@ -480,7 +482,7 @@ def pool(l, shape, rng, ch, average=False, out=None):
     else:
         I += [(0x7a1, 0xffffff80, 0x1014ff, 0x24000000), (0x28021, 0xfffd7f80, 0x14c420ff, 0x27000008), (0x28061, 0xfffd7f80, 0x144420ff, 0x27040008), (0x50021, 0xfffaff80, 0xc0ff, 0x28000000)]
     I += [shift, (0x1400, 0xffffebfe, 0x4013, 0x29000000), (0x50061, 0xfffaff80, 0xff, 0x2a000000),
-          ((-z & 0xffff) << 16 | (0x1011 if average else 0x1001), (zo << 18 | (z > 0)) & NONE, 0x80000 | m << 3, 0x2b000000), (NONE if average else 1, 0, 0, 0x2b080000)] + END
+          ((-z & 0xffff) << 16 | (0x1011 if average else 0x1001), (zo << 18 | borrow(z)) & NONE, 0x80000 | m << 3 | sign(zo), 0x2b000000), (NONE if average else 1, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     bo = store(0xa601, ow, yt, D, 1, part, 0x20000000, nout, nx); bo[12] = D - 1
     x.blocks = [(1, load_input(0x0810a641 if average else 0x0810a601, w, D, Y, W, pads, nin, z if average else 0, 1, nx, ow * sw), 'in')] + ([(0, load_const(0x8401, 1, 8), 'bias')] if average else []) + [(5, bo, 'out')]
@@ -508,9 +510,11 @@ def edgepool(l, shape, rng, ch):
     seen = {count(y, x) for y in range(oh) for x in range(cols)}; L = math.lcm(*seen); lo = 0
     if L > 1 << 24 and not ch.get('large'): raise Unsupported('average of many different counts')     # the stock compiler writes the factor 0
     if L // min(seen) > 255: lo = 1 / max(seen); L = 255 / (1 / min(seen) - lo)
-    zw = -rnd(lo * L); z = zero(rng); m, e2 = rnd(32768 / L), 15
+    # single precision decides the ties
+    step = f32((f32(1 / min(seen)) - f32(lo)) / 255) if lo else 1 / L
+    zw = -rnd(f32(f32(lo) / step)); z = zero(rng); m, e2 = rnd(32768 / L), 15
     while m % 2 == 0 and e2 > 1: m //= 2; e2 -= 1
-    weight = lambda y, x: (rnd(L / count(y, x)) if y < oh and x < cols else 0) + zw & 255
+    weight = lambda y, x: (rnd(f32(f32(1 / count(y, x)) / step)) if y < oh and x < cols else 0) + zw & 255
     I = level(0, 0, nx, D, 1, 1, 2, s0=R(P), p0=hl(0, R(P * nx)))
     I += level(0, 1, ow, 1, yt, ny, 11, ctl=0x200000, s0=sw, p0=hl(W * sh, 0), p1=W * sh * yt << 4)
     more = sh < kh and ny > 1
@@ -524,7 +528,7 @@ def edgepool(l, shape, rng, ch):
     I += level(3, 1, 1, ow, oh2, nx, 25, tot=part - 1, ctl=0x40100000 | nout - 1 << 24, s0=1, s1=1, p0=hl(ow, 1), p1=R(ow * oh2) << 4, p2=0x80)
     I += [(0x7a1, 0xffffff80, 0x1018ff, 0x24000000), (0x7a1, 0xffffff80, 0x1068ff, 0x25000000), (0x2800021, 0xfd7fff80, 0x44610ff, 0x27000008), (0x2800061, 0xfd7fff80, 0x4c610ff, 0x27040008),
           (0x5000021, 0xfaffff80, 0xc0ff, 0x28000000), (0x11000000, 0x70000 | e2 << 5, 0, 0x28200000), (0x140000, 0xffebfffe, 0x4013, 0x29000000), (0x5000061, 0xfaffff80, 0xff, 0x2a000000),
-          ((-z & 0xffff) << 16 | 0x1011, (z << 18 | -2 * zw & 0x3ffff | (z > 0)) & NONE, 0x80000 | m << 3, 0x2b000000), (1, 0, 0, 0x2b080000)] + END
+          ((-z & 0xffff) << 16 | 0x1011, (z << 18 | -2 * zw & 0x3ffff | borrow(z)) & NONE, 0x80000 | m << 3 | sign(z), 0x2b000000), (1, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     bw = load_const(0xa601, size, 2); bw[9] = bw[10] = 0; bw[15] = bw[17] = size; bw[18] = D - 1; bw[22] = nx * ny - 1
     if nx * ny > 1: bw[13] = bw[14] = size
@@ -537,10 +541,14 @@ def edgepool(l, shape, rng, ch):
     return x
 
 def weight_pair(sa, sb):
-    """Two 16 bit weights in the ratio of the scales (own choice; the stock compiler uses other pairs)"""
+    """Two 16 bit weights in the ratio of the scales. The stock compiler takes the same pair in 170 of 178 samples"""
     big, small = max(sa, sb), min(sa, sb)
-    m = min(range(8192, 0, -1), key=lambda m: abs(rnd(m * small / big) / m - small / big)); n = rnd(m * small / big)
-    return (m, n) if sa >= sb else (n, m)
+    if big == small: return 1, 1
+    r = f32(small / big); top = 65535
+    while top * (1 + r) >= 16384: top = top * 7 // 8
+    n = lambda m: rnd(f32(f32(m * r) + .5) - .5) or 1
+    m = min(range(top, 0, -1), key=lambda m: abs(f32(n(m) / m) - r))         # the largest of the best
+    return (m, n(m)) if sa >= sb else (n(m), m)
 
 def slots(shape): return shape[0] * (shape[3] if len(shape) > 3 else shape[1]) * up(shape[2], 32)
 def add_parts(N, ch):
@@ -561,7 +569,7 @@ def add(l, shape, rngs, ch, values):
     I += level(3, 0, R, nout, up(m, nout), 1, 24, tot=R - 1, ctl=0x40000000 | nout - 1 << 24, s0=e, s1=1, p0=hl(0, a), p2=0x80)
     I += [(0x7a1, 0xffffff80, 0x10a0ff if e == 2 else 0x1000ff, 0x24000000), (0x7a1, 0xffffff80, 0x10ff, 0x25000000), (0xa1, 0xffffff00, 0xd0ff, 0x26000000), (0xa1, 0xffffff00, 0x14618ff, 0x27000008),
           (0xe1, 0xffffff00, 0xc610ff, 0x27040008), (0x121, 0xfffffe80, 2 * e - 1 << 20 | 0x80ff, 0x28000000), (0x51000000, 0x70000 | e1 << 10 | e2 << 5, 0, 0x28200000),
-          (4, 0xfffffffa, 0x4003, 0x29000000), (0x161, 0xfffffe80, 0xff, 0x2a000000), (0x111, zero(outr) << 18 & NONE, 0x80000 | mul << 3, 0x2b000000), ((1 << 2 * e) - 1, 0, 0, 0x2b080000)] + END
+          (4, 0xfffffffa, 0x4003, 0x29000000), (0x161, 0xfffffe80, 0xff, 0x2a000000), (0x111, zero(outr) << 18 & NONE, 0x80000 | mul << 3 | sign(zero(outr)), 0x2b000000), ((1 << 2 * e) - 1, 0, 0, 0x2b080000)] + END
     x = Layer(); x.code = I
     bi = [0] * 30; bi[0] = 0x78; bi[2] = 0x88601; bi[7] = NONE; bi[15] = gap; bi[16] = pair(a - 1); bi[17] = a; bi[18] = m - 1; bi[21] = pair(1); bi[29] = nin - 1
     if m > 1: bi[9] = bi[10] = a
@@ -580,6 +588,28 @@ OPS = {'conv': conv, 'dwconv': dwconv, 'maxpool': maxpool, 'avgpool': avgpool, '
 def tensor_bytes(x):
     if getattr(x, 'bytes', 0): return x.bytes
     shape = x.shape; return shape[0] * shape[3] * up(shape[2], 32) * 32
+
+CHUNK = 30720       # own choice; the longest chunk of the stock compiler has 30848 bytes
+
+class Chunk:
+    """Some layers with their code, blocks and commands"""
+    def __init__(self): self.code, self.dma, self.cmds, self.count, self.ncmd, self.nblk = b'', [], [], 0, 0, 0
+    def add(self, x):
+        """-> [(channel, place of the block, role)]"""
+        start = len(self.code); ins = list(x.code) + [(NONE,) * 4] * (1 - len(x.code) % 2); at = {}; blocks = []
+        self.code += struct.pack('<12I', len(ins) * 16 + 48, *[0] * 7, 1, 0, 0, 0) + b''.join(struct.pack('<4I', *y) for y in ins)
+        for chn, b, role in x.blocks: at[chn] = 4 * len(self.dma); blocks.append((chn, at[chn], role)); self.dma += b
+        for y in x.cmds: self.cmds += [y[1], start if y[0] == 'cal' else at[y[1] >> 16]] if isinstance(y, tuple) else [y]
+        self.ncmd += len(x.cmds); self.nblk += len(x.blocks); self.count += 1; return blocks
+    def size(self, x):
+        """length with one more layer"""
+        words = len(self.code) // 4 + 12 + 4 * (len(x.code) | 1) + len(self.dma) + sum(len(b) for _, b, _ in x.blocks) + 16
+        return up(up(words, 8) * 8 + len(self.cmds) + sum(2 if isinstance(y, tuple) else 1 for y in x.cmds), 8) * 32
+    def pack(self, number, follow, length):
+        self.dma_at = 64 + len(self.code); cmd_at = up(self.dma_at + 4 * len(self.dma), 32) * 32
+        c = struct.pack('<16I', number, follow, 0x30000 | length, self.count << 16 | 3, 64, self.nblk << 16 | 2, self.dma_at, self.ncmd << 16 | 1, cmd_at, *[0] * 7) + self.code
+        c = (c + struct.pack('<%dI' % len(self.dma), *self.dma)).ljust(cmd_at, b'\0') + struct.pack('<%dI' % len(self.cmds), *self.cmds)
+        return c.ljust(up(len(c), 32) * 32, b'\0')
 
 class Tensor:
     """at: 'in0', 'in1' .. or 'inter'; home: None or (tensor that holds it, offset in bytes, depth groups of the holder)"""
@@ -614,11 +644,12 @@ def joint_ranges(spec, T, choices):
             if not c and k >= n and spec['layers'][k - n]['op'] in ('conv', 'dwconv') and sum(f.count(k) for f in froms) == 1: wide[k] = j
     return wide
 
-def network(spec, choices=None, values=None, order=None, inter=None):
+def network(spec, choices=None, values=None, order=None, inter=None, cuts=None):
     """order: order of the relocation records; inter: offsets of the intermediate tensors in their
     buffer (default: one after the other). Inputs of a layer: 'from', numbers of tensors: first the
     network inputs, then the results of the layers. add and concat first make copies of their inputs
-    where needed; choices of these: {'copies': [None or choices of the copy, ..], ...}"""
+    where needed; choices of these: {'copies': [None or choices of the copy, ..], ...}
+    cuts: how many layers each chunk has (default: as many as fit)"""
     if values is None: from htasample import values
     T = [Tensor(s, spec.get('in_ranges', {}).get(str(i), spec.get('in_range', [0, 1])), 'in%d' % i) for i, s in enumerate(spec['inputs'])]
     n = len(T); wide = joint_ranges(spec, T, choices); steps = []                      # steps: (layer, tensors read, tensor written)
@@ -671,33 +702,28 @@ def network(spec, choices=None, values=None, order=None, inter=None):
         J.offset = inter[k] if inter else top; top = max(top, J.offset + up(J.size, 1024) * 1024)
     def spot(t): J, o = t.place(); return (J.at, (J.offset if J.at == 'inter' else 0) + o)
     names = ['in%d' % i for i in range(n)]; first = {}
-    code, dma, cmds, ncmd, nblk, consts, use = b'', [], [], 0, 0, b'', {k: [] for k in names + ['out', 'inter', 'const']}
+    consts, use = b'', {k: [] for k in names + ['out', 'inter', 'const']}; chunks = []; c = Chunk()
     for x, src, out in steps:
+        if c.count == cuts[len(chunks)] if cuts else c.count and c.size(x) > CHUNK: chunks.append(c); c = Chunk()
         consts = consts.ljust(up(len(consts), 256) * 256, b'\0')
-        x.start = len(code); ins = list(x.code) + [(NONE,) * 4] * (1 - len(x.code) % 2)
-        code += struct.pack('<12I', len(ins) * 16 + 48, *[0] * 7, 1, 0, 0, 0) + b''.join(struct.pack('<4I', *y) for y in ins)
-        at = {}
-        for chn, b, role in x.blocks:
-            at[chn] = 4 * len(dma); loc = 4 * len(dma) + 16
-            if role in ('in', 'out'): 
-                k, v = spot(src[0] if role == 'in' else out); use[k].append((loc, v)); J, o = out.place()
-                if role == 'out' and k == 'inter': first.setdefault(mids.index(J), (loc, o))
-            else: use['const'].append((loc, len(consts) + (len(x.consts[0]) if role == 'weights' else 0)))
-            dma += b; nblk += 1
-        for y in x.cmds:
-            ncmd += 1
-            if isinstance(y, tuple): cmds += [y[1], x.start if y[0] == 'cal' else at[y[1] >> 16]]
-            else: cmds.append(y)
+        for chn, loc, role in c.add(x):
+            at = len(chunks), loc + 16
+            if role in ('in', 'out'):
+                k, v = spot(src[0] if role == 'in' else out); use[k].append((*at, v)); J, o = out.place()
+                if role == 'out' and k == 'inter': first.setdefault(mids.index(J), (*at, o))
+            else: use['const'].append((*at, len(consts) + (len(x.consts[0]) if role == 'weights' else 0)))
         if x.consts: consts += x.consts[0] + x.consts[1]
-    dma_at = 64 + len(code); cmd_at = up(dma_at + 4 * len(dma), 32) * 32
-    chunk = struct.pack('<16I', 1, 0, 0x30000, len(L) << 16 | 3, 64, nblk << 16 | 2, dma_at, ncmd << 16 | 1, cmd_at, *[0] * 7) + code
-    chunk = (chunk + struct.pack('<%dI' % len(dma), *dma)).ljust(cmd_at, b'\0') + struct.pack('<%dI' % len(cmds), *cmds)
-    chunk = chunk.ljust(up(len(chunk), 32) * 32, b'\0')
+    chunks.append(c); body = b''; begin = []; sizes = [len(c.pack(0, 0, 0)) for c in chunks]
+    for i, c in enumerate(chunks):
+        begin.append(64 + len(body)); more = i + 1 < len(chunks)
+        body += c.pack(i + 1, begin[i] + sizes[i] if more else 0, sizes[i + 1] if more else 0)
+    place = lambda i, loc: chunks[i].dma_at + loc          # in the chunk
     order = order or [k for k in names + ['out', 'inter', 'const'] if use[k]]
     table = b''
     for i, k in enumerate(order):
-        table += struct.pack('<HHIH', 10 + 18 * len(use[k]), i, 0, len(use[k])) + b''.join(struct.pack('<IHHHII', 1, 4, 32, 0, dma_at + loc, v) for loc, v in use[k])
-    table = table.ljust(up(len(table), 32) * 32, b'\0'); nrec = len(order); csz = len(chunk)
-    head_ = struct.pack('<16I', 0x72417453, 64, 0x20001, 64 + csz + 130 * nrec + len(table), 1, csz, csz, 64 + csz + len(table), nrec, 130 * nrec, 64 + csz, nrec, len(table), 0, 0, 0)
-    use = {k: [(dma_at + a, v) for a, v in x] for k, x in use.items()}
-    return head_ + chunk + table, consts, dict(use=use, layers=L, order=order, inter_size=top, first=[(dma_at + a, o) for a, o in map(first.get, range(len(mids)))])
+        table += struct.pack('<HHIH', 10 + 18 * len(use[k]), i, 0, len(use[k])) + b''.join(struct.pack('<IHHHII', c + 1, 4, 32, 0, place(c, loc), v) for c, loc, v in use[k])
+    table = table.ljust(up(len(table), 32) * 32, b'\0'); nrec = len(order); csz = len(body)
+    head_ = struct.pack('<16I', 0x72417453, 64, 0x20001, 64 + csz + 130 * nrec + len(table), len(chunks), sizes[0], max(sizes), 64 + csz + len(table), nrec, 130 * nrec, 64 + csz, nrec, len(table), 0, 0, 0)
+    patches = {k: [(c + 1, place(c, loc)) for c, loc, v in x] for k, x in use.items()}
+    use = {k: [(begin[c] + place(c, loc), v) for c, loc, v in x] for k, x in use.items()}        # places in the file
+    return head_ + body + table, consts, dict(use=use, patches=patches, first_chunk=sizes[0], layers=L, order=order, inter_size=top, first=[(begin[c] + place(c, loc), o) for c, loc, o in map(first.get, range(len(mids)))])
