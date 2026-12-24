@@ -1,0 +1,33 @@
+From b80206111db652d36de3faa003564520a14245d5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 00:16:33 +0000
+Subject: [PATCH 2/3] hexagonrpcd: listener: support method numbers above 31
+
+The scalars have five bits for the method. For method 31 and above they
+have 31, and the first number of the input has the real one. Until now only
+stat (31) was used, for which both are the same.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ hexagonrpcd/listener.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/hexagonrpcd/listener.c b/hexagonrpcd/listener.c
+index e298688..79bab1b 100644
+--- a/hexagonrpcd/listener.c
++++ b/hexagonrpcd/listener.c
+@@ -220,6 +220,13 @@ static int invoke_requested_procedure(size_t n_ifaces,
+ 	uint32_t method = REMOTE_SCALARS_METHOD(sc);
+ 	int ret;
+ 
++	/*
++	 * There are only five bits for the method. The highest value means that
++	 * the first number of the input has the method.
++	 */
++	if (method == 31 && REMOTE_SCALARS_INBUFS(sc) && decoded[0].s >= 4)
++		method = *(const uint32_t *) decoded[0].p;
++
+ 	if (sc & 0xff) {
+ 		fprintf(stderr, "Handles are not supported, but got %u in, %u out\n",
+ 				(sc & 0xf0) >> 4, sc & 0xf);

@@ -18,6 +18,12 @@ path = ["patches/**", "configs/tb371fc_defconfig", "configs/perf/*.config", "npu
 SPDX-FileCopyrightText = "The authors named in the files, and the Linux kernel contributors"
 SPDX-License-Identifier = "GPL-2.0-only"
 
+# hexagonrpcd keeps its licence
+[[annotations]]
+path = "patches/hexagonrpc/**"
+SPDX-FileCopyrightText = "2023 The Sensor Shell Contributors, and the authors named in the files"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
 # Keyword spotter from Alibaba, see tools/asr/npu/NOTICE
 [[annotations]]
 path = "tools/asr/npu/**"
