@@ -1,6 +1,22 @@
 # Handoff: current state
 
-State of 2026-12-25, 04:30. Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
+State of 2026-12-25, 13:00 (UTC+8). Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
+
+## Who can take what
+
+Each issue has the goal, what to read, a checklist and the rules. Tick a point there when it is done, and write the reason into the page of its area.
+
+| Area | Issue |
+|---|---|
+| Checks on the tablet: suspend, cover, on-screen keyboard | [#14](https://github.com/cyjin-yl/tb371fc-mainline/issues/14) |
+| SELinux to enforcing | [#15](https://github.com/cyjin-yl/tb371fc-mainline/issues/15) |
+| Charging, USB 3, DisplayPort, autofocus | [#16](https://github.com/cyjin-yl/tb371fc-mainline/issues/16) |
+| Differences to the stock system | [#17](https://github.com/cyjin-yl/tb371fc-mainline/issues/17) |
+| Open NPU compiler | [#18](https://github.com/cyjin-yl/tb371fc-mainline/issues/18) |
+| Upstream and clean-up | [#19](https://github.com/cyjin-yl/tb371fc-mainline/issues/19) |
+| macOS login screen in QEMU | [tb371fc-index #1](https://github.com/cyjin-yl/tb371fc-index/issues/1) |
+
+**The tablet has been off the network since about 04:00 (UTC+8) on 2026-12-25**, so nothing below was checked after that.
 
 ## On the tablet
 
