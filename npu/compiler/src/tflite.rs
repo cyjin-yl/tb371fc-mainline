@@ -677,9 +677,12 @@ impl ShapeKind {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PendingPad {
     src: i32,
+    scale_tensor: i32,
+    src_name: Option<String>,
+    src_range: Range,
     top: u32,
     bottom: u32,
     left: u32,
@@ -802,6 +805,331 @@ impl<'a> Writer<'a> {
             })
             .collect();
         Ok((vals, scales))
+    }
+
+    /// Broadcast a 1-wide or 1-high axis to length `target` using exact Copy + Interleave.
+    fn emit_broadcast_1d(
+        &mut self,
+        src: &str,
+        dims: (i32, i32, i32),
+        target: i32,
+        vertical: bool,
+    ) -> Result<String> {
+        if target == 1 {
+            return Ok(src.to_string());
+        }
+        let mut cache: HashMap<i32, String> = HashMap::new();
+        cache.insert(1, src.to_string());
+        fn build(
+            w: &mut Writer,
+            cache: &mut HashMap<i32, String>,
+            dims: (i32, i32, i32),
+            n: i32,
+            vertical: bool,
+        ) -> Result<String> {
+            if let Some(name) = cache.get(&n) {
+                return Ok(name.clone());
+            }
+            let (h, wid, d) = dims;
+            let (parts, stride) = if n % 2 == 0 {
+                let a = build(w, cache, dims, n / 2, vertical)?;
+                (vec![a.clone(), a], 2)
+            } else if n % 3 == 0 {
+                let a = build(w, cache, dims, n / 3, vertical)?;
+                (vec![a.clone(), a.clone(), a], 3)
+            } else {
+                let a = build(w, cache, dims, (n + 1) / 2, vertical)?;
+                let b = build(w, cache, dims, n / 2, vertical)?;
+                (vec![a, b], 2)
+            };
+            let name = w.fresh("bcast");
+            let (sy, sx, oh, ow) = if vertical { (stride, 1, n, wid) } else { (1, stride, h, n) };
+            writeln!(
+                w.out.text,
+                "interleave name={name} from={} stride={sy},{sx} size={oh},{ow}",
+                parts.join(","),
+            )
+            .unwrap();
+            w.push_size((oh, ow, d));
+            cache.insert(n, name.clone());
+            Ok(name)
+        }
+        build(self, &mut cache, dims, target, vertical)
+    }
+
+    /// 1D bilinear upsampling along one axis (`vertical` = H axis, else W axis) for integer factor `s >= 2`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bilinear_1d(
+        &mut self,
+        src: &str,
+        dims: (i32, i32, i32),
+        in_range: Range,
+        factor: i32,
+        vertical: bool,
+        align_corners: bool,
+        half_pixel: bool,
+    ) -> Result<(String, (i32, i32, i32))> {
+        let (h, wid, d) = dims;
+        let n = if vertical { h } else { wid };
+        if factor == 1 {
+            return Ok((src.to_string(), dims));
+        }
+        let make_dims = |new_n: i32| if vertical { (new_n, wid, d) } else { (h, new_n, d) };
+        let k_str = if vertical { "2,1" } else { "1,2" };
+        let (sy, sx) = if vertical { (factor, 1) } else { (1, factor) };
+
+        if align_corners {
+            let mut cur_name = src.to_string();
+            let mut cur_n = n;
+            let mut rem = factor;
+            while rem % 2 == 0 {
+                let next_n = 2 * cur_n - 1;
+                let mid = self.fresh("bil_m");
+                writeln!(
+                    self.out.text,
+                    "avgpool name={mid} from={cur_name} kernel={k_str} stride=1,1 padding=valid"
+                )
+                .unwrap();
+                self.push_size(make_dims(cur_n - 1));
+                let out_name = self.fresh("bil");
+                let (oh, ow, _) = make_dims(next_n);
+                let (s_y, s_x) = if vertical { (2, 1) } else { (1, 2) };
+                writeln!(
+                    self.out.text,
+                    "interleave name={out_name} from={cur_name},{mid} stride={s_y},{s_x} size={oh},{ow}"
+                )
+                .unwrap();
+                self.push_size((oh, ow, d));
+                cur_name = out_name;
+                cur_n = next_n;
+                rem /= 2;
+            }
+            if rem > 1 {
+                let next_n = rem * (cur_n - 1) + 1;
+                let mut phases = Vec::with_capacity(rem as usize);
+                phases.push(cur_name.clone());
+                let w_range = Range { min: 0.0, max: 255.0 / rem as f32 };
+                for p in 1..rem {
+                    let pname = self.fresh("bil_p");
+                    let wf = self.fresh("w");
+                    let bf = self.fresh("b");
+                    let mut wdata = Vec::with_capacity(2 * d as usize);
+                    wdata.extend(std::iter::repeat_n((rem - p) as u8, d as usize));
+                    wdata.extend(std::iter::repeat_n(p as u8, d as usize));
+                    writeln!(
+                        self.out.text,
+                        "depthwise name={pname} from={cur_name} kernel={k_str} stride=1,1 padding=valid                          weights={wf} bias={bf} bias_raw=1 weight_range={} out_range={}",
+                        write_range(w_range),
+                        write_range(in_range),
+                    )
+                    .unwrap();
+                    self.out.files.push((wf, wdata));
+                    self.out.files.push((bf, vec![0u8; 4 * d as usize]));
+                    self.push_size(make_dims(cur_n - 1));
+                    phases.push(pname);
+                }
+                let out_name = self.fresh("bil");
+                let (oh, ow, _) = make_dims(next_n);
+                let (s_y, s_x) = if vertical { (rem, 1) } else { (1, rem) };
+                writeln!(
+                    self.out.text,
+                    "interleave name={out_name} from={} stride={s_y},{s_x} size={oh},{ow}",
+                    phases.join(","),
+                )
+                .unwrap();
+                self.push_size((oh, ow, d));
+                cur_name = out_name;
+                cur_n = next_n;
+            }
+            return Ok((cur_name, make_dims(cur_n)));
+        }
+
+        if !half_pixel {
+            let pad_next = if vertical { "0,1,0,0" } else { "0,0,0,1" };
+            let mut cur_name = src.to_string();
+            let mut cur_n = n;
+            let mut rem = factor;
+            while rem % 2 == 0 {
+                let next_n = 2 * cur_n;
+                let mid = self.fresh("bil_m");
+                writeln!(
+                    self.out.text,
+                    "avgpool name={mid} from={cur_name} kernel={k_str} stride=1,1 padding={pad_next}"
+                )
+                .unwrap();
+                self.push_size(make_dims(cur_n));
+                let out_name = self.fresh("bil");
+                let (oh, ow, _) = make_dims(next_n);
+                let (s_y, s_x) = if vertical { (2, 1) } else { (1, 2) };
+                writeln!(
+                    self.out.text,
+                    "interleave name={out_name} from={cur_name},{mid} stride={s_y},{s_x} size={oh},{ow}"
+                )
+                .unwrap();
+                self.push_size((oh, ow, d));
+                cur_name = out_name;
+                cur_n = next_n;
+                rem /= 2;
+            }
+            if rem > 1 {
+                let next_n = rem * cur_n;
+                let cur_dims = make_dims(cur_n);
+                let y_next = self.fresh("bil_yn");
+                writeln!(
+                    self.out.text,
+                    "avgpool name={y_next} from={cur_name} kernel={k_str} stride=1,1 padding={pad_next}"
+                )
+                .unwrap();
+                self.push_size(cur_dims);
+                let mut phases = Vec::with_capacity(rem as usize);
+                phases.push(cur_name.clone());
+                for p in 1..rem {
+                    let alpha = f64::from(p) / f64::from(rem);
+                    let w_self = 1.0 - 2.0 * alpha;
+                    let w_nbr = 2.0 * alpha;
+                    let r_self = if w_self >= 0.0 {
+                        Range { min: (f64::from(in_range.min) * w_self) as f32, max: (f64::from(in_range.max) * w_self) as f32 }
+                    } else {
+                        Range { min: (f64::from(in_range.max) * w_self) as f32, max: (f64::from(in_range.min) * w_self) as f32 }
+                    };
+                    let r_nbr = Range {
+                        min: (f64::from(in_range.min) * w_nbr) as f32,
+                        max: (f64::from(in_range.max) * w_nbr) as f32,
+                    };
+                    let t1 = self.fresh("bil_s");
+                    let t2 = self.fresh("bil_n");
+                    self.emit_dw_ramp(&t1, &cur_name, cur_dims, w_self, 0.0, r_self)?;
+                    self.emit_dw_ramp(&t2, &y_next, cur_dims, w_nbr, 0.0, r_nbr)?;
+                    let pname = self.fresh("bil_p");
+                    writeln!(
+                        self.out.text,
+                        "add name={pname} from={t1},{t2} out_range={}",
+                        write_range(in_range),
+                    )
+                    .unwrap();
+                    self.push_size(cur_dims);
+                    phases.push(pname);
+                }
+                let out_name = self.fresh("bil");
+                let (oh, ow, _) = make_dims(next_n);
+                let (s_y, s_x) = if vertical { (rem, 1) } else { (1, rem) };
+                writeln!(
+                    self.out.text,
+                    "interleave name={out_name} from={} stride={s_y},{s_x} size={oh},{ow}",
+                    phases.join(","),
+                )
+                .unwrap();
+                self.push_size((oh, ow, d));
+                cur_name = out_name;
+                cur_n = next_n;
+            }
+            return Ok((cur_name, make_dims(cur_n)));
+        }
+
+        // half_pixel_centers=true, align_corners=false: exact for ANY integer factor s >= 2.
+        let pad_prev = if vertical { "1,0,0,0" } else { "0,0,1,0" };
+        let pad_next = if vertical { "0,1,0,0" } else { "0,0,0,1" };
+        let y_prev = self.fresh("bil_hp_p");
+        let y_next = self.fresh("bil_hp_n");
+        writeln!(self.out.text, "avgpool name={y_prev} from={src} kernel={k_str} stride=1,1 padding={pad_prev}").unwrap();
+        self.push_size(dims);
+        writeln!(self.out.text, "avgpool name={y_next} from={src} kernel={k_str} stride=1,1 padding={pad_next}").unwrap();
+        self.push_size(dims);
+        let mut phases = Vec::with_capacity(factor as usize);
+        for p in 0..factor {
+            let offset = (f64::from(p) + 0.5) / f64::from(factor) - 0.5;
+            if offset.abs() < 1e-9 {
+                phases.push(src.to_string());
+                continue;
+            }
+            let (alpha, nbr) = if offset < 0.0 { (-offset, &y_prev) } else { (offset, &y_next) };
+            let w_self = 1.0 - 2.0 * alpha;
+            let w_nbr = 2.0 * alpha;
+            let r_self = Range {
+                min: (f64::from(in_range.min) * w_self) as f32,
+                max: (f64::from(in_range.max) * w_self) as f32,
+            };
+            let r_nbr = Range {
+                min: (f64::from(in_range.min) * w_nbr) as f32,
+                max: (f64::from(in_range.max) * w_nbr) as f32,
+            };
+            let t1 = self.fresh("bil_hs");
+            let t2 = self.fresh("bil_hn");
+            self.emit_dw_ramp(&t1, src, dims, w_self, 0.0, r_self)?;
+            self.emit_dw_ramp(&t2, nbr, dims, w_nbr, 0.0, r_nbr)?;
+            let pname = self.fresh("bil_hp");
+            writeln!(
+                self.out.text,
+                "add name={pname} from={t1},{t2} out_range={}",
+                write_range(in_range),
+            )
+            .unwrap();
+            self.push_size(dims);
+            phases.push(pname);
+        }
+        let next_n = factor * n;
+        let out_name = self.fresh("bil");
+        let (oh, ow, _) = make_dims(next_n);
+        writeln!(
+            self.out.text,
+            "interleave name={out_name} from={} stride={sy},{sx} size={oh},{ow}",
+            phases.join(","),
+        )
+        .unwrap();
+        self.push_size((oh, ow, d));
+        Ok((out_name, (oh, ow, d)))
+    }
+
+    /// Factor a large VALID global average pool `(h, w)` with `h * w > 168` into two steps if possible.
+    fn emit_global_avgpool(
+        &mut self,
+        name: &str,
+        from: &str,
+        (h, w, d): (i32, i32, i32),
+    ) -> Result<()> {
+        if h * w <= 168 {
+            writeln!(self.out.text, "avgpool name={name} from={from} kernel={h},{w} stride=1,1 padding=valid").unwrap();
+            self.push_size((1, 1, d));
+            return Ok(());
+        }
+        let mut best: Option<(i32, i32)> = None;
+        for fh in 1..=h {
+            if h % fh != 0 {
+                continue;
+            }
+            for fw in 1..=w {
+                if w % fw != 0 {
+                    continue;
+                }
+                let (k1, k2) = (fh * fw, (h / fh) * (w / fw));
+                if k1 > 1 && k2 > 1 && k1 <= 168 && k2 <= 168 {
+                    best = Some((fh, fw));
+                    break;
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        let Some((fh, fw)) = best else {
+            fail!("global average pool {h}x{w} exceeds 168 values and cannot be factored");
+        };
+        let mid = self.fresh("gavg");
+        writeln!(
+            self.out.text,
+            "avgpool name={mid} from={from} kernel={fh},{fw} stride={fh},{fw} padding=valid"
+        )
+        .unwrap();
+        self.push_size((h / fh, w / fw, d));
+        writeln!(
+            self.out.text,
+            "avgpool name={name} from={mid} kernel={},{} stride=1,1 padding=valid",
+            h / fh,
+            w / fw,
+        )
+        .unwrap();
+        self.push_size((1, 1, d));
+        Ok(())
     }
 
     fn emit_add_tree(
@@ -1194,6 +1522,8 @@ impl<'a> Writer<'a> {
         let Some(&first) = inputs.first() else { fail!("no input") };
 
         // PAD (34) and PADV2 (60): deferred until fused into a following VALID conv/depthwise/maxpool.
+        // If input and output quantisation ranges differ, insert a Copy (requantize) to `out_range`
+        // before fusion so zero-point padding semantics are preserved exactly.
         if matches!(code, 34 | 60) {
             let expected_in = if code == 60 { 3 } else { 2 };
             if inputs.len() != expected_in {
@@ -1220,21 +1550,52 @@ impl<'a> Writer<'a> {
             if (oh, ow, od) != (h + top + bottom, w + left + right, d) {
                 fail!("PAD output shape does not match paddings");
             }
-            if !same(src_range, out_t.range()?) {
-                fail!("PAD that changes quantisation range is not supported");
+            let out_range = out_t.range()?;
+            let out_q = out_range.quant()?;
+            if top == 0 && bottom == 0 && left == 0 && right == 0 {
+                if same(src_range, out_range) {
+                    let name = self.name(first)?.to_string();
+                    return self.record(out, name, src_range, ShapeKind::Image(oh, ow, od));
+                }
+                let from = self.name(first)?.to_string();
+                writeln!(self.out.text, "copy name=t{out} from={from} out_range={}", write_range(out_range)).unwrap();
+                self.push_size((oh, ow, od));
+                return self.record(out, format!("t{out}"), out_range, ShapeKind::Image(oh, ow, od));
             }
             let value = if code == 60 {
                 let cv = self.tensor(inputs[2])?;
-                if cv.kind != self.tensor(first)?.kind || cv.count()? != 1 {
-                    fail!("PADV2 constant value must be a single matching 8 bit integer");
+                if !matches!(cv.kind, Type::U8 | Type::I8) || cv.count()? != 1 {
+                    fail!("PADV2 constant value must be a single 8 bit integer");
                 }
-                cv.bytes(1)?[0]
+                let raw = cv.bytes(1)?[0];
+                if !cv.quant.is_empty() {
+                    let cq = cv.range()?.quant()?;
+                    let real = (i32::from(raw) - cq.zero) as f64 * f64::from(cq.scale);
+                    let qv = rnd(real / f64::from(out_q.scale)) as i32 + out_q.zero;
+                    if !(0..=255).contains(&qv) {
+                        fail!("PADV2 constant value {real} does not fit in output quantisation range");
+                    }
+                    qv as u8
+                } else {
+                    if cv.kind != out_t.kind {
+                        fail!("PADV2 unquantised constant dtype does not match output dtype");
+                    }
+                    raw
+                }
             } else {
-                let z = src_range.quant()?.zero;
-                if !(0..=255).contains(&z) {
-                    fail!("PAD input zero point {z} is outside 0..=255");
+                if !(0..=255).contains(&out_q.zero) {
+                    fail!("PAD output zero point {} is outside 0..=255", out_q.zero);
                 }
-                z as u8
+                out_q.zero as u8
+            };
+            let (src_name, eff_range, scale_tensor) = if same(src_range, out_range) {
+                (None, src_range, first)
+            } else {
+                let req = self.fresh("padreq");
+                let from = self.name(first)?.to_string();
+                writeln!(self.out.text, "copy name={req} from={from} out_range={}", write_range(out_range)).unwrap();
+                self.push_size((h, w, d));
+                (Some(req), out_range, out)
             };
             if self.ranges.contains_key(&out)
                 || self
@@ -1243,6 +1604,9 @@ impl<'a> Writer<'a> {
                         out,
                         PendingPad {
                             src: first,
+                            scale_tensor,
+                            src_name,
+                            src_range: eff_range,
                             top: top as u32,
                             bottom: bottom as u32,
                             left: left as u32,
@@ -1260,17 +1624,20 @@ impl<'a> Writer<'a> {
 
         // Unwrap fused PAD/PADV2 for VALID conv, depthwise, maxpool.
         let (first, fused_pad) = if matches!(code, 3 | 4 | 17) {
-            if let Some(&pad) = self.pending_pad.get(&first) {
+            if let Some(pad) = self.pending_pad.get(&first).cloned() {
                 if pad_byte()? != 1 {
                     fail!("PAD can only fuse into a VALID convolution or maxpool");
                 }
-                let src_range = self.ranges[&pad.src];
                 if code == 17 {
                     if pad.value != 0 {
                         fail!("maxpool only supports zero-byte padding");
                     }
-                } else if i32::from(pad.value) != src_range.quant()?.zero {
-                    fail!("PAD constant byte {} differs from input zero point {}", pad.value, src_range.quant()?.zero);
+                } else if i32::from(pad.value) != pad.src_range.quant()?.zero {
+                    fail!(
+                        "PAD constant byte {} differs from input zero point {}",
+                        pad.value,
+                        pad.src_range.quant()?.zero
+                    );
                 }
                 (pad.src, Some(pad))
             } else {
@@ -1285,9 +1652,14 @@ impl<'a> Writer<'a> {
         match code {
             // CONV_2D (3), DEPTHWISE_CONV_2D (4)
             3 | 4 => {
-                let Some(&in_range) = self.ranges.get(&first) else {
-                    fail!("it reads a constant or a tensor that is made later");
+                let in_range = match &fused_pad {
+                    Some(p) => p.src_range,
+                    None => match self.ranges.get(&first) {
+                        Some(&r) => r,
+                        None => fail!("it reads a constant or a tensor that is made later"),
+                    },
                 };
+                let scale_first = fused_pad.as_ref().map_or(first, |p| p.scale_tensor);
                 let in_dims @ (_, _, d) = self.shapes[&first].image()?;
                 let depthwise = code == 4;
                 let a = if depthwise { 1 } else { 0 };
@@ -1309,11 +1681,14 @@ impl<'a> Writer<'a> {
                     fail!("kernel {kh}x{kw}");
                 }
                 let range = activated(made(self)?, activation(3 + a)?)?;
-                let pad = match fused_pad {
+                let pad = match &fused_pad {
                     Some(p) => format!("{},{},{},{}", p.top, p.bottom, p.left, p.right),
                     None => padding_str(pad_byte()?)?,
                 };
-                let from = self.name(first)?.to_string();
+                let from = match fused_pad.as_ref().and_then(|p| p.src_name.as_deref()) {
+                    Some(n) => n.to_string(),
+                    None => self.name(first)?.to_string(),
+                };
 
                 let is_grouped_conv =
                     !depthwise && n == o && last > 0 && last < d && d % last == 0 && o % (d / last) == 0;
@@ -1335,7 +1710,7 @@ impl<'a> Writer<'a> {
                         (0..points).flat_map(|p| bytes[p..].iter().step_by(points).copied()).collect()
                     };
                     let weight_range = t.range()?;
-                    let (bias, form) = self.bias_args(bias_id, o, first, in_range, t, weight_range)?;
+                    let (bias, form) = self.bias_args(bias_id, o, scale_first, in_range, t, weight_range)?;
                     let channels = if depthwise { String::new() } else { format!(" channels={o}") };
                     writeln!(
                         self.out.text,
@@ -1355,7 +1730,7 @@ impl<'a> Writer<'a> {
                 // General path: per-channel quantization, dilation, grouped Conv, and depth_multiplier > 1.
                 let expected_dim = if depthwise { 3 } else { 0 };
                 let w_quant = t.per_channel_quant(o as usize, expected_dim)?;
-                let (b_i32, b_scales) = self.read_pc_bias(bias_id, o as usize, first, &w_quant)?;
+                let (b_i32, b_scales) = self.read_pc_bias(bias_id, o as usize, scale_first, &w_quant)?;
                 let si = f64::from(in_range.quant()?.scale);
 
                 if depthwise {
@@ -1606,27 +1981,51 @@ impl<'a> Writer<'a> {
             }
             // AVERAGE_POOL_2D (1), MAX_POOL_2D (17)
             1 | 17 => {
-                let Some(&in_range) = self.ranges.get(&first) else {
-                    fail!("it reads a constant or a tensor that is made later");
+                let in_range = match &fused_pad {
+                    Some(p) => p.src_range,
+                    None => match self.ranges.get(&first) {
+                        Some(&r) => r,
+                        None => fail!("it reads a constant or a tensor that is made later"),
+                    },
                 };
-                self.shapes[&first].image()?;
+                let (ih, iw, id) = self.shapes[&first].image()?;
                 let (oh, ow, o) = self.tensor(out)?.image()?;
                 let act = activation(5)?;
                 let target = activated(made(self)?, act)?;
-                let pad = match fused_pad {
+                let (kh, kw, sh, sw) = (option(4, 0)?, option(3, 0)?, option(2, 0)?, option(1, 0)?);
+                let pad = match &fused_pad {
                     Some(p) => format!("{},{},{},{}", p.top, p.bottom, p.left, p.right),
                     None => padding_str(pad_byte()?)?,
                 };
-                let from = self.name(first)?.to_string();
+                let from = match fused_pad.as_ref().and_then(|p| p.src_name.as_deref()) {
+                    Some(n) => n.to_string(),
+                    None => self.name(first)?.to_string(),
+                };
                 let kind_name = if code == 1 { "avgpool" } else { "maxpool" };
-                if same(in_range, target) {
+                let is_large_global_avg = code == 1
+                    && fused_pad.is_none()
+                    && pad == "valid"
+                    && kh == ih
+                    && kw == iw
+                    && oh == 1
+                    && ow == 1
+                    && kh * kw > 168;
+                if is_large_global_avg {
+                    if same(in_range, target) {
+                        self.emit_global_avgpool(&format!("t{out}"), &from, (ih, iw, id))?;
+                        self.record(out, format!("t{out}"), in_range, ShapeKind::Image(1, 1, o))
+                    } else {
+                        let mname = format!("p{out}");
+                        self.emit_global_avgpool(&mname, &from, (ih, iw, id))?;
+                        writeln!(self.out.text, "copy name=t{out} from={mname} out_range={}", write_range(target))
+                            .unwrap();
+                        self.push_size((1, 1, o));
+                        self.record(out, format!("t{out}"), target, ShapeKind::Image(1, 1, o))
+                    }
+                } else if same(in_range, target) {
                     writeln!(
                         self.out.text,
-                        "{kind_name} name=t{out} from={from} kernel={},{} stride={},{} padding={pad}",
-                        option(4, 0)?,
-                        option(3, 0)?,
-                        option(2, 0)?,
-                        option(1, 0)?,
+                        "{kind_name} name=t{out} from={from} kernel={kh},{kw} stride={sh},{sw} padding={pad}",
                     )
                     .unwrap();
                     self.sync_sizes((oh, ow, o));
@@ -1634,11 +2033,7 @@ impl<'a> Writer<'a> {
                 } else {
                     writeln!(
                         self.out.text,
-                        "{kind_name} name=p{out} from={from} kernel={},{} stride={},{} padding={pad}",
-                        option(4, 0)?,
-                        option(3, 0)?,
-                        option(2, 0)?,
-                        option(1, 0)?,
+                        "{kind_name} name=p{out} from={from} kernel={kh},{kw} stride={sh},{sw} padding={pad}",
                     )
                     .unwrap();
                     writeln!(self.out.text, "copy name=t{out} from=p{out} out_range={}", write_range(target)).unwrap();
@@ -1666,15 +2061,13 @@ impl<'a> Writer<'a> {
                 let target = made(self)?;
                 let from = self.name(first)?.to_string();
                 if same(in_range, target) {
-                    writeln!(self.out.text, "avgpool name=t{out} from={from} kernel={h},{w} stride=1,1 padding=valid")
-                        .unwrap();
-                    self.sync_sizes((1, 1, d));
+                    self.emit_global_avgpool(&format!("t{out}"), &from, (h, w, d))?;
                     self.record(out, format!("t{out}"), in_range, ShapeKind::Image(1, 1, d))
                 } else {
-                    writeln!(self.out.text, "avgpool name=m{out} from={from} kernel={h},{w} stride=1,1 padding=valid")
-                        .unwrap();
-                    writeln!(self.out.text, "copy name=t{out} from=m{out} out_range={}", write_range(target)).unwrap();
-                    self.sync_sizes((1, 1, d));
+                    let mname = format!("m{out}");
+                    self.emit_global_avgpool(&mname, &from, (h, w, d))?;
+                    writeln!(self.out.text, "copy name=t{out} from={mname} out_range={}", write_range(target)).unwrap();
+                    self.push_size((1, 1, d));
                     self.record(out, format!("t{out}"), target, ShapeKind::Image(1, 1, d))
                 }
             }
@@ -2262,6 +2655,427 @@ impl<'a> Writer<'a> {
                 };
                 let name = self.name(first)?.to_string();
                 self.record(out, name, in_range, next_shape)
+            }
+            // RESIZE_NEAREST_NEIGHBOR (97): exact NPU lowering via Copy + Interleave (or 1x1 MaxPool for downsampling)
+            97 => {
+                if inputs.len() != 2 {
+                    fail!("RESIZE_NEAREST_NEIGHBOR expects 2 inputs");
+                }
+                let Some(&in_range) = self.ranges.get(&first) else {
+                    fail!("it reads a constant or a tensor that is made later");
+                };
+                let (h, w, d) = self.shapes[&first].image()?;
+                let (oh, ow, o) = self.tensor(out)?.image()?;
+                if o != d {
+                    fail!("RESIZE_NEAREST_NEIGHBOR cannot change channels ({d} -> {o})");
+                }
+                let new_sz = self.tensor(inputs[1])?.i32s()?;
+                if new_sz != [oh, ow] {
+                    fail!("RESIZE_NEAREST_NEIGHBOR size {new_sz:?} does not match output ({oh},{ow})");
+                }
+                // ResizeNearestNeighborOptions: slot 0 is align_corners, slot 1 is half_pixel_centers.
+                let align_corners = options.map_or(Ok(0), |o| o.byte(0))? != 0;
+                let half_pixel = options.map_or(Ok(0), |o| o.byte(1))? != 0;
+                let target = made(self)?;
+                let mut cur = self.name(first)?.to_string();
+                let mut cur_dims = (h, w, d);
+                if (oh, ow) == (h, w) {
+                    // Identity
+                } else if h == 1 && w == 1 {
+                    if ow > 1 {
+                        cur = self.emit_broadcast_1d(&cur, cur_dims, ow, false)?;
+                        cur_dims.1 = ow;
+                    }
+                    if oh > 1 {
+                        cur = self.emit_broadcast_1d(&cur, cur_dims, oh, true)?;
+                        cur_dims.0 = oh;
+                    }
+                } else if !align_corners && oh % h == 0 && ow % w == 0 {
+                    let (mut sy, mut sx) = (oh / h, ow / w);
+                    if sy * sx <= 4 {
+                        let n = (sy * sx) as usize;
+                        let froms = vec![cur.as_str(); n].join(",");
+                        let name = if same(in_range, target) { format!("t{out}") } else { self.fresh("rnn") };
+                        writeln!(
+                            self.out.text,
+                            "interleave name={name} from={froms} stride={sy},{sx} size={oh},{ow}"
+                        )
+                        .unwrap();
+                        self.push_size((oh, ow, d));
+                        cur = name;
+                        cur_dims = (oh, ow, d);
+                    } else {
+                        while sy > 1 {
+                            let step = if sy % 2 == 0 { 2 } else if sy % 3 == 0 { 3 } else { sy };
+                            let next_h = cur_dims.0 * step;
+                            let froms = vec![cur.as_str(); step as usize].join(",");
+                            let name = self.fresh("rnn_y");
+                            writeln!(
+                                self.out.text,
+                                "interleave name={name} from={froms} stride={step},1 size={next_h},{}",
+                                cur_dims.1,
+                            )
+                            .unwrap();
+                            cur_dims.0 = next_h;
+                            self.push_size(cur_dims);
+                            cur = name;
+                            sy /= step;
+                        }
+                        while sx > 1 {
+                            let step = if sx % 2 == 0 { 2 } else if sx % 3 == 0 { 3 } else { sx };
+                            let next_w = cur_dims.1 * step;
+                            let froms = vec![cur.as_str(); step as usize].join(",");
+                            let name = self.fresh("rnn_x");
+                            writeln!(
+                                self.out.text,
+                                "interleave name={name} from={froms} stride=1,{step} size={},{}",
+                                cur_dims.0, next_w,
+                            )
+                            .unwrap();
+                            cur_dims.1 = next_w;
+                            self.push_size(cur_dims);
+                            cur = name;
+                            sx /= step;
+                        }
+                    }
+                } else if !align_corners && !half_pixel && h % oh == 0 && w % ow == 0 {
+                    let (sy, sx) = (h / oh, w / ow);
+                    let name = if same(in_range, target) { format!("t{out}") } else { self.fresh("rnn_d") };
+                    writeln!(
+                        self.out.text,
+                        "maxpool name={name} from={cur} kernel=1,1 stride={sy},{sx} padding=valid"
+                    )
+                    .unwrap();
+                    cur_dims = (oh, ow, d);
+                    self.push_size(cur_dims);
+                    cur = name;
+                } else {
+                    fail!(
+                        "RESIZE_NEAREST_NEIGHBOR ({h},{w})->({oh},{ow}) align_corners={align_corners} half_pixel={half_pixel} is not supported"
+                    );
+                }
+                let _ = cur_dims;
+                if !same(in_range, target) {
+                    writeln!(self.out.text, "copy name=t{out} from={cur} out_range={}", write_range(target)).unwrap();
+                    self.push_size((oh, ow, o));
+                    self.record(out, format!("t{out}"), target, ShapeKind::Image(oh, ow, o))
+                } else {
+                    self.record(out, cur, in_range, ShapeKind::Image(oh, ow, o))
+                }
+            }
+            // RESIZE_BILINEAR (23): exact NPU lowering via Copy/AvgPool/Depthwise/Add + Interleave
+            23 => {
+                if inputs.len() != 2 {
+                    fail!("RESIZE_BILINEAR expects 2 inputs");
+                }
+                let Some(&in_range) = self.ranges.get(&first) else {
+                    fail!("it reads a constant or a tensor that is made later");
+                };
+                let (h, w, d) = self.shapes[&first].image()?;
+                let (oh, ow, o) = self.tensor(out)?.image()?;
+                if o != d {
+                    fail!("RESIZE_BILINEAR cannot change channels ({d} -> {o})");
+                }
+                let new_sz = self.tensor(inputs[1])?.i32s()?;
+                if new_sz != [oh, ow] {
+                    fail!("RESIZE_BILINEAR size {new_sz:?} does not match output ({oh},{ow})");
+                }
+                // ResizeBilinearOptions: slots 0..1 are deprecated new_height/new_width;
+                // slot 2 is align_corners, slot 3 is half_pixel_centers.
+                let align_corners = options.map_or(Ok(0), |o| o.byte(2))? != 0;
+                let half_pixel = options.map_or(Ok(0), |o| o.byte(3))? != 0;
+                let target = made(self)?;
+                let mut cur = self.name(first)?.to_string();
+                let mut cur_dims = (h, w, d);
+                if (oh, ow) == (h, w) {
+                    // Identity
+                } else if h == 1 && w == 1 {
+                    if ow > 1 {
+                        cur = self.emit_broadcast_1d(&cur, cur_dims, ow, false)?;
+                        cur_dims.1 = ow;
+                    }
+                    if oh > 1 {
+                        cur = self.emit_broadcast_1d(&cur, cur_dims, oh, true)?;
+                    }
+                } else if !align_corners && !half_pixel && oh == 2 * h && ow == 2 * w {
+                    let p01 = self.fresh("bil01");
+                    let p10 = self.fresh("bil10");
+                    let p11 = self.fresh("bil11");
+                    writeln!(self.out.text, "avgpool name={p01} from={cur} kernel=1,2 stride=1,1 padding=0,0,0,1").unwrap();
+                    self.push_size((h, w, d));
+                    writeln!(self.out.text, "avgpool name={p10} from={cur} kernel=2,1 stride=1,1 padding=0,1,0,0").unwrap();
+                    self.push_size((h, w, d));
+                    writeln!(self.out.text, "avgpool name={p11} from={cur} kernel=2,2 stride=1,1 padding=0,1,0,1").unwrap();
+                    self.push_size((h, w, d));
+                    let name = if same(in_range, target) { format!("t{out}") } else { self.fresh("bil2d") };
+                    writeln!(
+                        self.out.text,
+                        "interleave name={name} from={cur},{p01},{p10},{p11} stride=2,2 size={oh},{ow}"
+                    )
+                    .unwrap();
+                    self.push_size((oh, ow, d));
+                    cur = name;
+                } else if align_corners && h > 1 && w > 1 && oh == 2 * h - 1 && ow == 2 * w - 1 {
+                    let p01 = self.fresh("bil01");
+                    let p10 = self.fresh("bil10");
+                    let p11 = self.fresh("bil11");
+                    writeln!(self.out.text, "avgpool name={p01} from={cur} kernel=1,2 stride=1,1 padding=valid").unwrap();
+                    self.push_size((h, w - 1, d));
+                    writeln!(self.out.text, "avgpool name={p10} from={cur} kernel=2,1 stride=1,1 padding=valid").unwrap();
+                    self.push_size((h - 1, w, d));
+                    writeln!(self.out.text, "avgpool name={p11} from={cur} kernel=2,2 stride=1,1 padding=valid").unwrap();
+                    self.push_size((h - 1, w - 1, d));
+                    let name = if same(in_range, target) { format!("t{out}") } else { self.fresh("bil2d") };
+                    writeln!(
+                        self.out.text,
+                        "interleave name={name} from={cur},{p01},{p10},{p11} stride=2,2 size={oh},{ow}"
+                    )
+                    .unwrap();
+                    self.push_size((oh, ow, d));
+                    cur = name;
+                } else {
+                    if oh != h {
+                        if h == 1 {
+                            cur = self.emit_broadcast_1d(&cur, cur_dims, oh, true)?;
+                            cur_dims.0 = oh;
+                        } else if align_corners && h > 1 && oh > h && (oh - 1) % (h - 1) == 0 {
+                            let sy = (oh - 1) / (h - 1);
+                            (cur, cur_dims) =
+                                self.emit_bilinear_1d(&cur, cur_dims, in_range, sy, true, true, false)?;
+                        } else if !align_corners && oh % h == 0 {
+                            let sy = oh / h;
+                            (cur, cur_dims) =
+                                self.emit_bilinear_1d(&cur, cur_dims, in_range, sy, true, false, half_pixel)?;
+                        } else {
+                            fail!(
+                                "RESIZE_BILINEAR ({h},{w})->({oh},{ow}) align_corners={align_corners} half_pixel={half_pixel} is not supported"
+                            );
+                        }
+                    }
+                    if ow != w {
+                        if w == 1 {
+                            cur = self.emit_broadcast_1d(&cur, cur_dims, ow, false)?;
+                            cur_dims.1 = ow;
+                        } else if align_corners && w > 1 && ow > w && (ow - 1) % (w - 1) == 0 {
+                            let sx = (ow - 1) / (w - 1);
+                            (cur, cur_dims) =
+                                self.emit_bilinear_1d(&cur, cur_dims, in_range, sx, false, true, false)?;
+                        } else if !align_corners && ow % w == 0 {
+                            let sx = ow / w;
+                            (cur, cur_dims) =
+                                self.emit_bilinear_1d(&cur, cur_dims, in_range, sx, false, false, half_pixel)?;
+                        } else {
+                            fail!(
+                                "RESIZE_BILINEAR ({h},{w})->({oh},{ow}) align_corners={align_corners} half_pixel={half_pixel} is not supported"
+                            );
+                        }
+                    }
+                    let _ = cur_dims;
+                }
+                if !same(in_range, target) {
+                    writeln!(self.out.text, "copy name=t{out} from={cur} out_range={}", write_range(target)).unwrap();
+                    self.push_size((oh, ow, o));
+                    self.record(out, format!("t{out}"), target, ShapeKind::Image(oh, ow, o))
+                } else {
+                    self.record(out, cur, in_range, ShapeKind::Image(oh, ow, o))
+                }
+            }
+            // TRANSPOSE_CONV (67): exact sh*sw phase Conv decomposition + Interleave, per-tensor or per-channel
+            67 => {
+                if !(3..=4).contains(&inputs.len()) {
+                    fail!("TRANSPOSE_CONV expects 3 or 4 inputs, got {}", inputs.len());
+                }
+                let out_shape = self.tensor(inputs[0])?.i32s()?;
+                let weights_id = inputs[1];
+                let src = inputs[2];
+                let bias_id = inputs.get(3).copied();
+                let Some(&in_range) = self.ranges.get(&src) else {
+                    fail!("it reads a constant or a tensor that is made later");
+                };
+                let (h, w, d) = self.shapes[&src].image()?;
+                let (oh, ow, o) = self.tensor(out)?.image()?;
+                if out_shape != [1, oh, ow, o] {
+                    fail!("TRANSPOSE_CONV output_shape {out_shape:?} does not match [1,{oh},{ow},{o}]");
+                }
+                let pad_kind = pad_byte()?;
+                let stride_w = option(1, 0)?;
+                let stride_h = option(2, 0)?;
+                if stride_h <= 0 || stride_w <= 0 {
+                    fail!("TRANSPOSE_CONV bad stride {stride_h}x{stride_w}");
+                }
+                let act = activation(3)?;
+                let range = activated(made(self)?, act)?;
+                let wt = self.tensor(weights_id)?;
+                let [wo, kh, kw, wd] = wt.shape[..] else {
+                    fail!("TRANSPOSE_CONV weights must be 4D, got {:?}", wt.shape);
+                };
+                if wo != o || wd != d || !(1..=315).contains(&kh) || !(1..=315).contains(&kw) {
+                    fail!("TRANSPOSE_CONV weight shape {:?} does not match ({o},*,*,{d})", wt.shape);
+                }
+                let (pad_top, pad_left) = match pad_kind {
+                    0 => {
+                        let ph = ((h - 1) * stride_h + kh - oh).max(0);
+                        let pw = ((w - 1) * stride_w + kw - ow).max(0);
+                        (ph / 2, pw / 2)
+                    }
+                    1 => (0, 0),
+                    _ => fail!("TRANSPOSE_CONV unknown padding {pad_kind}"),
+                };
+                let total_w = (o as usize) * (kh as usize) * (kw as usize) * (d as usize);
+                let raw_w = wt.bytes(total_w)?;
+                let from = self.name(src)?.to_string();
+                let is_pc = wt.is_per_channel();
+                let w_quant = if is_pc {
+                    Some(wt.per_channel_quant(o as usize, 0)?)
+                } else {
+                    None
+                };
+                let pt_info = if !is_pc {
+                    let wr = wt.range()?;
+                    let (bias, form) = self.bias_args(bias_id, o, src, in_range, wt, wr)?;
+                    Some((wr, bias, form))
+                } else {
+                    None
+                };
+                let pc_bias = if let Some(ref wq) = w_quant {
+                    Some(self.read_pc_bias(bias_id, o as usize, src, wq)?)
+                } else {
+                    None
+                };
+                let si = f64::from(in_range.quant()?.scale);
+
+                let mut phase_names = Vec::with_capacity((stride_h * stride_w) as usize);
+                for py in 0..stride_h {
+                    let h_sub = (oh - py + stride_h - 1) / stride_h;
+                    let ky0 = (py + pad_top) % stride_h;
+                    let offset_y = (py + pad_top - ky0) / stride_h;
+                    for px in 0..stride_w {
+                        let w_sub = (ow - px + stride_w - 1) / stride_w;
+                        let kx0 = (px + pad_left) % stride_w;
+                        let offset_x = (px + pad_left - kx0) / stride_w;
+                        let pname = if stride_h == 1 && stride_w == 1 {
+                            format!("t{out}")
+                        } else {
+                            self.fresh(&format!("tc_{py}_{px}"))
+                        };
+                        if ky0 >= kh || kx0 >= kw {
+                            let top_s = 0i32;
+                            let bot_s = h_sub - h;
+                            let left_s = 0i32;
+                            let right_s = w_sub - w;
+                            if bot_s < 0 || right_s < 0 {
+                                fail!("TRANSPOSE_CONV zero-tap phase requires cropping");
+                            }
+                            let pad_s = format!("{top_s},{bot_s},{left_s},{right_s}");
+                            if let (Some(wq), Some((b_i32, b_scales))) = (&w_quant, &pc_bias) {
+                                let mut zbytes = vec![0u8; o as usize * d as usize];
+                                for oc in 0..o as usize {
+                                    let zp = wq[oc].1.clamp(0, 255) as u8;
+                                    for ic in 0..d as usize {
+                                        zbytes[oc * d as usize + ic] = zp;
+                                    }
+                                }
+                                let buckets = bucket_per_channel(o as usize, &zbytes, d as usize, wq, b_i32, b_scales, si, false)?;
+                                self.emit_pc_conv(&pname, &from, 1, 1, 1, 1, &pad_s, h_sub, w_sub, o as usize, buckets, range)?;
+                            } else if let Some((wr, bias, form)) = &pt_info {
+                                let zp = wr.quant()?.zero.clamp(0, 255) as u8;
+                                let wf = self.fresh("w");
+                                let bf = self.fresh("b");
+                                writeln!(
+                                    self.out.text,
+                                    "conv name={pname} from={from} kernel=1,1 stride=1,1 padding={pad_s} channels={o}                                      weights={wf} bias={bf} {form} weight_range={} out_range={}",
+                                    write_range(*wr),
+                                    write_range(range),
+                                )
+                                .unwrap();
+                                self.out.files.push((wf, vec![zp; d as usize * o as usize]));
+                                self.out.files.push((bf, bias.clone()));
+                                self.push_size((h_sub, w_sub, o));
+                            }
+                            phase_names.push(pname);
+                            continue;
+                        }
+                        let kh_sub = (kh - 1 - ky0) / stride_h + 1;
+                        let kw_sub = (kw - 1 - kx0) / stride_w + 1;
+                        let top_sub = (kh_sub - 1) - offset_y;
+                        let bottom_sub = h_sub + kh_sub - 1 - h - top_sub;
+                        let left_sub = (kw_sub - 1) - offset_x;
+                        let right_sub = w_sub + kw_sub - 1 - w - left_sub;
+                        if top_sub < 0 || bottom_sub < 0 || left_sub < 0 || right_sub < 0 {
+                            fail!(
+                                "TRANSPOSE_CONV phase ({py},{px}) needs negative padding ({top_sub},{bottom_sub},{left_sub},{right_sub})"
+                            );
+                        }
+                        let pad_s = format!("{top_sub},{bottom_sub},{left_sub},{right_sub}");
+                        let pts = (kh_sub * kw_sub * d) as usize;
+                        let mut sub_w = vec![0u8; o as usize * pts];
+                        for oc in 0..o as usize {
+                            for r in 0..kh_sub as usize {
+                                let ky = ky0 as usize + (kh_sub as usize - 1 - r) * stride_h as usize;
+                                for c in 0..kw_sub as usize {
+                                    let kx = kx0 as usize + (kw_sub as usize - 1 - c) * stride_w as usize;
+                                    let src_base = (((oc * kh as usize + ky) * kw as usize) + kx) * d as usize;
+                                    let dst_base = (((oc * kh_sub as usize + r) * kw_sub as usize) + c) * d as usize;
+                                    sub_w[dst_base..dst_base + d as usize]
+                                        .copy_from_slice(&raw_w[src_base..src_base + d as usize]);
+                                }
+                            }
+                        }
+                        if let (Some(wq), Some((b_i32, b_scales))) = (&w_quant, &pc_bias) {
+                            let buckets = bucket_per_channel(
+                                o as usize,
+                                &sub_w,
+                                pts,
+                                wq,
+                                b_i32,
+                                b_scales,
+                                si,
+                                false,
+                            )?;
+                            self.emit_pc_conv(
+                                &pname,
+                                &from,
+                                kh_sub as usize,
+                                kw_sub as usize,
+                                1,
+                                1,
+                                &pad_s,
+                                h_sub,
+                                w_sub,
+                                o as usize,
+                                buckets,
+                                range,
+                            )?;
+                        } else if let Some((wr, bias, form)) = &pt_info {
+                            let data: Vec<u8> = (0..pts)
+                                .flat_map(|pt| sub_w[pt..].iter().step_by(pts).copied())
+                                .collect();
+                            let wf = self.fresh("w");
+                            let bf = self.fresh("b");
+                            writeln!(
+                                self.out.text,
+                                "conv name={pname} from={from} kernel={kh_sub},{kw_sub} stride=1,1 padding={pad_s} channels={o}                                  weights={wf} bias={bf} {form} weight_range={} out_range={}",
+                                write_range(*wr),
+                                write_range(range),
+                            )
+                            .unwrap();
+                            self.out.files.push((wf, data));
+                            self.out.files.push((bf, bias.clone()));
+                            self.push_size((h_sub, w_sub, o));
+                        }
+                        phase_names.push(pname);
+                    }
+                }
+                if stride_h > 1 || stride_w > 1 {
+                    writeln!(
+                        self.out.text,
+                        "interleave name=t{out} from={} stride={stride_h},{stride_w} size={oh},{ow}",
+                        phase_names.join(","),
+                    )
+                    .unwrap();
+                    self.push_size((oh, ow, o));
+                }
+                self.record(out, format!("t{out}"), range, ShapeKind::Image(oh, ow, o))
             }
             // SOFTMAX (25): runs on the CPU after the NPU graph
             25 => {

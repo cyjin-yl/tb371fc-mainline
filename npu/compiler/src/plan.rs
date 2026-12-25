@@ -136,6 +136,9 @@ pub fn geometry(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
         my = up(full, rows);
         ny = ny.max(((my * rows - s.kh) / s.sh + 1) / p.yt);
         read = my * rows;
+        if (s.groups_in() > 1 || p.nx > 1) && read < (ny * p.yt - 1) * s.sh + s.kh {
+            fail!("{read} input rows do not cover {} output rows", ny * p.yt);
+        }
         // 16 bit values take the room of the second column anyway.
         let two = ow.is_multiple_of(2) && s.sw == 1 && (s.bytes == 2 || rows * window * 2 <= 1024);
         if two && s.kind == Kind::Depthwise {
@@ -286,7 +289,8 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             within("the output of one part (slots)", n, room)?;
             let ring = if s.kind == Kind::AveragePadded { 1024 } else { 2048 };
             buffers("input", p.nin, 16, ring / inputs)?;
-            buffers("output", p.nout, 16, 1024 / n)?;
+            let out_sram = if depthwise { 1024u32.saturating_sub(4 * d) } else { 1024 };
+            buffers("output", p.nout, 16, out_sram / n)?;
             if depthwise {
                 buffers("weight", p.nw, 8, 1024 / (k * z.e.max(s.bytes)))?;
                 if !(d * z.ny * p.nx).is_multiple_of(p.nout) {
@@ -393,7 +397,7 @@ pub(crate) const ONE: LayerPlan = LayerPlan {
 
 /// Call `f` for every allowed plan of a layer with one buffer of each kind. With
 /// `exact` the result has no extra columns.
-fn shapes(s: &Shape, exact: bool, f: &mut dyn FnMut(LayerPlan, Geometry)) {
+fn shapes(s: &Shape, exact: bool, single_col: bool, f: &mut dyn FnMut(LayerPlan, Geometry)) {
     let (d, o) = (s.groups_in(), s.groups_out());
     let mut one = |p: LayerPlan| {
         if let Ok(z) = check(s, &p) {
@@ -403,7 +407,12 @@ fn shapes(s: &Shape, exact: bool, f: &mut dyn FnMut(LayerPlan, Geometry)) {
     for yt in 1..=s.oh {
         // Two values that give the same number of parts differ only in rows
         // nobody needs, but the stock compiler can choose any of them.
-        for (nx, wide) in (1..=s.ow).map(|nx| (nx, false)).chain([(1, true)]) {
+        let x_choices: Vec<(u32, bool)> = if single_col {
+            vec![(s.ow, false)]
+        } else {
+            (1..=s.ow).map(|nx| (nx, false)).chain([(1, true)]).collect()
+        };
+        for (nx, wide) in x_choices {
             let p = LayerPlan { yt, nx, wide, ..ONE };
             if geometry(s, &p).map_or(true, |z| exact && z.ox > s.ow) {
                 continue;
@@ -448,7 +457,7 @@ fn most_buffers(s: &Shape, p: &LayerPlan) -> (u32, u32, u32) {
 /// Every plan that [`check`] accepts, without the form for few channels and add. For tests: there can be many.
 pub fn all(s: &Shape, exact: bool) -> Vec<LayerPlan> {
     let mut v = Vec::new();
-    shapes(s, exact, &mut |p, _| {
+    shapes(s, exact, false, &mut |p, _| {
         let (a, b, c) = most_buffers(s, &p);
         for nin in 1..=a {
             for nw in 1..=b {
@@ -468,10 +477,15 @@ pub fn all(s: &Shape, exact: bool) -> Vec<LayerPlan> {
 /// are taken if they save much input that is loaded twice. With `exact` the result
 /// has no extra columns. Not for add.
 pub fn choose(s: &Shape, exact: bool) -> Result<LayerPlan> {
+    choose_with(s, exact, false)
+}
+
+/// Like [`choose`], optionally forcing `ow = 1` (`nx = s.ow`) for strided x-scatter output blocks.
+pub fn choose_with(s: &Shape, exact: bool, single_col: bool) -> Result<LayerPlan> {
     let conv = s.kind == Kind::Conv;
     // The best plan with one part in x, and with more: (work, cost, plan).
     let mut best: [Option<(u64, u64, LayerPlan)>; 2] = [None; 2];
-    shapes(s, exact, &mut |p, z| {
+    shapes(s, exact, single_col, &mut |p, z| {
         // All 29 samples with one group of channels on both sides have schedule C.
         if p.schedule == Schedule::D && s.groups_out() == 1 {
             return;

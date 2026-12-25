@@ -35,56 +35,70 @@ pub struct Parsed {
 pub struct Part {
     /// number of the first layer in the whole graph
     pub first: usize,
+    /// whole-graph tensor indices feeding this part (0..graph.inputs.len() are graph inputs;
+    /// graph.inputs.len() + k is the output of layer k)
+    pub inputs: Vec<usize>,
+    /// whole-graph tensor index produced by this part
+    pub output: usize,
     pub parsed: Parsed,
 }
 
 impl Parsed {
-    /// Cut a network that is too long for one file. Each part reads the output of the one
-    /// before, so a cut is only possible where one tensor is enough for the rest.
+    /// Cut a network that is too long for one file. Supports skip connections across parts
+    /// by passing previously produced tensors as additional inputs to later parts.
     pub fn parts(self) -> Result<Vec<Part>> {
+        let n_in = self.graph.inputs.len();
         let count = self.graph.layers.len();
         let whole = match self.compile() {
-            Ok(_) => return Ok(vec![Part { first: 0, parsed: self }]),
+            Ok(_) => {
+                return Ok(vec![Part {
+                    first: 0,
+                    inputs: (0..n_in).collect(),
+                    output: n_in + count - 1,
+                    parsed: self,
+                }]);
+            }
             Err(e) => e,
         };
         let sizes = crate::lower::sizes(&self.graph)?;
-        let ends: Vec<usize> = (1..count).filter(|&at| self.graph.can_cut(at)).chain([count]).collect();
         let mut parts: Vec<Part> = Vec::new();
         let mut first = 0;
         while first < count {
-            let cands: Vec<usize> = ends.iter().copied().filter(|&e| e > first).collect();
+            let cands: Vec<usize> =
+                ((first + 1)..=count).filter(|&e| self.graph.can_cut_from(first, e)).collect();
             let make_part = |end: usize| {
-                let input = sizes[(self.graph.inputs.len() + first).saturating_sub(1)];
-                Parsed {
-                    graph: self.graph.part(first, end, input),
+                let (graph, ext) = self.graph.part_with(first, end, &sizes);
+                let parsed = Parsed {
+                    graph,
                     choices: self.choices[first..end].to_vec(),
                     places: None,
                     softmax: None,
-                }
+                };
+                (parsed, ext)
             };
             // Check shortest cut first; if even that fails, report the error cleanly.
-            let first_p = make_part(cands[0]);
+            let (first_p, first_ext) = make_part(cands[0]);
             if let Err(e) = first_p.compile() {
-                if ends.len() == 1 {
+                if first == 0 && cands.len() == 1 {
                     return Err(whole);
                 }
                 fail!("layers {first} to {}, which cannot be cut: {e}", cands[0] - 1);
             }
             // Binary search for the longest prefix that compiles into one NPU file.
             let (mut lo, mut hi) = (0usize, cands.len() - 1);
-            let mut best = (cands[0], first_p);
+            let mut best = (cands[0], first_p, first_ext);
             while lo < hi {
                 let mid = (lo + hi + 1) / 2;
-                let p = make_part(cands[mid]);
+                let (p, ext) = make_part(cands[mid]);
                 if p.compile().is_ok() {
                     lo = mid;
-                    best = (cands[mid], p);
+                    best = (cands[mid], p, ext);
                 } else {
                     hi = mid - 1;
                 }
             }
-            let (end, parsed) = best;
-            parts.push(Part { first, parsed });
+            let (end, parsed, ext) = best;
+            parts.push(Part { first, inputs: ext, output: n_in + end - 1, parsed });
             first = end;
         }
         Ok(parts)
@@ -296,9 +310,14 @@ fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Lay
             }
             Op::Select { channels }
         }
+        "interleave" => {
+            let s = f.list("stride", 2)?;
+            let sz = f.list("size", 2)?;
+            Op::Interleave { sy: s[0], sx: s[1], oh: sz[0], ow: sz[1] }
+        }
         _ => fail!("unknown operation {kind}"),
     };
-    if matches!(op, Op::Copy { .. } | Op::Add { .. } | Op::Concat | Op::Select { .. }) {
+    if matches!(op, Op::Copy { .. } | Op::Add { .. } | Op::Concat | Op::Select { .. } | Op::Interleave { .. }) {
         return Ok(Layer { from, ..Layer::new(op, (1, 1), (1, 1), Padding::Valid) });
     }
     let (k, s) = (f.list("kernel", 2)?, f.list("stride", 2)?);
@@ -369,7 +388,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
                         })
                         .collect::<Result<_>>()?,
                     None if names.is_empty() => fail!("there is no input line"),
-                    None if matches!(kind, "add" | "concat") => fail!("from= is missing"),
+                    None if matches!(kind, "add" | "concat" | "interleave") => fail!("from= is missing"),
                     None => vec![names.len() - 1],
                 };
                 choices.push(match (f.0.remove("plan"), f.0.remove("form")) {

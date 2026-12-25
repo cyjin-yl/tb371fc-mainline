@@ -1299,3 +1299,729 @@ fn add_nout_times_a_multiple_of_4() {
     let parsed = parse(bad_text, Path::new(".")).unwrap();
     assert!(parsed.compile().is_err());
 }
+
+/// Wave 3: Op::Interleave spatial scatter (Copy, Depthwise, Conv, AvgPool, odd sizes)
+/// and DAG multi-part partitioning with long skip connections.
+#[test]
+fn interleave_and_dag_multifile() {
+    // 1. Copy 2x2 interleave (4x4x4 -> 8x8x4)
+    let g_copy = Graph {
+        inputs: vec![Input { size: (4, 4, 4), range: UNIT }],
+        layers: vec![
+            Layer { from: vec![0], ..layer(Op::Copy { out: Some(UNIT) }, (1, 1), (1, 1), Padding::Valid) },
+            Layer { from: vec![0], ..layer(Op::Copy { out: Some(UNIT) }, (1, 1), (1, 1), Padding::Valid) },
+            Layer { from: vec![0], ..layer(Op::Copy { out: Some(UNIT) }, (1, 1), (1, 1), Padding::Valid) },
+            Layer { from: vec![0], ..layer(Op::Copy { out: Some(UNIT) }, (1, 1), (1, 1), Padding::Valid) },
+            Layer {
+                from: vec![1, 2, 3, 4],
+                ..layer(Op::Interleave { sy: 2, sx: 2, oh: 8, ow: 8 }, (1, 1), (1, 1), Padding::Valid)
+            },
+        ],
+    };
+    let c_copy = compile(&g_copy).unwrap();
+    check(&c_copy).unwrap();
+    let inp: Vec<u8> = (0..4 * 4 * 4).map(|i| (i * 3 + 7) as u8).collect();
+    let out = run(&g_copy, std::slice::from_ref(&inp), Rounding::default()).unwrap();
+    for oy in 0..8 {
+        for ox in 0..8 {
+            for c in 0..4 {
+                assert_eq!(out[(oy * 8 + ox) * 4 + c], inp[((oy / 2) * 4 + (ox / 2)) * 4 + c]);
+            }
+        }
+    }
+
+    // 2. Odd-size align_corners 2x2 bilinear interleave (5x5x32 -> 9x9x32)
+    let g_odd = Graph {
+        inputs: vec![Input { size: (5, 5, 32), range: Range { min: 0.0, max: 255.0 } }],
+        layers: vec![
+            Layer { from: vec![0], ..layer(Op::Copy { out: None }, (1, 1), (1, 1), Padding::Valid) },
+            Layer { from: vec![0], ..layer(Op::AvgPool, (1, 2), (1, 1), Padding::Valid) },
+            Layer { from: vec![0], ..layer(Op::AvgPool, (2, 1), (1, 1), Padding::Valid) },
+            Layer { from: vec![0], ..layer(Op::AvgPool, (2, 2), (1, 1), Padding::Valid) },
+            Layer {
+                from: vec![1, 2, 3, 4],
+                ..layer(Op::Interleave { sy: 2, sx: 2, oh: 9, ow: 9 }, (1, 1), (1, 1), Padding::Valid)
+            },
+        ],
+    };
+    let c_odd = compile(&g_odd).unwrap();
+    check(&c_odd).unwrap();
+    let inp_odd: Vec<u8> = (0..5 * 5 * 32).map(|i| ((i * 29 + 11) % 200) as u8).collect();
+    let out_odd = run(&g_odd, std::slice::from_ref(&inp_odd), Rounding::default()).unwrap();
+    for oy in 0..9 {
+        for ox in 0..9 {
+            let (y0, y1) = (oy / 2, (oy + 1) / 2);
+            let (x0, x1) = (ox / 2, (ox + 1) / 2);
+            for c in 0..32 {
+                let a = f64::from(inp_odd[(y0 * 5 + x0) * 32 + c]);
+                let b = f64::from(inp_odd[(y0 * 5 + x1) * 32 + c]);
+                let cc = f64::from(inp_odd[(y1 * 5 + x0) * 32 + c]);
+                let d = f64::from(inp_odd[(y1 * 5 + x1) * 32 + c]);
+                let exp = ((a + b + cc + d) / 4.0).round() as u8;
+                assert!(out_odd[(oy * 9 + ox) * 32 + c].abs_diff(exp) <= 1);
+            }
+        }
+    }
+
+    // 3. DAG multi-part partitioning with a long skip connection (> 70 layers)
+    let mut text = String::from("input name=x size=8,8,32 range=0,255\n");
+    text += "copy name=skip0 from=x out_range=0,255\n";
+    let mut prev = String::from("skip0");
+    for i in 0..72 {
+        let nm = format!("m{i}");
+        text += &format!("avgpool name={nm} from={prev} kernel=2,2 stride=1,1 padding=same\n");
+        prev = nm;
+    }
+    text += &format!("add name=joined from={prev},skip0 out_range=0,255\n");
+    let whole = parse(&text, Path::new(".")).unwrap();
+    assert!(whole.compile().is_err());
+    let inp_dag: Vec<u8> = (0..8 * 8 * 32).map(|i| ((i * 17 + 3) % 100) as u8).collect();
+    let expected = run(&whole.graph, std::slice::from_ref(&inp_dag), Rounding::default()).unwrap();
+    let parts = whole.parts().unwrap();
+    assert!(parts.len() >= 2, "expected multi-part split, got {}", parts.len());
+    assert!(parts.last().unwrap().inputs.len() >= 2, "expected skip input on final part");
+    let mut state = std::collections::HashMap::new();
+    state.insert(0usize, inp_dag);
+    let mut last_out = 0usize;
+    for p in &parts {
+        let c = p.parsed.compile().unwrap();
+        check(&c).unwrap();
+        let (l, _) = p.parsed.steps().unwrap();
+        let p_in: Vec<Vec<u8>> = p.inputs.iter().map(|id| state[id].clone()).collect();
+        let out_p = run_plans(&l, &c.plans, &p_in, Rounding::default()).unwrap();
+        state.insert(p.output, out_p);
+        last_out = p.output;
+    }
+    assert_eq!(state[&last_out], expected);
+}
+
+/// Regression tests for two NPU230 Depthwise hardware bugs found on Keras UNet 128:
+/// 1) Depthwise bias occupies 4*d slots at the base of the 1024-slot output SRAM, so
+///    `nout * ow * yt + 4 * d <= 1024` must hold (prevents bias overwrite on 16x16x256).
+/// 2) Multi-group (D > 1) strided Depthwise must satisfy `my * rows >= (ny * yt - 1) * sh + kh`
+///    (prevents input ring underflow hang on 64x64x96 -> 32x32x96).
+#[test]
+fn depthwise_output_sram_bias_and_multigroup_rows() {
+    // 1) 16x16x256 1x1 depthwise with bias
+    let g1 = Graph::chain(
+        (16, 16, 256),
+        Range { min: -2.0, max: 2.0 },
+        vec![layer(
+            Op::Depthwise { weights: weights(256, 256, 1), out: Range { min: -2.0, max: 2.0 } },
+            (1, 1),
+            (1, 1),
+            Padding::Valid,
+        )],
+    );
+    let c1 = compile(&g1).unwrap();
+    check(&c1).unwrap();
+    let p1 = c1.plans[0];
+    let n1 = (16 / p1.nx) * p1.yt;
+    assert!(p1.nout * n1 + 4 * 8 <= 1024, "depthwise bias SRAM overflow: nout={} n={n1}", p1.nout);
+
+    // 2) 64x64x96 -> 32x32x96 3x3 stride-2 depthwise with explicit bottom/right pad (0,1,0,1)
+    let g2 = Graph::chain(
+        (64, 64, 96),
+        Range { min: 0.0, max: 8.5 },
+        vec![layer(
+            Op::Depthwise { weights: weights(9 * 96, 96, 1), out: Range { min: 0.0, max: 6.0 } },
+            (3, 3),
+            (2, 2),
+            Padding::Explicit { top: 0, bottom: 1, left: 0, right: 1 },
+        )],
+    );
+    let c2 = compile(&g2).unwrap();
+    check(&c2).unwrap();
+    let (l2, _) = (npuc::lower(&g2).unwrap(), ());
+    let geo2 = npuc::plan::geometry(&l2.steps[0].shape, &c2.plans[0]).unwrap();
+    assert!(
+        geo2.my * geo2.rows >= (geo2.written - 1) * 2 + 3,
+        "depthwise input rows {} < needed {}",
+        geo2.my * geo2.rows,
+        (geo2.written - 1) * 2 + 3
+    );
+}
+
+/// Wave 3: range-changing PAD (34) and PADV2 (60) (widening, narrowing/clipping, shifted zero point,
+/// zero-padding degenerate case, and refusal of non-zero PADV2 constant on conv/maxpool).
+#[test]
+fn tflite_wave3_range_changing_pad() {
+    use Value::{Byte, Int, List, Table, Tables};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave3_pad");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let quant = |scale: f32, zero: i64| {
+        [(2, List(4, scale.to_le_bytes().to_vec())), (3, List(8, zero.to_le_bytes().to_vec()))]
+    };
+
+    // Case 1: PAD (34) narrowing range [-4, 4] -> [-2, 2] (clips values > 2) into VALID 3x3 Depthwise (identity center weight)
+    let q_in = quant(8.0 / 255.0, 128);
+    let q_pad = quant(4.0 / 255.0, 128);
+    let q_w = quant(1.0, 0);
+    let pads: Vec<u8> = [0i32, 0, 1, 1, 1, 1, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    // 3x3 depthwise with weight 1 at center (ky=1,kx=1), 0 elsewhere, plus bias 0
+    let mut dw_w = vec![0u8; 9 * 2];
+    dw_w[(4 * 2)..(4 * 2 + 2)].copy_from_slice(&[1, 1]);
+    let dw_b = vec![0u8; 8];
+    let dw_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Int(1))]; // VALID, s=1, dm=1
+    let mut b = vec![0; 8];
+    let root = table(
+        &mut b,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![&[(0, Byte(34)), (3, Int(34))], &[(0, Byte(4)), (3, Int(4))]])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&[1, 4, 4, 2])), (1, Byte(3)), (4, Table(&q_in))],
+                    &[(0, ints(&[4, 2])), (1, Byte(2)), (2, Int(1))],
+                    &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_pad))],
+                    &[(0, ints(&[1, 3, 3, 2])), (1, Byte(3)), (2, Int(2)), (4, Table(&q_w))],
+                    &[(0, ints(&[2])), (1, Byte(2)), (2, Int(3))],
+                    &[(0, ints(&[1, 4, 4, 2])), (1, Byte(3)), (4, Table(&q_pad))],
+                ])),
+                (1, ints(&[0])),
+                (2, ints(&[5])),
+                (3, Tables(vec![
+                    &[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2]))],
+                    &[(0, Int(1)), (1, ints(&[2, 3, 4])), (2, ints(&[5])), (4, Table(&dw_opts))],
+                ])),
+            ]])),
+            (4, Tables(vec![&[], &[(0, List(1, pads.clone()))], &[(0, List(1, dw_w.clone()))], &[(0, List(1, dw_b.clone()))]])),
+        ],
+    );
+    point(&mut b, 0, root);
+    b[4..8].copy_from_slice(b"TFL3");
+    let m = import(&b).unwrap();
+    let d1 = dir.join("narrow");
+    std::fs::create_dir_all(&d1).unwrap();
+    m.write(&d1).unwrap();
+    let p = parse(&m.text, &d1).unwrap();
+    let c = p.compile().unwrap();
+    check(&c).unwrap();
+    // Input real values: byte 128=0.0, 255=+4.0 (clipped to +2.0 -> 255 in [-2,2]), 160=+1.0 (-> 192 in [-2,2])
+    let mut inp = vec![128u8; 4 * 4 * 2];
+    inp[0] = 255; // +4.0 -> clipped to +2.0 (byte 255 in [-2, 2])
+    inp[1] = 160; // +1.0 -> byte 192 in [-2, 2]
+    inp[2] = 0;   // -4.0 -> clipped to -2.0 (byte 0 in [-2, 2])
+    let out = run(&p.graph, &[inp], Rounding::default()).unwrap();
+    assert_eq!(out[0], 255);
+    assert!(out[1].abs_diff(192) <= 1, "got {}", out[1]);
+    assert_eq!(out[2], 0);
+
+    // Case 2: PADV2 (60) with range change + zero-point constant, and refusal when constant != zero point
+    let q_cv = quant(4.0 / 255.0, 128);
+    for (cv_byte, expect_ok) in [(128u8, true), (135u8, false)] {
+        let mut b2 = vec![0; 8];
+        let root2 = table(
+            &mut b2,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(60)), (3, Int(60))], &[(0, Byte(4)), (3, Int(4))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, 4, 4, 2])), (1, Byte(3)), (4, Table(&q_in))],
+                        &[(0, ints(&[4, 2])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[1])), (1, Byte(3)), (2, Int(4)), (4, Table(&q_cv))],
+                        &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_pad))],
+                        &[(0, ints(&[1, 3, 3, 2])), (1, Byte(3)), (2, Int(2)), (4, Table(&q_w))],
+                        &[(0, ints(&[2])), (1, Byte(2)), (2, Int(3))],
+                        &[(0, ints(&[1, 4, 4, 2])), (1, Byte(3)), (4, Table(&q_pad))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[6])),
+                    (3, Tables(vec![
+                        &[(0, Int(0)), (1, ints(&[0, 1, 2])), (2, ints(&[3]))],
+                        &[(0, Int(1)), (1, ints(&[3, 4, 5])), (2, ints(&[6])), (4, Table(&dw_opts))],
+                    ])),
+                ]])),
+                (4, Tables(vec![
+                    &[],
+                    &[(0, List(1, pads.clone()))],
+                    &[(0, List(1, dw_w.clone()))],
+                    &[(0, List(1, dw_b.clone()))],
+                    &[(0, List(1, vec![cv_byte]))],
+                ])),
+            ],
+        );
+        point(&mut b2, 0, root2);
+        b2[4..8].copy_from_slice(b"TFL3");
+        let res = import(&b2);
+        assert_eq!(res.is_ok(), expect_ok, "cv_byte={cv_byte}: {:?}", res.as_ref().err());
+        if let Ok(m2) = res {
+            let d2 = dir.join("padv2");
+            std::fs::create_dir_all(&d2).unwrap();
+            m2.write(&d2).unwrap();
+            let p2 = parse(&m2.text, &d2).unwrap();
+            check(&p2.compile().unwrap()).unwrap();
+        }
+    }
+}
+
+/// Wave 3: RESIZE_NEAREST_NEIGHBOR (97) and RESIZE_BILINEAR (23) across identity,
+/// 1x1 broadcast, align_corners=false/true, half_pixel_centers=true, 2x/3x/4x factors, and downsampling.
+#[test]
+fn tflite_wave3_resize_nearest_and_bilinear() {
+    use Value::{Byte, Int, List, Table, Tables};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave3_resize");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let quant = |scale: f32, zero: i64| {
+        [(2, List(4, scale.to_le_bytes().to_vec())), (3, List(8, zero.to_le_bytes().to_vec()))]
+    };
+
+    let run_resize = |tag: &str,
+                      code: u8,
+                      in_sz: (i32, i32, i32),
+                      out_sz: (i32, i32),
+                      align_corners: bool,
+                      half_pixel: bool,
+                      in_q: (f32, i64),
+                      out_q: (f32, i64),
+                      inp: &[u8]|
+     -> Vec<u8> {
+        let q_in = quant(in_q.0, in_q.1);
+        let q_out = quant(out_q.0, out_q.1);
+        let sz_bytes: Vec<u8> = [out_sz.0, out_sz.1].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let base = if code == 23 { 2 } else { 0 };
+        let opts = [(base, Byte(u8::from(align_corners))), (base + 1, Byte(u8::from(half_pixel)))];
+        let mut b = vec![0; 8];
+        let root = table(
+            &mut b,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(code)), (3, Int(i32::from(code)))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, in_sz.0, in_sz.1, in_sz.2])), (1, Byte(3)), (4, Table(&q_in))],
+                        &[(0, ints(&[2])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[1, out_sz.0, out_sz.1, in_sz.2])), (1, Byte(3)), (4, Table(&q_out))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[2])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(&opts))]])),
+                ]])),
+                (4, Tables(vec![&[], &[(0, List(1, sz_bytes))]])),
+            ],
+        );
+        point(&mut b, 0, root);
+        b[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join(tag);
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&b).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        if !parsed.graph.layers.is_empty() {
+            let compiled = parsed.compile().unwrap();
+            check(&compiled).unwrap();
+            run(&parsed.graph, &[inp.to_vec()], Rounding::default()).unwrap()
+        } else {
+            inp.to_vec()
+        }
+    };
+
+    let q = (1.0, 0);
+    // 1. RESIZE_NEAREST_NEIGHBOR: 2x2, 4x4, 1x1->11x13 broadcast, 2x2 downsample
+    let inp4: Vec<u8> = (0..4 * 4 * 3).map(|i| ((i * 19 + 5) % 240) as u8).collect();
+    let nn2 = run_resize("nn2", 97, (4, 4, 3), (8, 8), false, true, q, q, &inp4);
+    for oy in 0..8 {
+        for ox in 0..8 {
+            for c in 0..3 {
+                assert_eq!(nn2[(oy * 8 + ox) * 3 + c], inp4[((oy / 2) * 4 + (ox / 2)) * 3 + c]);
+            }
+        }
+    }
+    let inp3: Vec<u8> = (0..3 * 3 * 2).map(|i| ((i * 23 + 7) % 240) as u8).collect();
+    let nn4 = run_resize("nn4", 97, (3, 3, 2), (12, 12), false, false, q, q, &inp3);
+    for oy in 0..12 {
+        for ox in 0..12 {
+            for c in 0..2 {
+                assert_eq!(nn4[(oy * 12 + ox) * 2 + c], inp3[((oy / 4) * 3 + (ox / 4)) * 2 + c]);
+            }
+        }
+    }
+    let bcast_in = vec![42u8, 177, 9, 200];
+    let nn_bc = run_resize("nn_bc", 97, (1, 1, 4), (11, 13), false, false, q, q, &bcast_in);
+    for p in 0..11 * 13 {
+        assert_eq!(&nn_bc[p * 4..(p + 1) * 4], &bcast_in[..]);
+    }
+    let nn_ds = run_resize("nn_ds", 97, (4, 4, 3), (2, 2), false, false, q, q, &inp4);
+    for oy in 0..2 {
+        for ox in 0..2 {
+            for c in 0..3 {
+                assert_eq!(nn_ds[(oy * 2 + ox) * 3 + c], inp4[((oy * 2) * 4 + (ox * 2)) * 3 + c]);
+            }
+        }
+    }
+    // Negative assertions: RESIZE_NEAREST_NEIGHBOR (code 97) reads align_corners at slot 0
+    // and half_pixel_centers at slot 1, so align_corners=true on upsampling and
+    // half_pixel_centers=true on downsampling must be refused.
+    for (tag, in_sz, out_sz, align, hp) in [
+        ("nn_up_align_refused", (4i32, 4i32, 3i32), (8i32, 8i32), true, false),
+        ("nn_ds_hp_refused", (4i32, 4i32, 3i32), (2i32, 2i32), false, true),
+    ] {
+        let q_in = quant(q.0, q.1);
+        let q_out = quant(q.0, q.1);
+        let sz_bytes: Vec<u8> = [out_sz.0, out_sz.1].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let opts = [(0, Byte(u8::from(align))), (1, Byte(u8::from(hp)))];
+        let mut b = vec![0; 8];
+        let root = table(
+            &mut b,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(97)), (3, Int(97))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, in_sz.0, in_sz.1, in_sz.2])), (1, Byte(3)), (4, Table(&q_in))],
+                        &[(0, ints(&[2])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[1, out_sz.0, out_sz.1, in_sz.2])), (1, Byte(3)), (4, Table(&q_out))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[2])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(&opts))]])),
+                ]])),
+                (4, Tables(vec![&[], &[(0, List(1, sz_bytes))]])),
+            ],
+        );
+        point(&mut b, 0, root);
+        b[4..8].copy_from_slice(b"TFL3");
+        assert!(import(&b).is_err(), "{tag} should be refused by RESIZE_NEAREST_NEIGHBOR");
+    }
+
+    // Independent exact floating-point TFLite RESIZE_BILINEAR reference
+    let bil_ref = |inp: &[u8], (h, w, d): (usize, usize, usize), (oh, ow): (usize, usize), align: bool, hp: bool| -> Vec<u8> {
+        let mut out = vec![0u8; oh * ow * d];
+        let coord = |o: usize, n_in: usize, n_out: usize| -> f64 {
+            if n_in == 1 {
+                0.0
+            } else if align {
+                (o as f64) * ((n_in - 1) as f64) / ((n_out - 1) as f64)
+            } else if hp {
+                ((o as f64) + 0.5) * (n_in as f64) / (n_out as f64) - 0.5
+            } else {
+                (o as f64) * (n_in as f64) / (n_out as f64)
+            }
+        };
+        for oy in 0..oh {
+            let fy = coord(oy, h, oh).clamp(0.0, (h - 1) as f64);
+            let y0 = (fy.floor() as usize).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = fy - y0 as f64;
+            for ox in 0..ow {
+                let fx = coord(ox, w, ow).clamp(0.0, (w - 1) as f64);
+                let x0 = (fx.floor() as usize).min(w - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = fx - x0 as f64;
+                for c in 0..d {
+                    let v00 = f64::from(inp[(y0 * w + x0) * d + c]);
+                    let v01 = f64::from(inp[(y0 * w + x1) * d + c]);
+                    let v10 = f64::from(inp[(y1 * w + x0) * d + c]);
+                    let v11 = f64::from(inp[(y1 * w + x1) * d + c]);
+                    let v = (1.0 - wy) * ((1.0 - wx) * v00 + wx * v01) + wy * ((1.0 - wx) * v10 + wx * v11);
+                    out[(oy * ow + ox) * d + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        out
+    };
+
+    // 2. RESIZE_BILINEAR: 1x1->33x33, align_corners=false (2x2, 4x4, 3x3), align_corners=true (2x2, 3x3), half_pixel=true (2x2, 4x4)
+    let bc33 = run_resize("bil_bc33", 23, (1, 1, 4), (33, 33), false, false, q, q, &bcast_in);
+    for p in 0..33 * 33 {
+        assert_eq!(&bc33[p * 4..(p + 1) * 4], &bcast_in[..]);
+    }
+    let cases = [
+        ("bil_f_2x", (4, 4, 3), (8, 8), false, false, 1u8),
+        ("bil_f_4x", (3, 3, 2), (12, 12), false, false, 2u8),
+        ("bil_f_3x", (4, 4, 2), (12, 12), false, false, 2u8),
+        ("bil_ac_2x", (5, 5, 3), (9, 9), true, false, 1u8),
+        ("bil_ac_3x", (4, 4, 2), (10, 10), true, false, 2u8),
+        ("bil_hp_2x", (4, 4, 3), (8, 8), false, true, 2u8),
+        ("bil_hp_4x", (3, 3, 2), (12, 12), false, true, 2u8),
+    ];
+    for (tag, (h, w, d), (oh, ow), align, hp, tol) in cases {
+        let inp: Vec<u8> = (0..(h * w * d) as usize).map(|i| ((i * 31 + 17) % 240) as u8).collect();
+        let got = run_resize(tag, 23, (h, w, d), (oh, ow), align, hp, q, q, &inp);
+        let exp = bil_ref(&inp, (h as usize, w as usize, d as usize), (oh as usize, ow as usize), align, hp);
+        let worst = got.iter().zip(&exp).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= tol, "{tag}: worst diff {worst} > {tol}");
+    }
+}
+
+/// Wave 3: TRANSPOSE_CONV (67) (per-tensor SAME/VALID 3x3/4x4, per-channel multi-bucket,
+/// zero-tap phase) verified against an independent direct scatter-add reference, plus
+/// factored 33x33 global AVERAGE_POOL_2D + 1x1->33x33 RESIZE_BILINEAR (DeepLabv3 ASPP pool branch).
+#[test]
+fn tflite_wave3_transpose_conv_and_large_avgpool() {
+    use Value::{Byte, Int, List, Table, Tables};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave3_tconv");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let quant = |scale: f32, zero: i64| {
+        [(2, List(4, scale.to_le_bytes().to_vec())), (3, List(8, zero.to_le_bytes().to_vec()))]
+    };
+    let pc_quant = |scales: &[f32], zeros: &[i64], dim: i32| {
+        [
+            (2, List(4, scales.iter().flat_map(|x| x.to_le_bytes()).collect())),
+            (3, List(8, zeros.iter().flat_map(|x| x.to_le_bytes()).collect())),
+            (6, Int(dim)),
+        ]
+    };
+
+    // Independent direct TFLite TRANSPOSE_CONV reference (scatter-add)
+    #[allow(clippy::too_many_arguments)]
+    let tconv_ref = |inp: &[u8],
+                     (h, w, d): (usize, usize, usize),
+                     (oh, ow, o): (usize, usize, usize),
+                     (kh, kw): (usize, usize),
+                     (sh, sw): (usize, usize),
+                     same_pad: bool,
+                     in_q: (f64, i64),
+                     w_bytes: &[i8],
+                     w_scales: &[f64],
+                     bias: &[i32],
+                     out_q: (f64, i64),
+                     relu6: bool|
+     -> Vec<u8> {
+        let (pad_top, pad_left) = if same_pad {
+            ((((h - 1) * sh + kh).saturating_sub(oh)) / 2, (((w - 1) * sw + kw).saturating_sub(ow)) / 2)
+        } else {
+            (0, 0)
+        };
+        let mut acc = vec![0.0f64; oh * ow * o];
+        for oy in 0..oh {
+            for ox in 0..ow {
+                for oc in 0..o {
+                    acc[(oy * ow + ox) * o + oc] = f64::from(bias[oc]) * in_q.0 * w_scales[oc];
+                }
+            }
+        }
+        for iy in 0..h {
+            for ix in 0..w {
+                for ky in 0..kh {
+                    let oy = (iy * sh + ky) as isize - pad_top as isize;
+                    if oy < 0 || oy >= oh as isize {
+                        continue;
+                    }
+                    for kx in 0..kw {
+                        let ox = (ix * sw + kx) as isize - pad_left as isize;
+                        if ox < 0 || ox >= ow as isize {
+                            continue;
+                        }
+                        for oc in 0..o {
+                            let mut s = 0.0f64;
+                            for ic in 0..d {
+                                let xv = (i64::from(inp[(iy * w + ix) * d + ic]) - in_q.1) as f64 * in_q.0;
+                                let wv = f64::from(w_bytes[(((oc * kh + ky) * kw + kx) * d) + ic]) * w_scales[oc];
+                                s += xv * wv;
+                            }
+                            acc[(oy as usize * ow + ox as usize) * o + oc] += s;
+                        }
+                    }
+                }
+            }
+        }
+        acc.into_iter()
+            .map(|v| {
+                let v = if relu6 { v.clamp(0.0, 6.0) } else { v };
+                ((v / out_q.0).round() as i64 + out_q.1).clamp(0, 255) as u8
+            })
+            .collect()
+    };
+
+    // 1. Per-tensor 3x3 stride-2 SAME + 4x4 stride-2 SAME + 3x3 stride-2 VALID
+    for (tag, (h, w, d), (oh, ow, o), (kh, kw), same_pad, relu6) in [
+        ("pt_3x3_same", (4, 4, 8), (8, 8, 12), (3, 3), true, true),
+        ("pt_4x4_same", (4, 4, 6), (8, 8, 10), (4, 4), true, false),
+        ("pt_3x3_valid", (4, 4, 6), (9, 9, 8), (3, 3), false, false),
+    ] {
+        let in_q = (0.05f32, 128i64);
+        let w_s = 0.02f32;
+        let out_q = if relu6 { (6.0f32 / 255.0, 0i64) } else { (0.05f32, 100i64) };
+        let q_in = quant(in_q.0, in_q.1);
+        let q_w = quant(w_s, 0);
+        let q_out = quant(out_q.0, out_q.1);
+        let out_sh_b: Vec<u8> = [1i32, oh, ow, o].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let w_i8: Vec<i8> = (0..(o * kh * kw * d) as usize)
+            .map(|i| (((i * 23 + 7) % 19) as i8) - 9)
+            .collect();
+        let w_raw: Vec<u8> = w_i8.iter().map(|&x| x as u8).collect();
+        let b_i32: Vec<i32> = (0..o as usize).map(|c| ((c as i32 % 5) - 2) * 15).collect();
+        let b_raw: Vec<u8> = b_i32.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let opts = [(0, Byte(u8::from(!same_pad))), (1, Int(2)), (2, Int(2)), (3, Byte(if relu6 { 3 } else { 0 }))];
+        let mut buf = vec![0; 8];
+        let root = table(
+            &mut buf,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(67)), (3, Int(67))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, h, w, d])), (1, Byte(3)), (4, Table(&q_in))],
+                        &[(0, ints(&[4])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[o, kh, kw, d])), (1, Byte(9)), (2, Int(2)), (4, Table(&q_w))],
+                        &[(0, ints(&[o])), (1, Byte(2)), (2, Int(3))],
+                        &[(0, ints(&[1, oh, ow, o])), (1, Byte(3)), (4, Table(&q_out))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[4])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[1, 2, 0, 3])), (2, ints(&[4])), (4, Table(&opts))]])),
+                ]])),
+                (4, Tables(vec![
+                    &[],
+                    &[(0, List(1, out_sh_b))],
+                    &[(0, List(1, w_raw))],
+                    &[(0, List(1, b_raw))],
+                ])),
+            ],
+        );
+        point(&mut buf, 0, root);
+        buf[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join(tag);
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&buf).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        let c = parsed.compile().unwrap();
+        check(&c).unwrap();
+        let inp: Vec<u8> = (0..(h * w * d) as usize).map(|i| ((i * 13 + 90) % 80 + 88) as u8).collect();
+        let got = run(&parsed.graph, &[inp.clone()], Rounding::default()).unwrap();
+        let exp = tconv_ref(
+            &inp,
+            (h as usize, w as usize, d as usize),
+            (oh as usize, ow as usize, o as usize),
+            (kh as usize, kw as usize),
+            (2, 2),
+            same_pad,
+            (f64::from(in_q.0), in_q.1),
+            &w_i8,
+            &vec![f64::from(w_s); o as usize],
+            &b_i32,
+            (f64::from(out_q.0), out_q.1),
+            relu6,
+        );
+        let worst = got.iter().zip(&exp).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 1, "{tag}: worst diff {worst} > 1");
+    }
+
+    // 2. Per-channel INT8 3x3 stride-2 SAME TRANSPOSE_CONV (40 outputs, 4 distinct scales -> multi-bucket + Select + Interleave)
+    {
+        let (h, w, d, oh, ow, o) = (4i32, 4, 8, 8, 8, 40);
+        let in_q = (0.04f32, 0i64); // i8 zp 0 -> u8 128
+        let out_q = (0.06f32, 0i64);
+        let w_scales: Vec<f32> = (0..o as usize).map(|c| [0.005, 0.015, 0.04, 0.10][c % 4]).collect();
+        let q_in = quant(in_q.0, in_q.1);
+        let q_out = quant(out_q.0, out_q.1);
+        let q_w = pc_quant(&w_scales, &vec![0i64; o as usize], 0);
+        let out_sh_b: Vec<u8> = [1i32, oh, ow, o].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let w_i8: Vec<i8> = (0..(o * 3 * 3 * d) as usize)
+            .map(|i| (((i * 17 + 3) % 15) as i8) - 7)
+            .collect();
+        let w_raw: Vec<u8> = w_i8.iter().map(|&x| x as u8).collect();
+        let b_i32: Vec<i32> = (0..o as usize).map(|c| ((c as i32 % 7) - 3) * 10).collect();
+        let b_raw: Vec<u8> = b_i32.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let opts = [(0, Byte(0)), (1, Int(2)), (2, Int(2)), (3, Byte(0))];
+        let mut buf = vec![0; 8];
+        let root = table(
+            &mut buf,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(67)), (3, Int(67))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, h, w, d])), (1, Byte(9)), (4, Table(&q_in))],
+                        &[(0, ints(&[4])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[o, 3, 3, d])), (1, Byte(9)), (2, Int(2)), (4, Table(&q_w))],
+                        &[(0, ints(&[o])), (1, Byte(2)), (2, Int(3))],
+                        &[(0, ints(&[1, oh, ow, o])), (1, Byte(9)), (4, Table(&q_out))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[4])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[1, 2, 0, 3])), (2, ints(&[4])), (4, Table(&opts))]])),
+                ]])),
+                (4, Tables(vec![
+                    &[],
+                    &[(0, List(1, out_sh_b))],
+                    &[(0, List(1, w_raw))],
+                    &[(0, List(1, b_raw))],
+                ])),
+            ],
+        );
+        point(&mut buf, 0, root);
+        buf[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join("pc_3x3");
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&buf).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        let c = parsed.compile().unwrap();
+        check(&c).unwrap();
+        let inp: Vec<u8> = (0..(h * w * d) as usize).map(|i| ((i * 11 + 100) % 60 + 98) as u8).collect();
+        let got = run(&parsed.graph, &[inp.clone()], Rounding::default()).unwrap();
+        let w_scales_f64: Vec<f64> = w_scales.iter().map(|&x| f64::from(x)).collect();
+        let exp = tconv_ref(
+            &inp,
+            (h as usize, w as usize, d as usize),
+            (oh as usize, ow as usize, o as usize),
+            (3, 3),
+            (2, 2),
+            true,
+            (f64::from(in_q.0), 128),
+            &w_i8,
+            &w_scales_f64,
+            &b_i32,
+            (f64::from(out_q.0), 128),
+            false,
+        );
+        let worst = got.iter().zip(&exp).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        assert!(worst <= 1, "pc_3x3: worst diff {worst} > 1");
+    }
+
+    // 3. Large-kernel factored global AVERAGE_POOL_2D (33x33 -> 1x1) + 1x1->33x33 RESIZE_BILINEAR (DeepLabv3 ASPP pool branch)
+    {
+        let q = quant(1.0, 0);
+        let pool_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Int(33)), (4, Int(33))];
+        let res_opts = [(2, Byte(0)), (3, Byte(0))];
+        let sz_b: Vec<u8> = [33i32, 33].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut buf = vec![0; 8];
+        let root = table(
+            &mut buf,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(1)), (3, Int(1))], &[(0, Byte(23)), (3, Int(23))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, 33, 33, 8])), (1, Byte(3)), (4, Table(&q))],
+                        &[(0, ints(&[1, 1, 1, 8])), (1, Byte(3)), (4, Table(&q))],
+                        &[(0, ints(&[2])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[1, 33, 33, 8])), (1, Byte(3)), (4, Table(&q))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[3])),
+                    (3, Tables(vec![
+                        &[(0, Int(0)), (1, ints(&[0])), (2, ints(&[1])), (4, Table(&pool_opts))],
+                        &[(0, Int(1)), (1, ints(&[1, 2])), (2, ints(&[3])), (4, Table(&res_opts))],
+                    ])),
+                ]])),
+                (4, Tables(vec![&[], &[(0, List(1, sz_b))]])),
+            ],
+        );
+        point(&mut buf, 0, root);
+        buf[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join("gavg33");
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&buf).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        let c = parsed.compile().unwrap();
+        check(&c).unwrap();
+        let inp: Vec<u8> = (0..33 * 33 * 8).map(|i| ((i * 7 + (i % 8) * 20) % 200) as u8).collect();
+        let got = run(&parsed.graph, &[inp.clone()], Rounding::default()).unwrap();
+        for ch in 0..8 {
+            let mean = (0..33 * 33).map(|p| u64::from(inp[p * 8 + ch])).sum::<u64>() as f64 / (33.0 * 33.0);
+            let exp = mean.round() as u8;
+            for p in 0..33 * 33 {
+                assert!(got[p * 8 + ch].abs_diff(exp) <= 1, "ch {ch} p {p}: got {}, exp {exp}", got[p * 8 + ch]);
+            }
+        }
+    }
+}

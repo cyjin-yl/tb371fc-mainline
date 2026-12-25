@@ -3,6 +3,7 @@
 
 use crate::few;
 use crate::graph::{Kind, Shape, Weights};
+use crate::lower::Scatter;
 use crate::plan::{Geometry, LayerPlan, Schedule, add_slots};
 use crate::quant::{Output, Quant};
 use crate::{Result, fail};
@@ -29,6 +30,8 @@ pub struct Job<'a> {
     pub f: Factors,
     /// Depth groups of the tensor that the output is a part of.
     pub groups: u32,
+    /// Optional spatial scatter placement into the output tensor.
+    pub scatter: Option<Scatter>,
 }
 
 /// One layer of the file. The form for few channels has two for one operation.
@@ -182,7 +185,13 @@ pub fn pieces(j: &Job) -> Result<Vec<Piece>> {
         Kind::AveragePadded => (average_padded(j), AVERAGE_PADDED),
         Kind::Add => return Ok(vec![add(j)?]),
     };
-    let written = crate::tensor::size(j.geo.written, j.geo.ox, j.groups * 32);
+    let written = match j.scatter {
+        Some(sc) => {
+            let rows = (j.geo.written - 1) * sc.sy + sc.py + 1;
+            crate::tensor::size(rows, sc.target_w, j.groups * 32)
+        }
+        None => crate::tensor::size(j.geo.written, j.geo.ox, j.groups * 32),
+    };
     Ok(vec![Piece { code: code?, blocks: blocks(j)?, commands, written, room: written }])
 }
 
@@ -882,16 +891,25 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
 
     // Output
     let (ow, ox, yt, ny) = (z.ow, z.ox, p.yt, z.ny);
+    let (out_w, x_step, y_step) = match j.scatter {
+        Some(sc) => {
+            if sc.sx > 1 && ow != 1 {
+                fail!("spatial x-scatter requires ow = 1, got {ow}");
+            }
+            (sc.target_w, if sc.sx > 1 { sc.sx } else { ow }, sc.sy)
+        }
+        None => (ox, ow, 1),
+    };
     let mut u = vec![0u32; 22];
     u[0] = 0x58;
     u[2] = 0xa601;
     u[5] = u32::MAX;
-    u[6] = ox;
-    u[7] = ow;
-    u[8] = ox * yt * j.groups;
-    u[9] = ox * j.groups;
+    u[6] = out_w;
+    u[7] = x_step;
+    u[8] = out_w * yt * y_step * j.groups;
+    u[9] = out_w * y_step * j.groups;
     u[10] = pair(ow - 1);
-    u[11] = ox;
+    u[11] = out_w;
     u[12] = d - 1;
     u[14] = p.nx - 1;
     u[15] = pair(yt - 1);
@@ -901,7 +919,7 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
     u[19] = p.nout - 1;
     if is_conv {
         u[2] = if p.nx > 1 { 0x9a09 } else { 0xa209 };
-        u[6] = ox * t;
+        u[6] = out_w * t;
         u[12] = p.nt - 1;
         u[13] = pair(t - 1);
         u[17] = pair(ow * yt * t - 1);
