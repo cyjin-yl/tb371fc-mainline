@@ -1,0 +1,47 @@
+From 1c34e13c86edfb313d91596e6373775d9ff78aca Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 25 Dec 2026 15:50:11 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: add DisplayPort
+ audio DAI link
+
+&mdss_dp is enabled (patch 0020) and sm8250.dtsi already declares
+`#sound-dai-cells = <0>` on it, while sound/soc/qcom/sm8250.c already
+handles DISPLAY_PORT_RX via qcom_snd_dp_jack_setup().
+
+Wire the DisplayPort Playback back-end DAI link into &sound after the
+existing links so MultiMedia1/MultiMedia2 front-end PCM numbering stays
+unchanged.
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts      | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index ab8c5db5c..f8b30fd4f 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1376,6 +1376,22 @@ codec {
+ 			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
+ 		};
+ 	};
++
++	displayport-rx-dai-link {
++		link-name = "DisplayPort Playback";
++
++		cpu {
++			sound-dai = <&q6afedai DISPLAY_PORT_RX>;
++		};
++
++		platform {
++			sound-dai = <&q6routing>;
++		};
++
++		codec {
++			sound-dai = <&mdss_dp>;
++		};
++	};
+ };
+ 
+ &q6afedai {
+-- 
+2.43.0
+

@@ -1,0 +1,52 @@
+From cb1ada684a3d95791a942b23088bff1f083e757c Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 25 Dec 2026 15:50:11 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: throttle GPU when
+ DDR is hot
+
+sm8250.dtsi defines mem-thermal on tsens1 3 (DDR) with only a 90 C hot
+notification trip and no cooling maps. Stock kona-thermal.dtsi (ddr-step)
+uses tsens1 3 with a 100 C passive trip (5 C hysteresis) to throttle
+high-bandwidth consumers including the GPU.
+
+Add that passive trip and map it to &gpu (devfreq cooling, already enabled
+via CONFIG_DEVFREQ_THERMAL=y).
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 21 +++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index f8b30fd4f..04414b498 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -151,6 +151,27 @@ trip-hot {
+ 				};
+ 			};
+ 		};
++
++		/*
++		 * Match stock ddr-step (tsens1 3 at 100 C, 5 C hysteresis):
++		 * throttle the GPU when DDR gets hot.
++		 */
++		mem-thermal {
++			trips {
++				mem_passive: trip-passive {
++					temperature = <100000>;
++					hysteresis = <5000>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&mem_passive>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
+ 	};
+ 
+ 	wcd938x: audio-codec {
+-- 
+2.43.0
+

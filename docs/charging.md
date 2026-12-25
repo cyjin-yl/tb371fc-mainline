@@ -25,3 +25,5 @@ What limits the rate now: at 5 V 3 A the input is 15 W and the system takes part
 1. battery limit 2 A to 3 A, float voltage kept at 4.40 V (patch 0025, **done**: on `clean4` the charge current register reads 0x3c = 3.0 A. At 38 % the battery still takes 1.98 A, because the 15 W of the 5 V input are now the limit);
 2. current steps by temperature, before more input power;
 3. 9 V: allow 9 V on USBIN (`USBIN_ADAPTER_ALLOW_OVERRIDE`), set the AICL threshold, then offer the 9 V PDO.
+
+Detailed clean-room register analysis for charger watchdog recovery and 9 V PD enablement is in [charging-usb-stock-plan.md](charging-usb-stock-plan.md).
