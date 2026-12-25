@@ -10,11 +10,13 @@
 #       --qemu          debug output on the UART, only for QEMU
 #   uefi/build.sh disk LINUX.efi OUT [DIR]       the "ramdisk": a FAT file system
 #                                                with LINUX.efi, signed with DIR/db.*
+#   uefi/build.sh sdcard LINUX.efi OUT [DIR]     a GPT SD card image with a FAT32 ESP
+#                                                containing LINUX.efi, signed with DIR/db.*
 #
 # WORK (default ./uefi-work) takes the sources and the build, about 1.2 GB.
-# Needs: git make gcc g++ aarch64-linux-gnu-gcc iasl uuid-dev python3 (3.11 or
-# older, set PYTHON_COMMAND), openssl; sbsigntool, dosfstools, mtools for "disk".
-# Keep the .key files out of git.
+# Needs: git make gcc g++ aarch64-linux-gnu-gcc iasl uuid-dev python3 (set
+# PYTHON_COMMAND if needed), openssl; sbsigntool, dosfstools, mtools for "disk"
+# (plus gdisk/sgdisk for "sdcard"). Keep the .key files out of git.
 set -euo pipefail
 
 EDK2=https://github.com/tianocore/edk2.git
@@ -27,7 +29,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(realpath -m "${WORK:-uefi-work}")
 jobs=${JOBS:-2}
 
-usage() { sed -n '6,20s/^# \{0,1\}//p' "$0"; exit 2; }
+usage() { sed -n '6,22s/^# \{0,1\}//p' "$0"; exit 2; }
 
 keys() {
 	mkdir -p "$1"
@@ -53,12 +55,18 @@ fetch() { # url revision directory
 
 sources() {
 	mkdir -p "$work"
-	fetch "$EDK2" "$EDK2_REV" "$work/edk2"
-	git -C "$work/edk2" submodule update -q --init --depth 1 -- \
-		BaseTools/Source/C/BrotliCompress/brotli \
-		MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
-		MdeModulePkg/Universal/RegularExpressionDxe/oniguruma \
-		CryptoPkg/Library/OpensslLib/openssl
+	if [ ! -e "$work/edk2/.patched" ]; then
+		fetch "$EDK2" "$EDK2_REV" "$work/edk2"
+		git -C "$work/edk2" submodule update -q --init --depth 1 -- \
+			BaseTools/Source/C/BrotliCompress/brotli \
+			MdeModulePkg/Library/BrotliCustomDecompressLib/brotli \
+			MdeModulePkg/Universal/RegularExpressionDxe/oniguruma \
+			CryptoPkg/Library/OpensslLib/openssl
+		if [ -d "$here/edk2-patches" ]; then
+			git -C "$work/edk2" -c user.name=build -c user.email=build@localhost am -q --keep-cr "$here"/edk2-patches/*.patch
+		fi
+		touch "$work/edk2/.patched"
+	fi
 	if [ ! -e "$work/msm/.patched" ]; then
 		fetch "$MSM" "$MSM_REV" "$work/msm"
 		git -C "$work/msm" -c user.name=build -c user.email=build@localhost am -q "$here"/*.patch
@@ -88,6 +96,7 @@ build_image() {
 	export WORKSPACE=$work PACKAGES_PATH=$work/edk2:$min/stub:$work/msm
 	export EDK_TOOLS_PATH=$work/edk2/BaseTools CONF_PATH=$work/Conf
 	export GCC5_AARCH64_PREFIX=${CROSS_COMPILE:-aarch64-linux-gnu-}
+	export PYTHON_COMMAND=${PYTHON_COMMAND:-python3}
 	mkdir -p "$CONF_PATH" "$work/out"
 	make -s -C "$EDK_TOOLS_PATH" -j "$jobs"
 	(
@@ -127,11 +136,37 @@ disk() {
 	ls -l "$out"
 }
 
+sdcard() {
+	local efi=$1 out=$2 dir=${3:-}
+	tmp=$(mktemp -d)	# not local: the trap runs after the function
+	trap 'rm -rf "$tmp"' EXIT
+	if [ -n "$dir" ]; then
+		sbsign --key "$dir/db.key" --cert "$dir/db.crt" --output "$tmp/efi" "$efi"
+	else
+		cp "$efi" "$tmp/efi"
+	fi
+	local efi_mb=$(($(stat -c %s "$tmp/efi") / 1048576 + 1))
+	local need_mb=$((efi_mb + 40))
+	local total_mb=64
+	while [ "$total_mb" -lt "$need_mb" ]; do total_mb=$((total_mb * 2)); done
+	local part_mb=$((total_mb - 4))
+	rm -f "$out"
+	truncate -s "${total_mb}M" "$out"
+	sgdisk -o -n "1:2048:+${part_mb}M" -t 1:ef00 -c 1:TB371FC_ESP "$out" >/dev/null
+	truncate -s "${part_mb}M" "$tmp/esp.fat"
+	mkfs.vfat -F 32 -n TB371FC_ESP "$tmp/esp.fat" >/dev/null
+	mmd -i "$tmp/esp.fat" ::/EFI ::/EFI/BOOT
+	mcopy -i "$tmp/esp.fat" "$tmp/efi" ::/EFI/BOOT/BOOTAA64.EFI
+	dd if="$tmp/esp.fat" of="$out" bs=512 seek=2048 conv=notrunc status=none
+	ls -l "$out"
+}
+
 cmd=${1:-}
 shift || usage
 case $cmd in
 keys) [ $# = 1 ] || usage; keys "$1" ;;
 build) build_image "$@" ;;
 disk) [ $# = 2 ] || [ $# = 3 ] || usage; disk "$@" ;;
+sdcard) [ $# = 2 ] || [ $# = 3 ] || usage; sdcard "$@" ;;
 *) usage ;;
 esac
