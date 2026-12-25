@@ -3258,9 +3258,7 @@ impl<'a> Writer<'a> {
                     Type::U8 => "u8",
                     _ => fail!("ARG_MAX output type is not supported"),
                 };
-                if self.out.text.contains("
-softmax") || self.out.text.contains("
-argmax") {
+                if self.out.text.contains("\nsoftmax") || self.out.text.contains("\nargmax") {
                     fail!("a second trailing softmax/argmax");
                 }
                 writeln!(self.out.text, "argmax type={ty}   # on the CPU").unwrap();

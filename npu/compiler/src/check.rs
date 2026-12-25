@@ -379,7 +379,7 @@ fn one(
     let last = starts.iter().map(|&s| u64::from(s) + u64::from(region.size)).max().unwrap_or(0);
     // All constants must be used, or the layer has other ones than we think.
     let exact = region.what != Use::Constant || t.to == t.region.1;
-    let start = matches!(region.what, Use::Write { .. }) || (region.what == Use::Read && region.second.is_none() && (t.from - t.region.0).is_multiple_of(32)) || t.from == t.region.0;
+    let start = matches!(region.what, Use::Write { .. }) || (region.what == Use::Read && region.second.is_none() && t.from.checked_sub(t.region.0).is_some_and(|d| d.is_multiple_of(32))) || t.from == t.region.0;
     if !start || t.from < t.region.0 || t.to > t.region.1 || last > size || !exact {
         fail!("check: {t}, buffer {size:#x}");
     }

@@ -2154,6 +2154,17 @@ fn wave4_high_channel_depthwise_and_pool() {
     check(&compile(&g_mp).unwrap()).unwrap();
     let g_ap = Graph::chain((5, 5, 1056), UNIT, vec![layer(Op::AvgPool, (3, 3), (2, 2), Padding::Same)]);
     check(&compile(&g_ap).unwrap()).unwrap();
+
+    // 4. Malformed Read with t.from < region.start must return Err without unsigned underflow panic.
+    let mut bad = compile(&g_mp).unwrap();
+    let reg = bad
+        .regions
+        .iter_mut()
+        .find(|reg| reg.what == npuc::check::Use::Read && reg.second.is_none())
+        .expect("read region present");
+    reg.start += 32;
+    let err = check(&bad).unwrap_err().0;
+    assert!(err.contains("reads"), "expected bounds error from check::one, got: {err}");
 }
 
 /// Wave 4: Trailing TFLite ARG_MAX (op 56) on CPU (i64, i32, u8, negative axis, tie-breaking).
