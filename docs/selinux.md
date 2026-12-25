@@ -1,6 +1,6 @@
 # SELinux, and the way back when a system does not start
 
-State: 2026-12-25. The kernel has SELinux from image `sel1` on. The tablet runs *permissive*; *enforcing* has not been tried yet. A root decides for itself: with `SELINUX=disabled` nothing changes.
+State: 2026-12-25. The kernel has SELinux from image `sel1` on. The tablet runs *enforcing* since that day. A root decides for itself: with `SELINUX=disabled` nothing changes.
 
 ## Switch it on
 
@@ -40,12 +40,16 @@ First start with `sel1` (2026-12-25), permissive:
 | Who | What | Why | Now |
 |---|---|---|---|
 | `iio-sensor-proxy` | read `passwd`, send to the journal, pass a directory it does not own | It is the version for the sensor hub: it opens more than the policy for the usual one knows | allowed in `tb371fc.cil`; no refusal after a restart of the service |
-| `alsactl`, started by udev | its lock files in `/run/lock` got another type than the policy expects | Fedora starts it from its own unit, our sound card comes up later through udev | file transition in `tb371fc.cil`; no refusal at the next two starts |
+| `alsactl`, started by udev | its lock files in `/run/lock`, and the directory itself, had LVM's type | We have no systemd in the initramfs. LVM's service was the first to need `/run/lock` and made it, with its own label | `boot/init` makes the directory, as an initrd of Fedora does (image `sel2`); no rule needed |
 | `systemd-oomd` | send to the journal | not peculiar to us: Fedora's policy lacks the rule | allowed in `tb371fc.cil` |
 
 The last one was seen only in the journal. `check` used `ausearch -ts boot`, which goes by the time; the clock of this tablet is wrong until the RTC offset or the network sets it, so everything from the first seconds was missing. `check` reads the journal of the present boot now.
 
-Before *enforcing*: suspend, sound, camera, fingerprint and a container under *permissive*, then `install.sh check` must be empty.
+Then *enforcing* (2026-12-25), first with `setenforce 1`, later from the start with `sel1` and `sel2`:
+
+- No failed unit, no refusal. Modules, firmware, network, containers (Podman, Docker), the fingerprint service, sensors and suspend work. Not tried yet: a day of use with a session, sound, camera and fingerprint in it.
+- One refusal shows only when enforcing: `iio-sensor-proxy` asks for `dac_override` once `dac_read_search` is refused. *Permissive* cannot show such a second attempt. So use `setenforce 1` for a while, with a timer that runs `setenforce 0`, before `install.sh enforce`.
+- The way back: with `2` in `boot-tries` the next start was *permissive* by itself, said so in the kernel log (`SELinux permissive for this boot (tries: 2)`), and the one after it was *enforcing* again.
 
 ## How it works
 

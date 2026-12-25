@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 25 Dec 2026 07:00:00 +0000
+Subject: [PATCH] net: qrtr: do not call a packet for a closed port invalid
+
+A client may close its socket while a message for it is on its way from a
+remote processor. qrtr_endpoint_post() finds no such port and returns
+-EINVAL, as for a malformed packet, and the transport logs an error:
+
+  qcom_smd_qrtr 5c00000.remoteproc:glink-edge.IPCRTR.-1.-1: invalid ipcrouter packet
+
+Seen on the Lenovo TB371FC at boot: a program asks the sensor DSP which
+sensors it has and exits; another indication of the same service comes
+right after. With the header printed, it is a plain data packet from node
+9, port 12 (the sensor service) to a client port that is gone.
+
+There is nothing wrong with such a packet or with the transport. Drop it
+and return success. Malformed packets are still reported.
+
+Fixes: bdabad3e363d ("net: Add Qualcomm IPC router")
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
+---
+ net/qrtr/af_qrtr.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/net/qrtr/af_qrtr.c b/net/qrtr/af_qrtr.c
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -552,8 +552,11 @@
+ 		qrtr_tx_resume(node, skb);
+ 	} else {
+ 		ipc = qrtr_port_lookup(cb->dst_port);
+-		if (!ipc)
+-			goto err;
++		if (!ipc) {
++			/* Closed while the packet was on its way, a valid packet */
++			kfree_skb(skb);
++			return 0;
++		}
+ 
+ 		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
+ 			qrtr_port_put(ipc);
+-- 
+2.53.0
+
