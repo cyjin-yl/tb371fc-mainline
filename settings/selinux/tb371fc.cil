@@ -12,3 +12,6 @@
 (allow iiosensorproxy_t syslogd_t (unix_dgram_socket (sendto)))
 ; The same lookup tries a home directory that the unit hides. Nothing needs it.
 (dontaudit iiosensorproxy_t self (capability (dac_read_search)))
+
+; systemd-oomd writes to the journal's own socket now and then.
+(allow systemd_oomd_t syslogd_t (unix_dgram_socket (sendto)))

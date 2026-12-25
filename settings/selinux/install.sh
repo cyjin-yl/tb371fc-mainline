@@ -21,7 +21,8 @@ mode() {
 }
 
 denials() {
-	ausearch -m avc,user_avc,selinux_err -ts boot 2>/dev/null | grep -E 'avc: +denied|SELINUX_ERR' || :
+	# Not ausearch: it goes by the time, and the clock is wrong during the first seconds
+	journalctl -b -o cat --no-pager _TRANSPORT=audit | grep -E 'avc: +denied|SELINUX_ERR' || :
 }
 
 case "${1:-}" in

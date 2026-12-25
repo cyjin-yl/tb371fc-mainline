@@ -40,7 +40,10 @@ First start with `sel1` (2026-12-25), permissive:
 | Who | What | Why | Now |
 |---|---|---|---|
 | `iio-sensor-proxy` | read `passwd`, send to the journal, pass a directory it does not own | It is the version for the sensor hub: it opens more than the policy for the usual one knows | allowed in `tb371fc.cil`; no refusal after a restart of the service |
-| `alsactl`, started by udev | its lock files in `/run/lock` got another type than the policy expects | Fedora starts it from its own unit, our sound card comes up later through udev | file transition in `tb371fc.cil`; to be confirmed at the next start |
+| `alsactl`, started by udev | its lock files in `/run/lock` got another type than the policy expects | Fedora starts it from its own unit, our sound card comes up later through udev | file transition in `tb371fc.cil`; no refusal at the next two starts |
+| `systemd-oomd` | send to the journal | not peculiar to us: Fedora's policy lacks the rule | allowed in `tb371fc.cil` |
+
+The last one was seen only in the journal. `check` used `ausearch -ts boot`, which goes by the time; the clock of this tablet is wrong until the RTC offset or the network sets it, so everything from the first seconds was missing. `check` reads the journal of the present boot now.
 
 Before *enforcing*: suspend, sound, camera, fingerprint and a container under *permissive*, then `install.sh check` must be empty.
 

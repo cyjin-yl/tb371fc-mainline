@@ -23,7 +23,7 @@ Each issue has the goal, what to read, a checklist and the rules. Tick a point t
 - Image **`sel1`** in `recovery_a` (sha256 `e48cd680…c96cc`): v7.3.10 with every patch up to 0083, SELinux built in, and the boot menu from [`tools/tb-bootmenu`](../tools/tb-bootmenu/). Flashed and booted on 2026-12-25. SELinux runs *permissive* ([selinux.md](selinux.md)).
 - Rollback: `~/tb-update/recovery_a-before-tb371fc-sel1.img` on the tablet (that is `std1`, sha256 `508d4ffd…aef795a7`, patches to 0082, no SELinux).
 - The boot menu's stored default is Android with 30 s: after a restart without `tb-boot-next fedora` and without a key press the tablet is in Android. Tools use `sudo tb-boot-next fedora` first.
-- Not tested yet on `sel1`: suspend with patch 0083 (the crash of the sensor service at resume).
+- Suspend with patch 0083 on `sel1` (2026-12-25): 25 s and 10 min, both woken by the RTC alarm on time, no crash of the sensor service, network back a few seconds after. A tablet that is not reachable over the network after 15 minutes at the login screen is asleep, not frozen: GDM suspends it, and only the cover, the power key or an alarm wake it.
 - After the boot (`std1`): no failed unit, not tainted, six kernel lines at warning level or above. New is one `qcom_smd_qrtr ... invalid ipcrouter packet` when the sensor DSP starts (11 s); sensors and cover work, the cause is not known.
 - Automatic login is off since 2026-12-25 (user): with it the keyring stayed locked and Chrome asked for the password. The relay, `sshd` and Wi-Fi start without a login (user lingering, a system connection), so remote work goes on after a reboot.
 - Tried by the user on `std1`: touch in the corners, the cover (locks, screen off and on), unlocking the lock screen with the finger.
