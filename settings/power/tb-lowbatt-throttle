@@ -76,6 +76,9 @@ clamp_freq() {
 	echo "$target"
 }
 
+# Preserve original GPU max_freq so stage 0 restores the exact pre-run ceiling.
+ORIG_GPU_MAX=$(read_file_or_empty "$GPU_DIR/max_freq")
+
 apply_stage() {
 	local stage="$1"
 	local p4_max p4_min p7_max p7_min g_max g_min
@@ -84,7 +87,7 @@ apply_stage() {
 	p4_min=$(read_file_or_empty "$CPU_DIR/policy4/cpuinfo_min_freq")
 	p7_max=$(read_file_or_empty "$CPU_DIR/policy7/cpuinfo_max_freq")
 	p7_min=$(read_file_or_empty "$CPU_DIR/policy7/cpuinfo_min_freq")
-	g_max=$(read_file_or_empty "$GPU_DIR/max_freq")
+	g_max="${ORIG_GPU_MAX:-$(read_file_or_empty "$GPU_DIR/max_freq")}"
 	g_min=$(read_file_or_empty "$GPU_DIR/min_freq")
 
 	case "$stage" in
@@ -112,8 +115,6 @@ apply_stage() {
 	esac
 }
 
-# Preserve original GPU max_freq so stage 0 restores the exact pre-run ceiling.
-ORIG_GPU_MAX=$(read_file_or_empty "$GPU_DIR/max_freq")
 restore_all() {
 	local p4_max p7_max
 	p4_max=$(read_file_or_empty "$CPU_DIR/policy4/cpuinfo_max_freq")

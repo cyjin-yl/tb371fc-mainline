@@ -11,7 +11,7 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
-ReadWritePaths=/sys/devices/system/cpu/cpufreq /sys/class/devfreq
+ReadWritePaths=/sys/devices/system/cpu/cpufreq /sys/class/devfreq -/sys/devices/platform/soc@0/3d00000.gpu/devfreq
 
 [Install]
 WantedBy=multi-user.target
