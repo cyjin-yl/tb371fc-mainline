@@ -1,0 +1,51 @@
+From 616bd6337a7497c4a1f450f77c3fd0a2c6c9cc27 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 25 Dec 2026 17:12:17 +0000
+Subject: [PATCH] usb: typec: propagate mode changes to port retimer
+
+typec_register_port() acquires port->retimer (retimer-switch) alongside
+port->mux (mode-switch), and typec_altmode_set_switches() updates both
+during alternate mode entry. However, typec_set_mode() only calls
+typec_mux_set(port->mux, &state) and never updates port->retimer.
+
+On boards such as Lenovo Xiaoxin Pad Pro 12.7 (TB371FC), TCPM connects
+its Type-C port retimer-switch to a Parade PS5169 redriver (which in
+turn cascades its downstream mode-switch to the QMP combo PHY) while
+mode-switch on the port points to an FSA4480 analog audio mux. Because
+typec_set_mode() skipped port->retimer, TYPEC_STATE_USB never reached
+ps5169_retimer_set(), leaving PS5169 stuck in safe/disconnected routing
+(0x40 = 0x80) instead of enabling USB 3 SuperSpeed lanes (0x40 = 0xc0 /
+0xd0) and LFPS tuning (0x8d/0x90 = 0x01).
+
+Call typec_retimer_set(port->retimer, &retimer_state) in
+typec_set_mode() before updating port->mux. Ignore -EOPNOTSUPP (and
+-EINVAL for accessory modes >= TYPEC_STATE_MODAL such as
+TYPEC_MODE_AUDIO, which retimers like ps5169/nb7vpq904m/ptn36502 do not
+handle) so analog audio muxes still receive accessory mode updates.
+---
+ drivers/usb/typec/class.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/usb/typec/class.c b/drivers/usb/typec/class.c
+index 9d9703c70..985a2c279 100644
+--- a/drivers/usb/typec/class.c
++++ b/drivers/usb/typec/class.c
+@@ -2498,7 +2498,15 @@ EXPORT_SYMBOL_GPL(typec_get_orientation);
+  */
+ int typec_set_mode(struct typec_port *port, int mode)
+ {
++	struct typec_retimer_state retimer_state = { };
+ 	struct typec_mux_state state = { };
++	int ret;
++
++	retimer_state.mode = mode;
++	ret = typec_retimer_set(port->retimer, &retimer_state);
++	if (ret && ret != -EOPNOTSUPP &&
++	    !(mode >= TYPEC_STATE_MODAL && ret == -EINVAL))
++		return ret;
+ 
+ 	state.mode = mode;
+ 
+-- 
+2.43.0
+
