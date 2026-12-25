@@ -1,0 +1,40 @@
+# Upstream PR template: fedora-selinux/selinux-policy (Issue #15)
+# Target repo: https://github.com/fedora-selinux/selinux-policy (branch: rawhide)
+# Base commit: 1a2ab6c2c579be33a0cea304109e4f882c7af00d ("Remove smartmon module")
+# Source policy: settings/selinux/tb371fc.cil (see docs/selinux.md)
+#
+# STATUS:
+#   - NO external PR or issue has been opened.
+#   - Both patches apply cleanly (`git apply --check`) to rawhide 1a2ab6c2c579
+#     both individually and sequentially.
+#   - See PR-TEMPLATE.md for full GitHub PR text and the scope analysis for
+#     the remaining libssc-specific iiosensorproxy_t rules kept local.
+
+Included general-use patches:
+  0001-Allow-systemd-oomd-sendto-to-syslogd.patch
+    policy/modules/system/systemd.te: add optional_policy logging_dgram_send(systemd_oomd_t)
+  0002-Allow-iio-sensor-proxy-sendto-to-syslogd.patch
+    policy/modules/contrib/iiosensorproxy.te: add logging_dgram_send(iiosensorproxy_t)
+
+Intentionally excluded (kept local in settings/selinux/tb371fc.cil):
+  - iiosensorproxy_t passwd_file_t (read/open/getattr/map) and
+    dontaudit iiosensorproxy_t self:capability { dac_read_search dac_override }.
+    These arise from GLib user/home lookup in the libssc/SSC-enabled build of
+    iio-sensor-proxy (Fedora Mobility), not stock Fedora 45. Note that upstream
+    rawhide already merged commit 0c927127c0d3 ("Allow iiosensorproxy create
+    and use qipcrtr_socket", resolving fedora-selinux/selinux-policy#3514) for
+    Qualcomm ADSP / libssc; see PR-TEMPLATE.md if you later choose to submit
+    these two rules in a separate libssc-scoped PR with verbatim AVC denials.
+
+Suggested GitHub PR title:
+  Allow systemd-oomd and iio-sensor-proxy sendto to syslogd
+
+How to apply and open a GitHub PR after review/sign-off:
+  git clone https://github.com/fedora-selinux/selinux-policy.git
+  cd selinux-policy
+  git checkout -b allow-oomd-iiosensorproxy-syslogd-dgram rawhide
+  git am -s /path/to/tb371fc-mainline/upstream-patches/fedora-selinux/000*.patch
+  # Optional: append verbatim AVC denial lines from `journalctl -k` / `ausearch -m avc`
+  # to the commit messages or PR description if desired.
+  # Push branch to your fork and open a PR against fedora-selinux/selinux-policy (rawhide)
+  # using the title and body in PR-TEMPLATE.md.

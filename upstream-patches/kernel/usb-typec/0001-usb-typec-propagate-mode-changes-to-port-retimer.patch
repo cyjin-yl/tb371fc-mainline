@@ -1,0 +1,58 @@
+From 8bda7603904b84014153b8d87e560066feb921e8 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 17:12:17 +0000
+Subject: [PATCH] usb: typec: propagate mode changes to port retimer
+
+typec_register_port() acquires port->retimer (retimer-switch) alongside
+port->mux (mode-switch), and typec_altmode_set_switches() updates both
+during alternate mode entry. However, typec_set_mode() only calls
+typec_mux_set(port->mux, &state) and never updates port->retimer,
+leaving port->retimer unused outside registration and release.
+
+On boards where a Type-C port connects retimer-switch to a retimer or
+redriver (such as nb7vpq904m, ptn36502, ps883x, or the Parade PS5169 on
+Lenovo TB371FC / SM8250, cascading its downstream mode-switch to a combo
+USB/DP PHY) while mode-switch on the port points to an analog audio mux
+(such as fsa4480), TYPEC_STATE_USB and TYPEC_STATE_SAFE transitions from
+TCPM/UCSI/tipd never reach the retimer. This leaves the retimer in its
+disconnected/safe state instead of enabling SuperSpeed USB lanes.
+
+Call typec_retimer_set(port->retimer, &retimer_state) in
+typec_set_mode() before updating port->mux, matching the ordering in
+typec_altmode_set_switches(). Ignore -EOPNOTSUPP, as well as -EINVAL
+for modes >= TYPEC_STATE_MODAL (accessory modes such as
+TYPEC_MODE_AUDIO or TYPEC_MODE_DEBUG, for which retimers like
+nb7vpq904m and ptn36502 return -EINVAL when svid != USB_TYPEC_DP_SID,
+and ps883x / cros_typec_switch return -EOPNOTSUPP), so port->mux still
+receives accessory mode updates.
+
+Fixes: f31a8702cd36 ("usb: typec: Add retimer handle to port")
+Cc: stable@vger.kernel.org
+---
+# TODO(owner): add Signed-off-by:
+ drivers/usb/typec/class.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/usb/typec/class.c b/drivers/usb/typec/class.c
+index cbd90d36ea95..2c6459570247 100644
+--- a/drivers/usb/typec/class.c
++++ b/drivers/usb/typec/class.c
+@@ -2501,7 +2501,15 @@ EXPORT_SYMBOL_GPL(typec_get_orientation);
+  */
+ int typec_set_mode(struct typec_port *port, int mode)
+ {
++	struct typec_retimer_state retimer_state = { };
+ 	struct typec_mux_state state = { };
++	int ret;
++
++	retimer_state.mode = mode;
++	ret = typec_retimer_set(port->retimer, &retimer_state);
++	if (ret && ret != -EOPNOTSUPP &&
++	    !(mode >= TYPEC_STATE_MODAL && ret == -EINVAL))
++		return ret;
+ 
+ 	state.mode = mode;
+ 
+-- 
+2.43.0
+

@@ -1,19 +1,21 @@
-# Upstream-Ready Patch Packages (Issue #19)
+# Upstream-Ready Patch Packages (Issues #19 & #15)
 
 Rebased, subsystem-split, build- and `checkpatch.pl --strict`-verified patch
 packages prepared from [docs/upstream-audit.md](../docs/upstream-audit.md)
-(tracking [issue #19](https://github.com/cyjin-yl/tb371fc-mainline/issues/19)).
+(tracking [issue #19](https://github.com/cyjin-yl/tb371fc-mainline/issues/19)
+and [issue #15](https://github.com/cyjin-yl/tb371fc-mainline/issues/15)).
 
-Active TB371FC patches under `patches/tb371fc/`, `patches/hexagonrpc/`, and
-`patches/libssc/` are **untouched**. No external emails, issues, or PRs have
-been sent, and **Mesa is intentionally excluded** (per
-[docs/mesa-upstream.md](../docs/mesa-upstream.md)).
+Active TB371FC patches under `patches/tb371fc/`, `patches/hexagonrpc/`,
+`patches/libssc/`, and `settings/selinux/` are **untouched**. No external
+emails, issues, or PRs have been sent, and **Mesa is intentionally excluded**
+(per [docs/mesa-upstream.md](../docs/mesa-upstream.md)).
 
 ## Verified upstream baselines
 
 - **Kernel (`linux-next`):** `next-20261221` — `742bc5bf1c12d4ca86de3d45fc3347781332dd54` (v7.4.0; TUNA mirror verified byte-for-byte identical to `git.kernel.org` via `git ls-remote`)
 - **`hexagonrpc`:** `https://github.com/linux-msm/hexagonrpc` — `3702396f3ef64a9e56af3aabc4d926f7007dd7ea`
 - **`libssc`:** `https://codeberg.org/DylanVanAssche/libssc` — `61d3f4676e2bc88f2b1465bba8c411abd96d6764`
+- **`fedora-selinux/selinux-policy` (`rawhide`):** `https://github.com/fedora-selinux/selinux-policy` — `1a2ab6c2c579be33a0cea304109e4f882c7af00d`
 
 ## Dropped patches (already upstream)
 
@@ -43,6 +45,7 @@ been sent, and **Mesa is intentionally excluded** (per
 | [`kernel/optional-supplies/`](kernel/optional-supplies/) | `0001-drm-msm-treat-GPU-vdd-and-vddcx-regulators-as-option.patch` | `0056` (1/3) | CLEAN | `drivers/gpu/drm/msm/msm_gpu.o` OK (0 warnings) | 0 code issues |
 | [`kernel/optional-supplies/`](kernel/optional-supplies/) | `0002-PCI-qcom-only-request-vdda-and-vddpe-3v3-supplies-wh.patch` | `0056` (2/3) | CLEAN | `drivers/pci/controller/dwc/pcie-qcom.o` OK (0 warnings) | 0 code issues |
 | [`kernel/optional-supplies/`](kernel/optional-supplies/) | `0003-HID-i2c-hid-of-only-request-vdd-and-vddl-supplies-wh.patch` | `0056` (3/3, rebased) | CLEAN | `drivers/hid/i2c-hid/i2c-hid-of.o` OK (0 warnings) | 0 code issues |
+| [`kernel/usb-typec/`](kernel/usb-typec/) | `0001-usb-typec-propagate-mode-changes-to-port-retimer.patch` | `0091` (`Fixes: f31a8702cd36`; QEMU-verified, optional physical USB 3 check before mailing) | CLEAN | `drivers/usb/typec/class.o` (`W=1`) OK (0 warnings) | 0 code issues |
 
 \* Every kernel patch intentionally omits `Signed-off-by:` (marked with `# TODO(owner): add Signed-off-by:` below `---`), so `checkpatch.pl --strict` reports only `ERROR: Missing Signed-off-by: line(s)`, `WARNING: Non-standard signature: Co-authored-by:` (owner may switch to `Assisted-by:` per subsystem convention), and `WARNING: Unknown commit id` in shallow `--depth 1` checkouts for `Fixes:` tags (all `Fixes:` SHAs and subjects were verified against `torvalds/linux`). All internal `Claude-Session:` trailers have been stripped.
 
@@ -52,6 +55,12 @@ been sent, and **Mesa is intentionally excluded** (per
 |---|---|---|---|---|
 | [`hexagonrpc/`](hexagonrpc/) | `0001-hexagonrpcd-serve-sns_reg_version.patch`<br>`0002-hexagonrpcd-optionally-serve-a-writable-sensor-regis.patch` (ported to `interp4`) | `3702396f3ef6` | CLEAN (sequential) | `meson` + `ninja` 0 warnings in touched files (default & `-Dhexagonrpcd_verbose=true`); `meson test` **3/3 OK** (`iobuffer`, `hexagonfs` incl. `test_mapped_rw`, `hexagonrpc`) |
 | [`libssc/`](libssc/) | `0001-sensor-use-the-error-before-giving-it-away.patch` | `61d3f4676e2b` | CLEAN | `meson` + `ninja` **119/119 targets OK** (0 warnings); `meson test` 7/7 `SKIP` (`exit 77`, expected without kernel `AF_QIPCRTR` module in container) |
+
+### Fedora `selinux-policy` (`rawhide` `1a2ab6c2c579`, Issue #15)
+
+| Directory | Patch(es) | Base SHA | `git apply` | Scope & Notes |
+|---|---|---|---|---|
+| [`fedora-selinux/`](fedora-selinux/) | `0001-Allow-systemd-oomd-sendto-to-syslogd.patch`<br>`0002-Allow-iio-sensor-proxy-sendto-to-syslogd.patch` | `1a2ab6c2c579` | CLEAN (single & sequential) | General-use `logging_dgram_send()` rules for `systemd_oomd_t` and `iiosensorproxy_t` (`syslogd_t:unix_dgram_socket sendto`). `libssc`-specific `iiosensorproxy_t` rules (`passwd_file_t` + `dontaudit dac_read_search/dac_override`) stay local in `settings/selinux/tb371fc.cil`; see [`fedora-selinux/PR-TEMPLATE.md`](fedora-selinux/PR-TEMPLATE.md). |
 
 ## Shortest owner workflow to sign off and send
 
@@ -65,8 +74,8 @@ git format-patch -o /tmp/send-<group> origin/master..HEAD
 # Send using the exact To:/Cc: command in upstream-patches/kernel/<group>/COVER-LETTER.txt
 ```
 
-### Userspace PRs (`hexagonrpc` / `libssc`)
+### Userspace & Fedora SELinux PRs (`hexagonrpc` / `libssc` / `fedora-selinux`)
 ```sh
-# Apply with your Signed-off-by:, push to your fork, and paste the PR text from COVER-LETTER.txt:
+# Apply with your Signed-off-by:, push to your fork, and paste the PR text from COVER-LETTER.txt / PR-TEMPLATE.md:
 git am -s /path/to/tb371fc-mainline/upstream-patches/<project>/000*.patch
 ```

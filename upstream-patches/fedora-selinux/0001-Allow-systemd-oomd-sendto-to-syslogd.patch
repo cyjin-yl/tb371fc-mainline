@@ -1,0 +1,41 @@
+From dcc3134717bf04af76dfbda99303286b4d68b0bd Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 18:00:00 +0000
+Subject: [PATCH 1/2] Allow systemd-oomd sendto to syslogd
+
+Allow systemd-oomd to send messages to syslogd over a unix domain
+datagram socket (/run/systemd/journal/socket).
+
+systemd_oomd_t currently has kernel_dgram_send(systemd_oomd_t) for
+initrd-created journald sockets labeled kernel_t, but lacks
+logging_dgram_send(systemd_oomd_t) when systemd-journald owns the
+socket as syslogd_t (for example without a systemd initrd or after a
+journald restart). Other systemd domains in systemd.te (systemd_sleep_t,
+systemd_pstore_t, systemd_resolved_t, systemd_user_runtimedir_t) already
+allow logging_dgram_send() in an optional_policy block.
+
+Observed under Fedora 45 (selinux-policy 45.34) enforcing mode as a
+denied unix_dgram_socket sendto from systemd_oomd_t to syslogd_t.
+---
+# TODO(owner): add Signed-off-by:
+ policy/modules/system/systemd.te | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/policy/modules/system/systemd.te b/policy/modules/system/systemd.te
+index f18e88f34..7231d7654 100644
+--- a/policy/modules/system/systemd.te
++++ b/policy/modules/system/systemd.te
+@@ -2125,6 +2125,10 @@ optional_policy(`
+ 	dbus_watch_pid_sock_files(systemd_oomd_t)
+ ')
+ 
++optional_policy(`
++	logging_dgram_send(systemd_oomd_t)
++')
++
+ ########################################
+ #
+ # systemd_nsresourced local policy
+-- 
+2.43.0
+

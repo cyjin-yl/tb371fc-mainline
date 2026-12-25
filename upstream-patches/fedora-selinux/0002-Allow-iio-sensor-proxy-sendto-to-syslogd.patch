@@ -1,0 +1,38 @@
+From ebcfc9880023c24fd61bb752c0f890a29979faba Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 18:00:01 +0000
+Subject: [PATCH 2/2] Allow iio-sensor-proxy sendto to syslogd
+
+Allow iio-sensor-proxy to send messages to syslogd over a unix domain
+datagram socket (/run/systemd/journal/socket).
+
+Commit 08afef5715ac ("Allow iio-sensor-proxy sendto to journald over a
+unix datagram socket") added kernel_dgram_send(iiosensorproxy_t) for
+journald sockets labeled kernel_t, and commit e7b4fd3e61ef added
+logging_stream_connect_syslog(iiosensorproxy_t), but sending datagrams
+to a journald socket labeled syslogd_t (when journald creates or
+recreates /run/systemd/journal/socket outside a systemd initrd) is
+still denied.
+
+Observed under Fedora 45 (selinux-policy 45.34) enforcing mode as a
+denied unix_dgram_socket sendto from iiosensorproxy_t to syslogd_t.
+---
+# TODO(owner): add Signed-off-by:
+ policy/modules/contrib/iiosensorproxy.te | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/policy/modules/contrib/iiosensorproxy.te b/policy/modules/contrib/iiosensorproxy.te
+index 3d4c9037d..29d5fa27c 100644
+--- a/policy/modules/contrib/iiosensorproxy.te
++++ b/policy/modules/contrib/iiosensorproxy.te
+@@ -42,6 +42,7 @@ optional_policy(`
+ ')
+ 
+ optional_policy(`
++	logging_dgram_send(iiosensorproxy_t)
+ 	logging_stream_connect_syslog(iiosensorproxy_t)
+ ')
+ 
+-- 
+2.43.0
+

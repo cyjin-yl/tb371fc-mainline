@@ -1,0 +1,48 @@
+# Upstream submission template: USB Type-C class (port retimer mode propagation)
+# Base tree: linux-next next-20261221 (742bc5bf1c12d4ca86de3d45fc3347781332dd54)
+# Source patch: patches/tb371fc/0091-usb-typec-propagate-mode-changes-to-port-retimer.patch
+#
+# VERIFICATION STATUS:
+#   - Verified end-to-end on QEMU (qemu-tb371fc 8fc90e42 with
+#     usb-reference=on,ps5169-reference=on): CC1 normal attach, CC2 reverse
+#     flip, and detach all propagate TYPEC_STATE_USB / TYPEC_STATE_SAFE
+#     through port->retimer (PS5169 -> QMP combo PHY) with xHCI USB 3.0
+#     SuperSpeed enumeration.
+#   - Optional pre-mailing check: confirm physical USB 3 SuperSpeed
+#     enumeration on TB371FC hardware with a known USB 3 cable/adapter so
+#     you can report physical hardware verification in addition to QEMU.
+#   - Verified on linux-next next-20261221 (742bc5bf1c12):
+#     * git apply --check: CLEAN (0 offset)
+#     * scripts/checkpatch.pl --strict --no-signoff: 0 errors, 0 warnings, 0 checks
+#     * ARCH=arm64 W=1 drivers/usb/typec/class.o: OK (0 warnings)
+#
+# BEFORE SENDING:
+#   1. Review the patch and verify your real name/email in From:.
+#   2. Apply with `git am -s` (or remove `# TODO(owner): add Signed-off-by:`
+#      and add `Signed-off-by: Your Name <your@email>` above `---`).
+#   3. Optional: add an `Assisted-by:` trailer per subsystem preference.
+
+To:
+  Heikki Krogerus <heikki.krogerus@linux.intel.com>
+  Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+
+Cc:
+  Prashant Malani <pmalani@chromium.org>
+  linux-usb@vger.kernel.org
+  linux-kernel@vger.kernel.org
+  stable@vger.kernel.org
+
+Owner workflow (apply with sign-off, re-export, and send):
+  # Inside your linux-next checkout:
+  git checkout -b submit-usb-typec origin/master
+  git am -s /path/to/tb371fc-mainline/upstream-patches/kernel/usb-typec/0001-usb-typec-propagate-mode-changes-to-port-retimer.patch
+  git format-patch -1 -o /tmp/send-usb-typec origin/master..HEAD
+
+Send command template (single patch, no cover letter needed):
+  git send-email \
+    --to="Heikki Krogerus <heikki.krogerus@linux.intel.com>" \
+    --to="Greg Kroah-Hartman <gregkh@linuxfoundation.org>" \
+    --cc="Prashant Malani <pmalani@chromium.org>" \
+    --cc="linux-usb@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    /tmp/send-usb-typec/0001-usb-typec-propagate-mode-changes-to-port-retimer.patch
