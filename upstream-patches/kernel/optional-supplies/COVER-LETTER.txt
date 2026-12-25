@@ -1,0 +1,105 @@
+# Upstream submission templates: optional supplies (split from local patch 0056)
+# Base tree: linux-next next-20261221 (742bc5bf1c12d4ca86de3d45fc3347781332dd54)
+#
+# IMPORTANT: Send these 3 patches SEPARATELY to their respective subsystem
+# maintainers/lists (they are NOT a single cross-subsystem series).
+#
+# REGULATOR REVIEW CAVEAT (read before sending!):
+#   Upstream regulator maintainers (Mark Brown, Liam Girdwood) generally treat
+#   power pins that physically exist on a silicon block as required supplies:
+#   when a board wires a supply always-on, the preferred DT pattern is either
+#   providing an explicit fixed-regulator in DT or accepting the dummy
+#   regulator fallback from regulator_get(). regulator_get_optional() (and
+#   checking *-supply presence in DT) is normally reserved for supplies that
+#   genuinely do not exist on some hardware variants (e.g., newer Adreno GPUs
+#   powered via GDSC/power domains instead of direct vdd/vddcx rails).
+#
+#   - Patch 1 (drm/msm GPU) has the strongest upstream case because newer
+#     Adreno GPUs use power-domains/GMU rather than direct vdd/vddcx rails and
+#     msm_gpu.c already turns IS_ERR() into NULL.
+#   - Patches 2 (PCI: qcom) and 3 (HID: i2c-hid-of) are more review-sensitive:
+#     be prepared for reviewers to ask why the board DTS does not wire the
+#     supply (or a fixed-regulator) instead of gating bulk_get() on
+#     of_property_present() / device_property_present().
+#
+# BEFORE SENDING EACH PATCH:
+#   1. Review the patch and verify From:.
+#   2. Remove "# TODO(owner): add Signed-off-by:" and add Signed-off-by: above "---".
+#   3. Decide whether to keep "Co-authored-by:" or switch to "Assisted-by:".
+
+------------------------------------------------------------------------
+Patch 1: DRM/MSM GPU (drivers/gpu/drm/msm/msm_gpu.c)
+------------------------------------------------------------------------
+To:
+  Rob Clark <robin.clark@oss.qualcomm.com>
+  Sean Paul <sean@poorly.run>
+  Konrad Dybcio <konradybcio@kernel.org>
+  Akhil P Oommen <akhilpo@oss.qualcomm.com>
+  Dmitry Baryshkov <lumag@kernel.org>
+Cc:
+  Abhinav Kumar <abhinav.kumar@linux.dev>
+  David Airlie <airlied@gmail.com>
+  Simona Vetter <simona@ffwll.ch>
+  linux-arm-msm@vger.kernel.org
+  dri-devel@lists.freedesktop.org
+  freedreno@lists.freedesktop.org
+  linux-kernel@vger.kernel.org
+
+  git send-email \
+    --to="Rob Clark <robin.clark@oss.qualcomm.com>" \
+    --to="Sean Paul <sean@poorly.run>" \
+    --to="Konrad Dybcio <konradybcio@kernel.org>" \
+    --to="Akhil P Oommen <akhilpo@oss.qualcomm.com>" \
+    --to="Dmitry Baryshkov <lumag@kernel.org>" \
+    --cc="Abhinav Kumar <abhinav.kumar@linux.dev>" \
+    --cc="David Airlie <airlied@gmail.com>" \
+    --cc="Simona Vetter <simona@ffwll.ch>" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="dri-devel@lists.freedesktop.org" \
+    --cc="freedreno@lists.freedesktop.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/optional-supplies/0001-drm-msm-treat-GPU-vdd-and-vddcx-regulators-as-option.patch
+
+------------------------------------------------------------------------
+Patch 2: PCI: qcom (drivers/pci/controller/dwc/pcie-qcom.c)
+------------------------------------------------------------------------
+To:
+  Manivannan Sadhasivam <mani@kernel.org>
+  Lorenzo Pieralisi <lpieralisi@kernel.org>
+  Krzysztof Wilczyński <kwilczynski@kernel.org>
+  Bjorn Helgaas <bhelgaas@google.com>
+Cc:
+  Rob Herring <robh@kernel.org>
+  linux-pci@vger.kernel.org
+  linux-arm-msm@vger.kernel.org
+  linux-kernel@vger.kernel.org
+
+  git send-email \
+    --to="Manivannan Sadhasivam <mani@kernel.org>" \
+    --to="Lorenzo Pieralisi <lpieralisi@kernel.org>" \
+    --to="Krzysztof Wilczyński <kwilczynski@kernel.org>" \
+    --to="Bjorn Helgaas <bhelgaas@google.com>" \
+    --cc="Rob Herring <robh@kernel.org>" \
+    --cc="linux-pci@vger.kernel.org" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/optional-supplies/0002-PCI-qcom-only-request-vdda-and-vddpe-3v3-supplies-wh.patch
+
+------------------------------------------------------------------------
+Patch 3: HID: i2c-hid-of (drivers/hid/i2c-hid/i2c-hid-of.c)
+------------------------------------------------------------------------
+Rebased off local wake_gpio onto upstream linux-next.
+
+To:
+  Jiri Kosina <jikos@kernel.org>
+  Benjamin Tissoires <bentiss@kernel.org>
+Cc:
+  linux-input@vger.kernel.org
+  linux-kernel@vger.kernel.org
+
+  git send-email \
+    --to="Jiri Kosina <jikos@kernel.org>" \
+    --to="Benjamin Tissoires <bentiss@kernel.org>" \
+    --cc="linux-input@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/optional-supplies/0003-HID-i2c-hid-of-only-request-vdd-and-vddl-supplies-wh.patch

@@ -1,0 +1,79 @@
+From 428ddf13c3469c8fe9f962ba16699aa3c334d998 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:45:04 +0000
+Subject: [PATCH] PCI: qcom: only request vdda and vddpe-3v3 supplies when
+ present in DT
+
+The qcom,pcie bindings do not require vdda-supply or vddpe-3v3-supply.
+When they are absent from the devicetree, devm_regulator_bulk_get() logs
+dummy-regulator warnings on every probe attempt, including repeated
+deferred probes.
+
+Check of_property_present() before adding each supply to the bulk array
+and track the actual number of requested supplies.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/pci/controller/dwc/pcie-qcom.c | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index 863a3161e..7199337b3 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -258,6 +258,7 @@ struct qcom_pcie_resources_2_7_0 {
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
+ 	struct regulator_bulk_data supplies[QCOM_PCIE_2_7_0_MAX_SUPPLIES];
++	int num_supplies;
+ 	struct reset_control *rst;
+ };
+ 
+@@ -1051,10 +1052,12 @@ static int qcom_pcie_get_resources_2_7_0(struct qcom_pcie *pcie)
+ 	if (IS_ERR(res->rst))
+ 		return PTR_ERR(res->rst);
+ 
+-	res->supplies[0].supply = "vdda";
+-	res->supplies[1].supply = "vddpe-3v3";
+-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(res->supplies),
+-				      res->supplies);
++	/* Both are optional in the binding */
++	if (of_property_present(dev->of_node, "vdda-supply"))
++		res->supplies[res->num_supplies++].supply = "vdda";
++	if (of_property_present(dev->of_node, "vddpe-3v3-supply"))
++		res->supplies[res->num_supplies++].supply = "vddpe-3v3";
++	ret = devm_regulator_bulk_get(dev, res->num_supplies, res->supplies);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1075,7 +1078,7 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
+ 	u32 val;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(res->supplies), res->supplies);
++	ret = regulator_bulk_enable(res->num_supplies, res->supplies);
+ 	if (ret < 0) {
+ 		dev_err(dev, "cannot enable regulators\n");
+ 		return ret;
+@@ -1136,7 +1139,7 @@ static int qcom_pcie_init_2_7_0(struct qcom_pcie *pcie)
+ err_disable_clocks:
+ 	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+ err_disable_regulators:
+-	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
++	regulator_bulk_disable(res->num_supplies, res->supplies);
+ 
+ 	return ret;
+ }
+@@ -1197,7 +1200,7 @@ static void qcom_pcie_deinit_2_7_0(struct qcom_pcie *pcie)
+ 
+ 	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+ 
+-	regulator_bulk_disable(ARRAY_SIZE(res->supplies), res->supplies);
++	regulator_bulk_disable(res->num_supplies, res->supplies);
+ }
+ 
+ static int qcom_pcie_config_sid_1_9_0(struct qcom_pcie *pcie)
+-- 
+2.43.0
+

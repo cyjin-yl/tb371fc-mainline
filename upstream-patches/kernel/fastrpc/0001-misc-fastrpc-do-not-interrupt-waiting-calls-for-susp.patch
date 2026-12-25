@@ -1,0 +1,52 @@
+From 6c5d2b242fc2b9d5f06b6d28bc81e9f39281333b Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:47:03 +0000
+Subject: [PATCH 1/5] misc: fastrpc: do not interrupt waiting calls for suspend
+
+A reverse-tunnel daemon such as hexagonrpcd always keeps an invoke call
+waiting for the next DSP request. Using wait_for_completion_interruptible()
+causes the PM freezer to interrupt that wait with -ERESTARTSYS on every
+system suspend.
+
+On stable kernels before interrupted-context parking, the restarted ioctl
+resent the same request to the DSP on resume and crashed the sensor DSP on
+the Lenovo TB371FC (SM8250):
+
+  Restarting tasks: Starting
+  PDM: service 'sensor_process' crash: 'EX:sensor_process:0x1:frpc_dsp:...'
+  remoteproc remoteproc0: crash detected in slpi: type fatal error
+
+Even with interrupted-context parking, waking the listener and bouncing
+through -ERESTARTSYS on every suspend/resume cycle is unnecessary and
+breaks callers that do not automatically restart the exact same ioctl.
+
+Wait in TASK_INTERRUPTIBLE | TASK_FREEZABLE so the task freezes cleanly in
+place during suspend and continues waiting for the same completion after
+resume.
+
+Fixes: c68cfb718c8f ("misc: fastrpc: Add support for context Invoke method")
+Cc: stable@vger.kernel.org
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/misc/fastrpc.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 283521a70..09f88fbc6 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -1428,7 +1428,9 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
+ 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
+ 			err = -ETIMEDOUT;
+ 	} else {
+-		err = wait_for_completion_interruptible(&ctx->work);
++		/* A restarted call would reach the DSP twice */
++		err = wait_for_completion_state(&ctx->work,
++						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+ 	}
+ 
+ 	return err;
+-- 
+2.43.0
+

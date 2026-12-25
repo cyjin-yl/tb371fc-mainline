@@ -1,0 +1,80 @@
+From bd4bd244de006156e1b724af1b58d5ef603e50c7 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:47:17 +0000
+Subject: [PATCH 4/5] misc: fastrpc: drop the DSP context reference only after
+ send
+
+fastrpc_context_alloc() links a new invoke context onto user->pending
+before fastrpc_get_args() runs and before fastrpc_invoke_send() takes the
+second reference for the DSP response.
+
+If fastrpc_rpmsg_remove() runs fastrpc_notify_users() in that window, or
+races with a failing rpmsg_send() in fastrpc_invoke_send(),
+fastrpc_context_schedule_put_work() sees put_work_scheduled == 0 and
+schedules put_work even though no DSP reference was taken (or
+fastrpc_invoke_send() also drops it synchronously), causing a double put
+and use-after-free of ctx.
+
+Track ownership of the DSP response reference directly with atomic_t
+dsp_ref: it starts at 0, is set to 1 with release semantics right after
+fastrpc_invoke_send() takes the second reference, and is claimed at most
+once via atomic_xchg(&ctx->dsp_ref, 0) by either the rpmsg_send() error
+path or fastrpc_context_schedule_put_work().
+
+Fixes: 5cb8f2410bee ("misc: fastrpc: drop the DSP-response reference on channel removal")
+Fixes: d2aa638ce218 ("misc: fastrpc: make put_work scheduling lock-free")
+Cc: stable@vger.kernel.org
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/misc/fastrpc.c | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 93bdf8321..eb5724d5a 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -283,8 +283,8 @@ struct fastrpc_invoke_ctx {
+ 	bool is_work_done;
+ 	/* process updates poll memory instead of glink response */
+ 	bool is_polled;
+-	/* set once put_work is queued; atomic as it's set from IRQ context */
+-	atomic_t put_work_scheduled;
++	/* set while the DSP holds a response reference; cleared once */
++	atomic_t dsp_ref;
+ 	struct kref refcount;
+ 	struct list_head node; /* list of ctxs */
+ 	struct completion work;
+@@ -670,12 +670,13 @@ static void fastrpc_context_put_wq(struct work_struct *work)
+ }
+ 
+ /*
+- * Schedules put_work at most once per ctx. Must stay lock-free: it runs from
+- * the glink rx hard-IRQ and from fastrpc_notify_users() with fl->lock held.
++ * Drop the DSP response reference at most once per ctx. Must stay lock-free:
++ * it runs from the glink rx hard-IRQ and from fastrpc_notify_users() with
++ * fl->lock held.
+  */
+ static void fastrpc_context_schedule_put_work(struct fastrpc_invoke_ctx *ctx)
+ {
+-	if (!atomic_xchg(&ctx->put_work_scheduled, 1))
++	if (atomic_xchg(&ctx->dsp_ref, 0))
+ 		schedule_work(&ctx->put_work);
+ }
+ 
+@@ -1379,10 +1380,11 @@ static int fastrpc_invoke_send(struct fastrpc_session_ctx *sctx,
+ 	msg->addr = ctx->buf ? ctx->buf->dma_addr : 0;
+ 	msg->size = roundup(ctx->msg_sz, PAGE_SIZE);
+ 	fastrpc_context_get(ctx);
++	atomic_set_release(&ctx->dsp_ref, 1);
+ 
+ 	ret = rpmsg_send(cctx->rpdev->ept, (void *)msg, sizeof(*msg));
+ 
+-	if (ret)
++	if (ret && atomic_xchg(&ctx->dsp_ref, 0))
+ 		fastrpc_context_put(ctx);
+ 
+ 	return ret;
+-- 
+2.43.0
+

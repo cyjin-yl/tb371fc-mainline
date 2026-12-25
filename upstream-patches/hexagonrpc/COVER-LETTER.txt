@@ -1,0 +1,40 @@
+# Upstream PR template: linux-msm/hexagonrpc
+# Target repo: https://github.com/linux-msm/hexagonrpc
+# Base commit: 3702396f3ef64a9e56af3aabc4d926f7007dd7ea ("Add paths to rpcd_builder for sdm845-lg-judyln")
+# Dropped: patches/hexagonrpc/0002-hexagonrpcd-listener-support-method-numbers-above-31.patch
+#          (already upstream since 78e2a94 + interp4 migration).
+
+Suggested GitHub PR title:
+  hexagonrpcd: serve sns_reg_version and optional writable sensor registry
+
+Suggested GitHub PR description:
+  Two commits tested on SM8250 (Lenovo TB371FC) sensor DSP firmware and
+  rebased onto `3702396` (including the `interp4` interface migration):
+
+  1. `hexagonrpcd: serve sns_reg_version`
+     Exposes `sensors/sns_reg_version` under both `/persist/sensors/registry`
+     (`/mnt/vendor/persist/sensors/registry`) and `/sns/sensors/registry`
+     (`/mnt/vendor/sns/sensors/registry`), matching the shared `registry_dir`
+     added alongside `sns_dir` in `3702396`.
+
+  2. `hexagonrpcd: optionally serve a writable sensor registry`
+     Adds `-w DIR` to serve a writable registry directory (confined with
+     `O_NOFOLLOW`, everything else stays read-only). Ports `apps_std`
+     `fwrite` (5), `fsync` (23), `fremove` (24), and `frename` (33) to the
+     upstream `interp4` method-definition format (`hexagonrpcd/interface/apps_std.{c,h}`),
+     raises `listener.c` `MAX_INBUFS` from 256 B to 16 KiB for file writes,
+     removes a leftover `memset(outbufs[0].p, ...)` in `apps_std_fflush()`
+     (whose `interp4` definition has 0 output buffers), and adds `test_mapped_rw()`
+     in `tests/test_hexagonfs.c`.
+
+  Build & test verification (both default and `-Dhexagonrpcd_verbose=true`):
+  - `meson setup build && ninja -C build && meson test -C build` -> 3/3 OK
+    (`iobuffer`, `hexagonfs` including `test_mapped_rw`, `hexagonrpc`).
+
+How to apply and open a GitHub PR after review/sign-off:
+  git clone https://github.com/linux-msm/hexagonrpc.git
+  cd hexagonrpc
+  git checkout -b tb371fc-sns-registry 3702396f3ef64a9e56af3aabc4d926f7007dd7ea
+  git am -s /path/to/tb371fc-mainline/upstream-patches/hexagonrpc/000*.patch
+  meson setup build && ninja -C build && meson test -C build
+  # Push branch to your fork and open a PR against linux-msm/hexagonrpc

@@ -1,0 +1,62 @@
+Subject: [PATCH 0/2] Input: add Qualcomm PM8150B haptics binding and driver
+
+This 2-patch series adds devicetree bindings and an input force-feedback
+driver for the haptics module in the Qualcomm PM8150B PMIC (used on
+SM8250-class hardware such as the Lenovo TB371FC):
+
+1. dt-bindings: input: add the haptics module of the PM8150B
+   - Adds Documentation/devicetree/bindings/input/qcom,pm8150b-haptics.yaml
+   - References it from Documentation/devicetree/bindings/mfd/qcom,spmi-pmic.yaml
+   - Adds a QUALCOMM PM8150B HAPTICS DRIVER entry in MAINTAINERS
+2. Input: add driver for the haptics module of the PM8150B
+   - Adds drivers/input/misc/qcom-pm8150b-haptics.c (FF_RUMBLE memless LRA
+     driver with auto-resonance tracking and short-circuit protection)
+   - Wires Kconfig, Makefile (alphabetical order), and MAINTAINERS
+
+Verified against linux-next (next-20261221, 742bc5bf1c12):
+- make dt_binding_check DT_SCHEMA_FILES=qcom,pm8150b-haptics.yaml -> 0 errors
+- make dt_binding_check DT_SCHEMA_FILES=qcom,spmi-pmic.yaml -> 0 errors
+- arm64 build of drivers/input/misc/qcom-pm8150b-haptics.o -> 0 warnings
+- checkpatch.pl --strict (with patch 1 applied) -> 0 code/binding/SPDX/MAINTAINERS issues
+
+# BEFORE SENDING:
+#   1. Confirm the maintainer name/email in BOTH:
+#      - Documentation/devicetree/bindings/input/qcom,pm8150b-haptics.yaml (maintainers:)
+#      - MAINTAINERS (M:)
+#      - From: headers of both patches
+#      (currently filled with your git author "cyjin.yl <chenyejin2004@foxmail.com>";
+#       update to your preferred full legal name if desired for kernel MAINTAINERS).
+#   2. Remove "# TODO(owner): add Signed-off-by:" from both patches and add
+#      your Signed-off-by: above "---".
+#   3. Decide whether to keep "Co-authored-by:" or switch to "Assisted-by:".
+
+To:
+  Dmitry Torokhov <dmitry.torokhov@gmail.com>
+  Rob Herring <robh@kernel.org>
+  Krzysztof Kozlowski <krzk+dt@kernel.org>
+  Conor Dooley <conor+dt@kernel.org>
+  Lee Jones <lee@kernel.org>
+
+Cc:
+  Stephen Boyd <sboyd@kernel.org>
+  linux-input@vger.kernel.org
+  devicetree@vger.kernel.org
+  mfd@lists.linux.dev
+  linux-arm-msm@vger.kernel.org
+  linux-kernel@vger.kernel.org
+
+Send command template (2-patch series):
+  git send-email \
+    --to="Dmitry Torokhov <dmitry.torokhov@gmail.com>" \
+    --to="Rob Herring <robh@kernel.org>" \
+    --to="Krzysztof Kozlowski <krzk+dt@kernel.org>" \
+    --to="Conor Dooley <conor+dt@kernel.org>" \
+    --to="Lee Jones <lee@kernel.org>" \
+    --cc="Stephen Boyd <sboyd@kernel.org>" \
+    --cc="linux-input@vger.kernel.org" \
+    --cc="devicetree@vger.kernel.org" \
+    --cc="mfd@lists.linux.dev" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/input-pm8150b-haptics/0001-*.patch \
+    upstream-patches/kernel/input-pm8150b-haptics/0002-*.patch

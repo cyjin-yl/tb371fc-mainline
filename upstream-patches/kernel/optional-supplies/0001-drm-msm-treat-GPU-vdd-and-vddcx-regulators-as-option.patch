@@ -1,0 +1,41 @@
+From e2ef3e0792cb723b8e6ccaca1a7c251679b89e53 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:44:59 +0000
+Subject: [PATCH] drm/msm: treat GPU vdd and vddcx regulators as optional
+
+The vdd and vddcx supplies are optional on newer Adreno GPUs where power
+domains manage the rails. Requesting them with devm_regulator_get()
+causes the regulator core to warn and substitute dummy regulators when
+they are absent from the devicetree.
+
+Use devm_regulator_get_optional() instead; the existing IS_ERR() checks
+already treat missing supplies as NULL.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/gpu/drm/msm/msm_gpu.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_gpu.c b/drivers/gpu/drm/msm/msm_gpu.c
+index 1fa22d3d1..2e21bdf34 100644
+--- a/drivers/gpu/drm/msm/msm_gpu.c
++++ b/drivers/gpu/drm/msm/msm_gpu.c
+@@ -999,12 +999,12 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
+ 		gpu->ebi1_clk = NULL;
+ 
+ 	/* Acquire regulators: */
+-	gpu->gpu_reg = devm_regulator_get(&pdev->dev, "vdd");
++	gpu->gpu_reg = devm_regulator_get_optional(&pdev->dev, "vdd");
+ 	DBG("gpu_reg: %p", gpu->gpu_reg);
+ 	if (IS_ERR(gpu->gpu_reg))
+ 		gpu->gpu_reg = NULL;
+ 
+-	gpu->gpu_cx = devm_regulator_get(&pdev->dev, "vddcx");
++	gpu->gpu_cx = devm_regulator_get_optional(&pdev->dev, "vddcx");
+ 	DBG("gpu_cx: %p", gpu->gpu_cx);
+ 	if (IS_ERR(gpu->gpu_cx))
+ 		gpu->gpu_cx = NULL;
+-- 
+2.43.0
+

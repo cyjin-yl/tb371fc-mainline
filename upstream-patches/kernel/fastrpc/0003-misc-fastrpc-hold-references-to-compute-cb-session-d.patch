@@ -1,0 +1,87 @@
+From 50413eed34764d01cf3cbee8f06c47608b16ef06 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:47:12 +0000
+Subject: [PATCH 3/5] misc: fastrpc: hold references to compute-cb session
+ devices
+
+Open fastrpc_user handles keep a pointer to a session whose dev is a
+compute-cb child platform device, and continue logging with it (for
+example on failed ioctls or cleanup) after fastrpc_rpmsg_remove() has
+called fastrpc_cb_devices_destroy().
+
+Take a device reference with get_device() when recording each session
+device in fastrpc_cb_init() and when duplicating ADSP sessions in
+fastrpc_rpmsg_probe(), and release all session device references in
+fastrpc_channel_ctx_free(). Also unwind a failed
+fastrpc_cb_devices_create() via fastrpc_channel_ctx_put() so references
+from partially initialized sessions are not leaked.
+
+Fixes: c68cfb718c8f ("misc: fastrpc: Add support for context Invoke method")
+Cc: stable@vger.kernel.org
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/misc/fastrpc.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 6f077a352..93bdf8321 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -553,9 +553,13 @@ static int fastrpc_remote_heap_alloc(struct fastrpc_user *fl, struct device *dev
+ static void fastrpc_channel_ctx_free(struct kref *ref)
+ {
+ 	struct fastrpc_channel_ctx *cctx;
++	int i;
+ 
+ 	cctx = container_of(ref, struct fastrpc_channel_ctx, refcount);
+ 
++	for (i = 0; i < FASTRPC_MAX_SESSIONS; i++)
++		put_device(cctx->session[i].dev);
++
+ 	idr_destroy(&cctx->ctx_idr);
+ 	kfree(cctx);
+ }
+@@ -2493,7 +2497,8 @@ static int fastrpc_cb_init(struct platform_device *pdev)
+ 	sess = &cctx->session[cctx->sesscount++];
+ 	sess->used = false;
+ 	sess->valid = true;
+-	sess->dev = dev;
++	/* Released in fastrpc_channel_ctx_free() */
++	sess->dev = get_device(dev);
+ 	sess->sid = sid;
+ 
+ 	if (cctx->domain_id == CDSP_DOMAIN_ID)
+@@ -2921,7 +2926,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ 	err = fastrpc_cb_devices_create(rpdev);
+ 	if (err)
+-		goto err_free_data;
++		goto err_put_data;
+ 
+ 	switch (domain_id) {
+ 	case ADSP_DOMAIN_ID:
+@@ -2962,6 +2967,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 				break;
+ 			dup_sess = &data->session[data->sesscount++];
+ 			memcpy(dup_sess, last_sess, sizeof(*dup_sess));
++			get_device(dup_sess->dev);
+ 		}
+ 		spin_unlock_irqrestore(&data->lock, flags);
+ 	}
+@@ -2991,6 +2997,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	fastrpc_channel_ctx_put(data);
+ 	return err;
+ 
++err_put_data:
++	fastrpc_remote_heap_release(data, rpdev);
++	rdev->dma_mask = NULL;
++	fastrpc_channel_ctx_put(data);
++	return err;
++
+ err_free_data:
+ 	fastrpc_remote_heap_release(data, rpdev);
+ 	rdev->dma_mask = NULL;
+-- 
+2.43.0
+

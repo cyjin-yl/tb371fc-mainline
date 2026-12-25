@@ -1,0 +1,34 @@
+# Upstream submission template: ASoC lpass-tx-macro
+# Base tree: linux-next next-20261221 (742bc5bf1c12d4ca86de3d45fc3347781332dd54)
+# Source patch: patches/tb371fc/0065-ASoC-codecs-lpass-tx-macro-keep-track-of-every-activ.patch
+# Dropped: 0059-ASoC-codecs-lpass-rx-macro-sort-the-register-default.patch (already upstream in next-20261221)
+#
+# BEFORE SENDING:
+#   1. Review the patch and verify your real name/email in From:.
+#   2. Remove "# TODO(owner): add Signed-off-by:" and add your Signed-off-by: above "---".
+#   3. Decide whether to keep "Co-authored-by:" or switch to "Assisted-by:".
+
+To:
+  Srinivas Kandagatla <srini@kernel.org>
+  Liam Girdwood <lgirdwood@gmail.com>
+  Mark Brown <broonie@kernel.org>
+
+Cc:
+  Jaroslav Kysela <perex@perex.cz>
+  Takashi Iwai <tiwai@suse.com>
+  linux-sound@vger.kernel.org
+  linux-arm-msm@vger.kernel.org
+  linux-kernel@vger.kernel.org
+  stable@vger.kernel.org
+
+Send command template (single patch, no cover letter needed):
+  git send-email \
+    --to="Srinivas Kandagatla <srini@kernel.org>" \
+    --to="Liam Girdwood <lgirdwood@gmail.com>" \
+    --to="Mark Brown <broonie@kernel.org>" \
+    --cc="Jaroslav Kysela <perex@perex.cz>" \
+    --cc="Takashi Iwai <tiwai@suse.com>" \
+    --cc="linux-sound@vger.kernel.org" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/sound/0001-ASoC-codecs-lpass-tx-macro-keep-track-of-every-activ.patch

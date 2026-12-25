@@ -2,6 +2,8 @@
 
 Audited on 2026-12-25 for [issue #19](https://github.com/cyjin-yl/tb371fc-mainline/issues/19).
 
+> **Upstream-ready patch packages:** Rebased, subsystem-split, and compile/`checkpatch.pl --strict`/`dt_binding_check`-verified patch series awaiting owner `Signed-off-by:` sign-off are ready in [`upstream-patches/README.md`](../upstream-patches/README.md).
+
 - **Kernel target:** `linux-next` tag `next-20261221` (`742bc5bf1c12`, v7.4.0). `git.kernel.org` stalled at ~840 KB from the cloud builder, so the tree was cloned from the TUNA mirror (`mirrors.tuna.tsinghua.edu.cn/git/linux-next.git`) after confirming via `git ls-remote` that `HEAD` and `refs/tags/next-20261221` match `git.kernel.org` byte-for-byte.
 - **Userspace targets:**
   - `hexagonrpc`: `https://github.com/linux-msm/hexagonrpc` `HEAD` `3702396` (20 commits after `v0.5.0`).

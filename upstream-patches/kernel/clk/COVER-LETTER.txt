@@ -1,0 +1,29 @@
+# Upstream submission template: Common Clock Framework (clk)
+# Base tree: linux-next next-20261221 (742bc5bf1c12d4ca86de3d45fc3347781332dd54)
+# Source patch: patches/tb371fc/0053-clk-do-not-enable-parents-when-an-orphan-gets-its-pa.patch
+#
+# BEFORE SENDING:
+#   1. Review the patch and verify your real name/email in From:.
+#   2. Replace "# TODO(owner): add Signed-off-by:" (remove that comment line
+#      and add "Signed-off-by: Your Name <your@email>" above "---").
+#   3. Decide whether to keep "Co-authored-by:" or change it to
+#      "Assisted-by: Claude:claude-opus-5-6" per subsystem preference.
+
+To:
+  Stephen Boyd <sboyd@kernel.org>
+  Brian Masney <bmasney+clk@redhat.com>
+  Jerome Brunet <jbrunet+clk@baylibre.com>
+
+Cc:
+  linux-clk@vger.kernel.org
+  linux-kernel@vger.kernel.org
+  stable@vger.kernel.org
+
+Send command template (single patch, no cover letter needed):
+  git send-email \
+    --to="Stephen Boyd <sboyd@kernel.org>" \
+    --to="Brian Masney <bmasney+clk@redhat.com>" \
+    --to="Jerome Brunet <jbrunet+clk@baylibre.com>" \
+    --cc="linux-clk@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/clk/0001-clk-do-not-enable-parents-when-an-orphan-gets-its-pa.patch

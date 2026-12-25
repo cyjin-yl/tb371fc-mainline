@@ -1,0 +1,32 @@
+# Upstream PR template: DylanVanAssche/libssc
+# Target repo: https://codeberg.org/DylanVanAssche/libssc
+# Base commit: 61d3f4676e2bc88f2b1465bba8c411abd96d6764 ("CHANGELOG: document changes")
+
+Suggested Codeberg PR title:
+  sensor: log error->message before g_task_return_error()
+
+Suggested Codeberg PR description:
+  `g_task_return_error()` takes ownership of `error` and may free it before
+  returning. Both `sensor_close_ready()` and `sensor_open_ready()` in
+  `src/libssc-sensor.c` dereference `error->message` in `g_debug()` after
+  `g_task_return_error(task, error); g_clear_object(&task);`.
+
+  On a Lenovo TB371FC (SM8250), `iio-sensor-proxy` crashed in
+  `sensor_open_ready() -> g_log() -> strlen()` when the sensor DSP went away
+  while opening a sensor (e.g., on resume).
+
+  Move `g_debug()` ahead of `g_task_return_error()` in both callbacks.
+
+  Build verification:
+  - `meson setup build && ninja -C build` -> 119/119 targets built cleanly
+    (0 warnings). Note: `meson test` skips (`exit 77`) in containers without
+    kernel `AF_QIPCRTR` (`qrtr`) support; run `meson test` on a host with
+    `qrtr` loaded if desired.
+
+How to apply and open a Codeberg PR after review/sign-off:
+  git clone https://codeberg.org/DylanVanAssche/libssc.git
+  cd libssc
+  git checkout -b fix-sensor-error-uaf 61d3f4676e2bc88f2b1465bba8c411abd96d6764
+  git am -s /path/to/tb371fc-mainline/upstream-patches/libssc/0001-*.patch
+  meson setup build && ninja -C build
+  # Push branch to your Codeberg fork and open a PR against DylanVanAssche/libssc
