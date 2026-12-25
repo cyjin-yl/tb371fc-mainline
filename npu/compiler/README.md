@@ -2,7 +2,7 @@
 
 Turns a small graph of 8 bit layers into a network for the NPU firmware: the network file, the constants and the list of addresses to patch. It can also run the network through our driver (`/dev/accel/accel0`), and compute the same graph in software.
 
-State: the files are equal to those of the stock compiler for all 1,018 samples across the four sample sets (48 of them we refuse to compile for a run on the NPU for safety), see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. MobileNet v1 0.25 (128x128), MobileNet v1 1.0 (224x224), MobileNetV2 1.0 (224x224, 64 layers with 10 residual adds and 1280-channel global average pooling), and Inception v1 (224x224, 75 NPU layers across 2 files with 9 multi-branch concat modules) all ran on the NPU (2026-12-25) with every output byte equal to the software reference, along with standalone copy, schedule B/D real biases, explicit asymmetric padding, self-add, and extended TFLite operations. It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
+State: the files are equal to those of the stock compiler for all 1,018 samples across the four sample sets (48 of them we refuse to compile for a run on the NPU for safety), see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. MobileNet v1 0.25 (128x128), MobileNet v1 1.0 (224x224), MobileNetV2 1.0 (224x224, 64 layers with 10 residual adds and 1280-channel global average pooling), and Inception v1 (224x224, 75 NPU layers across 2 files with 9 multi-branch concat modules) all ran on the NPU (2026-12-25) with every output byte equal to the software reference, along with standalone copy, schedule B/D real biases, explicit asymmetric padding, self-add, and extended TFLite operations. On 2026-12-26, Wave 2 added per-channel weight quantisation lowering, channel `select` (fused with `concat`), dilated/grouped convolutions, `depth_multiplier > 1`, `SUB`/`SPLIT`/`SLICE`/`STRIDED_SLICE`, 2,048-channel `copy`, and NPU piecewise-linear activations (`LEAKY_RELU`, `PRELU`, `LOGISTIC`, `TANH`, `HARD_SWISH`), running three modern TF2 per-channel INT8 PTQ 224x224 ImageNet networks (MobileNet v1 1.0, MobileNetV2 1.0, ResNet-50) bit-exact on the NPU. It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
 
 ## Provenance: clean room
 
@@ -56,7 +56,7 @@ avgpool name=small from=sum kernel=3,3 stride=1,1 padding=same
 concat from=sum,small
 ```
 
-- `avgpool` takes the mean of the real values in the window, so padding does not count. `copy` has only an optional `out_range=`. `add` has two inputs of the same size and needs `out_range=`. `concat` has two or more, and its range includes those of all inputs.
+- `avgpool` takes the mean of the real values in the window, so padding does not count. `copy` has only an optional `out_range=`. `add` has two inputs of the same size and needs `out_range=`. `concat` has two or more, and its range includes those of all inputs. `select` takes `channels=i0,i1,...` to slice or permute channels via a 1x1 gather convolution (fusing with a preceding `concat` when it is the sole reader).
 - There can be several `input` lines, before the layers. The last layer makes the output, and every other result must be read by somebody.
 
 - `size` is height, width, channels. A range says which real numbers the bytes 0 and 255 stand for.
@@ -93,11 +93,13 @@ It found one in our own choice at once: with a large kernel, the padding at the 
 
 | Taken | Refused |
 |---|---|
-| conv (with optional bias), depthwise with multiplier 1, fully connected (1x1 or HxW valid conv), average and max pooling, spatial `MEAN` over `[1,2]`, `ADD` (dynamic or constant broadcast), `MUL` (constant broadcast), concat in depth | dilation, groups, other multipliers, dynamic elementwise `MUL` |
-| `PAD` and `PADV2` (spatial zero-point padding fused into following `VALID` conv/depthwise, or zero-byte padding into `VALID` maxpool) | non-spatial pad, non-zero-point pad, unfused pad |
-| `RELU`, `RELU6`, `RELU_N1_TO_1`, `QUANTIZE` (8-bit requantize via copy, or alias if unchanged), pooling with clipping activation or range change (via trailing copy) | unsupported activations |
-| `RESHAPE` and `SQUEEZE` (in between before `FULLY_CONNECTED` or at the end before `SOFTMAX`); `SOFTMAX` at the end runs on the CPU | spatial reshapes feeding spatial ops, operators after `SOFTMAX` |
-| one scale and zero point for each tensor | **scales for each channel** (the format page has one factor for a layer), sparse and float tensors |
+| `CONV_2D` (optional bias, dilation, grouped convs), `DEPTHWISE_CONV_2D` (optional bias, dilation, `depth_multiplier >= 1`), `FULLY_CONNECTED` (1x1 or HxW valid conv, `H*W <= 315`), `AVERAGE_POOL_2D`, `MAX_POOL_2D`, spatial `MEAN` over `[1,2]` | dynamic elementwise `MUL`, `RESIZE_BILINEAR` (e.g. DeepLabv3), `RESIZE_NEAREST_NEIGHBOR`, `TRANSPOSE_CONV` |
+| **Per-channel weight quantisation** on `CONV_2D`, `DEPTHWISE_CONV_2D`, and `FULLY_CONNECTED`: partitions channels into `1..=4` scale buckets (target ratio 4x, exact when `<= 4` distinct scales; dead zero-scale channels supported; `CONV_2D`/`FC` reassembled via fused `Concat+Select`, `DEPTHWISE_CONV_2D` via masked `Add` tree) | per-channel activation tensors, sparse or float tensors, `batch > 1` |
+| `ADD` (dynamic or constant broadcast), `SUB` (dynamic via 1x1 depthwise negate + `Add`, or constant broadcast either side), `MUL` (constant broadcast), `CONCATENATION` (depth), `SPLIT` (channel), `SLICE` (channel), `STRIDED_SLICE` (channel slice and/or spatial stride from `(0,0)` via 1x1 maxpool) | non-depth `CONCAT`/`SPLIT`/`SLICE`, non-zero-start or partial-stop spatial `STRIDED_SLICE`, `TRANSPOSE` |
+| `PAD` and `PADV2` (spatial zero-point `uint8`/`int8` padding fused into following `VALID` conv/depthwise, or zero-byte padding into `VALID` maxpool) | non-spatial pad, non-zero-point pad, `PAD` that changes quantisation range (e.g. Keras UNet), unfused pad |
+| Exact activations: `RELU`, `RELU6`, `RELU_N1_TO_1`, `LEAKY_RELU` (exact 2-branch PWL), `PRELU` (exact per-channel 2-branch PWL), `QUANTIZE` (8-bit requantize via `copy`, alias if unchanged, or trailing `QUANTIZE` after `SOFTMAX`); pooling with activation or range change | `GELU`, `SWISH`/`SILU`, other unsupported activations |
+| Documented PWL activation approximations on NPU: `LOGISTIC`/sigmoid (4-ramp symmetric PWL, max abs error `<= 0.02`), `TANH` (4-ramp symmetric PWL, max abs error `<= 0.035`), `HARD_SWISH` (5-ramp exact-knot PWL, max abs error `<= 0.08` on `[-3,3]`, `<= 0.05` outside) | exact LUT activations (hardware has no LUT instruction) |
+| `RESHAPE` and `SQUEEZE` (mid-graph before `FULLY_CONNECTED` or trailing before `SOFTMAX`); `SOFTMAX` at the end runs on the CPU (optionally followed by trailing `QUANTIZE`) | spatial reshapes feeding spatial ops, non-`QUANTIZE` ops after `SOFTMAX` |
 
 If an activation cuts off a part of the range that the model has for a tensor, our tensor gets the smaller range, and its bytes stand for other numbers than in the model. `graph.txt` shows the range.
 
@@ -132,18 +134,30 @@ Three larger official Apache-2.0 quantised TFLite models (from `google-coral/tes
 | MobileNetV2 1.0 | `7aad0c74` | 64 layers, 1 file (3 chunks), 255 blocks, 10 residual adds, 1280ch global avgpool | 0 diff (3 inputs) | **4.16 ms** | Egyptian cat (0.789) |
 | Inception v1 | `ab998b9b` | 75 NPU layers, **2 files** (`part0` 66 + `part1` 9), 271 blocks, 9 multi-branch concats | 0 diff (3 inputs) | **9.51 ms** (7.96 + 1.55) | tabby / Egyptian cat (0.364) |
 
+### Modern per-channel PTQ 224x224 ImageNet networks on the NPU (2026-12-26)
+
+Three modern TensorFlow 2 per-channel INT8 PTQ models (`int8`/`uint8` weights with per-output-channel scales) import, compile via multi-bucket lowering and binary-search multi-file partitioning, pass `check()`, and run **100% bit-exact** against `npuc reference` on `/dev/accel/accel0` (level 4, `debug_map_at=0`, SELinux Enforcing, 0 kernel errors, 0 SMMU faults, 0 SELinux denials) on `cat224.in`, `grad224.in`, and `noise224.in`:
+
+| Model (224x224, per-channel PTQ) | SHA-256 prefix | NPU layout | NPU vs software | Latency (mean of 20) | Top-1 on cat photo |
+|---|---|---|---|---|---|
+| TF2 MobileNet v1 1.0 PTQ | `e4b7ecf7` | 122 NPU layers, **2 files** (`69+53`), 485 blocks | **0 diff** (3/3 inputs, 3,003/3,003 bytes) | **10.83–11.41 ms** | Egyptian cat (class 286, logit 203) |
+| TF2 MobileNetV2 1.0 PTQ | `5d313724` | 210 NPU layers, **4 files** (`59+70+65+16`), 833 blocks | **0 diff** (3/3 inputs, 3,003/3,003 bytes) | **15.19–16.20 ms** | Egyptian cat (class 286, logit 222) |
+| TFHub TF2 ResNet-50 PTQ | `26e94334` | 217 NPU layers, **4 files** (`62+66+64+25`), 857 blocks, 2,048ch global avgpool/copy | **0 diff** (3/3 inputs, 12,012/12,012 bytes `f32`) | **33.27–34.01 ms** | Egyptian cat (0-idx class 285, p=0.549) |
+
+Ten targeted Wave-2 feature tests (`w2_select_fusion`, `w2_copy_2048`, `w2_pc_exact`, `w2_pc_multi`, `w2_ops_exact`, `w2_leaky`, `w2_prelu`, `w2_sigmoid`, `w2_tanh`, `w2_hswish`) also passed 100% bit-exact on `/dev/accel/accel0` (5 inputs each, 0.24–0.76 ms per run). MobileNet v1 0.25 128x128 remains bit-identical to baseline (`hash 2378003a666164a9`).
+
 ## Supported
 
 | | |
 |---|---|
-| Operations | convolution, 1x1 convolution, depthwise convolution, max pooling, average pooling with and without padding, copy with another range, add, concat in depth |
-| Networks | chains and branches, up to 70 layers in a file; longer ones in several files |
+| Operations | convolution, 1x1 convolution, depthwise convolution, max pooling, average pooling with and without padding, copy with another range, add, concat in depth, channel `select` (fused with preceding `concat` when sole reader) |
+| Networks | chains and branches, up to 70 layers in a file; longer ones split via binary search into several files |
 | Padding | `same`, `valid`, explicit `top,bottom,left,right` |
 | Kernel | up to 49 values (7x7); max pooling 64, average pooling without padding 168, convolution with schedule B 315 |
 | Width of the input | up to 224 (500 with `form=few`), cut into parts next to each other in x where needed |
 | Input channels | 1 or more; 1 to 15 also as planes (`form=few`, `form=few16`) |
 | Schedules | A, B, C, and D for 1x1 with many outputs |
-| Channels | depthwise and pooling without padding up to 1024 |
+| Channels | depthwise and pooling without padding up to 1024; 1x1 `copy` and `avgpool` up to 2048 (64 depth groups) |
 
 Everything else stops with a message that names the layer and the reason: other operations or fields, larger kernels, wrong sizes of the weight or bias files, padding when the input range does not include 0, a range that needs factors that do not fit. The limits are the sizes of the local memories and the largest values in the format page, not known limits of the hardware. The full list is in `src/plan.rs` and `src/few.rs`.
 
@@ -151,7 +165,7 @@ Between layers a tensor can have a few extra columns, if the width is not a mult
 
 `reference` computes the layers of the file, with the copies and the ranges that the compiler adds. So it shows the rounding of these, but a mistake in `src/lower.rs` would be in both. The tests check small examples by hand.
 
-Not supported: groups, dilation, depth multiplier, batches, 16 bit inputs and outputs, compressed weights, and what the format page lists under "Not covered".
+Not supported: upsampling (`RESIZE_BILINEAR`, `RESIZE_NEAREST_NEIGHBOR`, `TRANSPOSE_CONV`), dynamic elementwise `MUL`, `PAD` with range change, non-depth `CONCAT`/`TRANSPOSE`, batches > 1, 16 bit inputs and outputs, compressed weights, and what the format page lists under "Not covered".
 
 ## Results
 

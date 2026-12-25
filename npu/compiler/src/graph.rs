@@ -66,6 +66,8 @@ pub enum Op {
     Add { out: Range },
     /// Tensors next to each other in depth. The range includes those of all inputs.
     Concat,
+    /// Select or permute channels of a tensor: output channel `i` is input `channels[i]`.
+    Select { channels: Vec<u32> },
 }
 
 /// Kernel, stride and padding have no meaning for copy, add and concat.
@@ -145,7 +147,7 @@ impl Shape {
 }
 
 /// Largest size of one side of a tensor. Keeps all products inside 32 bits.
-const MAX_SIDE: u32 = 4096;
+pub(crate) const MAX_SIDE: u32 = 4096;
 
 fn axis(n: u32, k: u32, s: u32, padding: Padding, vertical: bool) -> Result<(u32, u32)> {
     match padding {
@@ -245,6 +247,7 @@ impl Layer {
             Op::AvgPool => Kind::Average,
             Op::Add { .. } => Kind::Add,
             Op::Concat => fail!("concat is not a layer of the file"),
+            Op::Select { .. } => fail!("select is not a layer of the file"),
         };
         let s = Shape { kind, h, w, d, oh, ow, o, kh, kw, sh, sw, top, left, stride: w, bytes: 1 };
         let Some(weights) = self.op.weights() else { return Ok(s) };

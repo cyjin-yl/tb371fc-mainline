@@ -278,7 +278,7 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
                 Kind::Depthwise => 117,
                 _ => 225,
             })?;
-            within("the number of depth groups", d, if s.kind == Kind::Average { 64 } else { 32 })?;
+            within("the number of depth groups", d, if s.kind == Kind::Average || (s.kind == Kind::Max && k == 1) { 64 } else { 32 })?;
             within("the window width", z.window, most_w)?;
             within("the number of parts in x", p.nx, most_nx)?;
             let inputs = input * if s.bytes == 2 { 2 } else { z.e };
@@ -319,6 +319,9 @@ fn check_add(s: &Shape, p: &LayerPlan, add: &Add) -> Result<Geometry> {
     within("one part (slots)", a, 256)?;
     buffers("input", p.nin, 8, 512 / a)?;
     buffers("output", p.nout, 8, 1008 / a)?;
+    if !(p.nout * a).is_multiple_of(4) {
+        fail!("nout * a = {} * {a} must be a multiple of 4 (t = nout * a / 4)", p.nout);
+    }
     if weights.iter().any(|&w| w == 0 || w > 32767) {
         fail!("the factors {weights:?} do not fit: the ranges of the inputs differ too much");
     }
@@ -356,7 +359,11 @@ pub fn choose_add(s: &Shape, scales: [f32; 2]) -> Result<LayerPlan> {
     let a = parts.min_by_key(|&a| (up(n, a), a)).unwrap_or(2);
     let weights = add_factors(scales);
     let add = Some(Add { a, e: 2, weights });
-    let (nin, nout) = ((512 / a).min(8), (1008 / a).min(8));
+    let nin = (512 / a).min(8);
+    let mut nout = (1008 / a).min(8);
+    if !(nout * a).is_multiple_of(4) {
+        nout -= 1;
+    }
     let p = LayerPlan { schedule: Schedule::Add, nin, nout, add, ..ONE };
     check(s, &p)?;
     Ok(p)
