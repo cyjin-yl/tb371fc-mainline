@@ -68,7 +68,7 @@ diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
 -				   struct clk_core *parent,
 -				   struct clk_core *old_parent)
 +static struct clk_core *__clk_set_parent_before(struct clk_core *core,
-+					   struct clk_core *parent)
++						struct clk_core *parent)
 +{
 +	struct clk_core *old_parent = core->parent;
 +
