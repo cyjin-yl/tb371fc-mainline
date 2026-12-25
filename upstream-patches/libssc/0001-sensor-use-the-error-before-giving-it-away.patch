@@ -1,0 +1,51 @@
+From 2316d786b8c3b20bb957b53abc5e75fd884db5a0 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:34:30 +0000
+Subject: [PATCH] sensor: use the error before giving it away
+
+g_task_return_error() takes ownership of the GError and may free it
+before returning. Logging error->message afterwards reads freed memory
+in both sensor_close_ready() and sensor_open_ready().
+
+On a Lenovo TB371FC (SM8250), iio-sensor-proxy crashed in
+sensor_open_ready() -> g_log() -> strlen() when the sensor DSP went
+away while a sensor was being opened (for example during resume).
+
+Log the debug message before passing ownership of error to
+g_task_return_error().
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ src/libssc-sensor.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/src/libssc-sensor.c b/src/libssc-sensor.c
+index 5947dba..8b0a970 100644
+--- a/src/libssc-sensor.c
++++ b/src/libssc-sensor.c
+@@ -111,9 +111,9 @@ sensor_close_ready (SSCClient *self, GAsyncResult *result, gpointer user_data)
+ 	GError *error = NULL;
+ 
+ 	if (!ssc_client_send_finish (self, result, &error)) {
++		g_debug ("Sensor disable request failed: %s", error->message);
+ 		g_task_return_error (task, error);
+ 		g_clear_object (&task);
+-		g_debug ("Sensor disable request failed: %s", error->message);
+ 		return;
+ 	}
+ 
+@@ -173,9 +173,9 @@ sensor_open_ready (SSCClient *self, GAsyncResult *result, gpointer user_data)
+ 	GError *error = NULL;
+ 
+ 	if (!ssc_client_send_finish (self, result, &error)) {
++		g_debug ("Sensor enable request failed: %s", error->message);
+ 		g_task_return_error (task, error);
+ 		g_clear_object (&task);
+-		g_debug ("Sensor enable request failed: %s", error->message);
+ 		return;
+ 	}
+ 
+-- 
+2.43.0
+

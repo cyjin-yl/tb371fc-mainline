@@ -1,0 +1,126 @@
+From 5d5da042a94d05c48571508f43e1e78023a49bce Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:35:50 +0000
+Subject: [PATCH 1/2] hexagonrpcd: serve sns_reg_version
+
+Newer sensor firmware (seen on SM8250) keeps the version of the registry in
+a file next to the registry directory and compares it with the version in
+sns_reg_config. When the file is missing it tries to create it, and at worst
+the sensor process asserts in SNS_REG_INIT.
+
+Serve it from sensors/sns_reg_version under both /persist/sensors/registry
+(and /mnt/vendor/persist/sensors/registry) and /sns/sensors/registry
+(and /mnt/vendor/sns/sensors/registry).
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ README.md                  |  1 +
+ hexagonrpcd/hexagonrpcd.1  |  1 +
+ hexagonrpcd/rpcd_builder.c | 24 ++++++++++++++++--------
+ 3 files changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/README.md b/README.md
+index c2f29dc..a812d45 100644
+--- a/README.md
++++ b/README.md
+@@ -134,6 +134,7 @@ defined by the `-R` option, or in `/usr/share/qcom` by default:
+     sensors/config		/vendor/etc/sensors/config
+     sensors/registry	/mnt/vendor/persist/sensors/registry/registry
+     sensors/sns_reg.conf	/vendor/etc/sensors/sns_reg_config
++    sensors/sns_reg_version	/mnt/vendor/persist/sensors/registry/sns_reg_version
+     socinfo			/sys/devices/soc0
+ 
+ These files and directories should be populated with files from your device's
+diff --git a/hexagonrpcd/hexagonrpcd.1 b/hexagonrpcd/hexagonrpcd.1
+index 05add18..5fb7a17 100644
+--- a/hexagonrpcd/hexagonrpcd.1
++++ b/hexagonrpcd/hexagonrpcd.1
+@@ -49,6 +49,7 @@ dsp                     /vendor/dsp
+ sensors/config          /vendor/etc/sensors/config
+ sensors/registry        /mnt/vendor/persist/sensors/registry/registry
+ sensors/sns_reg.conf    /vendor/etc/sensors/sns_reg_config
++sensors/sns_reg_version /mnt/vendor/persist/sensors/registry/sns_reg_version
+ socinfo                 /sys/devices/soc0
+ .TE
+ 
+diff --git a/hexagonrpcd/rpcd_builder.c b/hexagonrpcd/rpcd_builder.c
+index 2488c68..d041f7c 100644
+--- a/hexagonrpcd/rpcd_builder.c
++++ b/hexagonrpcd/rpcd_builder.c
+@@ -31,6 +31,7 @@
+ #define SENSORS_CONFIG		"/sensors/config/"
+ #define SENSORS_REGISTRY	"/sensors/registry/"
+ #define SNS_REG_CONFIG		"/sensors/sns_reg.conf"
++#define SNS_REG_VERSION		"/sensors/sns_reg_version"
+ #define SYSFS_SOCINFO		"/socinfo/"
+ 
+ static struct hexagonfs_dirent *hfs_mkdir(const char *name, size_t n_ents, ...)
+@@ -111,9 +112,9 @@ static struct hexagonfs_dirent *hfs_map_or_empty(const char *name, const char *p
+  */
+ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ {
+-	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *socinfo;
++	char *acdbdata, *dsp_libs, *sns_cfg, *sns_reg, *sns_reg_config, *sns_reg_version, *socinfo;
+ 	size_t n_prefix;
+-	struct hexagonfs_dirent *persist_dir, *vendor_dir, *sns_dir;
++	struct hexagonfs_dirent *persist_dir, *registry_dir, *vendor_dir, *sns_dir;
+ 
+ 	n_prefix = strlen(prefix);
+ 
+@@ -121,6 +122,7 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	sns_cfg = malloc(n_prefix + strlen(SENSORS_CONFIG) + 1);
+ 	sns_reg = malloc(n_prefix + strlen(SENSORS_REGISTRY) + 1);
+ 	sns_reg_config = malloc(n_prefix + strlen(SNS_REG_CONFIG) + 1);
++	sns_reg_version = malloc(n_prefix + strlen(SNS_REG_VERSION) + 1);
+ 	socinfo = malloc(n_prefix + strlen(SYSFS_SOCINFO) + 1);
+ 
+ 	dsp_libs = malloc(n_prefix + strlen(DSP_LIBS) + strlen(dsp) + 1);
+@@ -145,6 +147,11 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 		strcat(sns_reg_config, SNS_REG_CONFIG);
+ 	}
+ 
++	if (sns_reg_version != NULL) {
++		strcpy(sns_reg_version, prefix);
++		strcat(sns_reg_version, SNS_REG_VERSION);
++	}
++
+ 	if (socinfo != NULL) {
+ 		strcpy(socinfo, prefix);
+ 		strcat(socinfo, SYSFS_SOCINFO);
+@@ -156,15 +163,18 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 		strcat(dsp_libs, dsp);
+ 	}
+ 
++	registry_dir = hfs_mkdir("registry", 2,
++				 hfs_map("registry", sns_reg),
++				 hfs_map("sns_reg_version", sns_reg_version)
++		       );
++
+ 	/*
+ 	 * Some platforms need this in / and some need it in /mnt/vendor. Form
+ 	 * a hard link between both locations.
+ 	 */
+ 	persist_dir = hfs_mkdir("persist", 1,
+ 				hfs_mkdir("sensors", 1,
+-					hfs_mkdir("registry", 1,
+-						hfs_map("registry", sns_reg)
+-					)
++					registry_dir
+ 				)
+ 		      );
+ 
+@@ -173,9 +183,7 @@ struct hexagonfs_dirent *construct_root_dir(const char *prefix, const char *dsp)
+ 	 */
+ 	sns_dir = hfs_mkdir("sns", 1,
+ 			hfs_mkdir("sensors", 1,
+-				hfs_mkdir("registry", 1,
+-					hfs_map("registry", sns_reg)
+-				)
++				registry_dir
+ 			)
+ 		  );
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,89 @@
+# Upstream submission templates: logging cleanup (split from local patch 0057)
+# Base tree: linux-next next-20261221 (742bc5bf1c12d4ca86de3d45fc3347781332dd54)
+#
+# IMPORTANT: Send these 3 patches SEPARATELY to their respective subsystem
+# maintainers/lists (they are NOT a single cross-subsystem series).
+# Dropped hunk: drivers/hid/hid-multitouch.c (already upstream in next-20261221).
+#
+# BEFORE SENDING EACH PATCH:
+#   1. Review the patch and verify From:.
+#   2. Remove "# TODO(owner): add Signed-off-by:" and add Signed-off-by: above "---".
+#   3. Decide whether to keep "Co-authored-by:" or switch to "Assisted-by:".
+
+------------------------------------------------------------------------
+Patch 1: Bluetooth (drivers/bluetooth/hci_qca.c)
+------------------------------------------------------------------------
+To:
+  Bartosz Golaszewski <brgl@kernel.org>
+  Marcel Holtmann <marcel@holtmann.org>
+  Luiz Augusto von Dentz <luiz.dentz@gmail.com>
+Cc:
+  linux-bluetooth@vger.kernel.org
+  linux-arm-msm@vger.kernel.org
+  linux-kernel@vger.kernel.org
+
+  git send-email \
+    --to="Bartosz Golaszewski <brgl@kernel.org>" \
+    --to="Marcel Holtmann <marcel@holtmann.org>" \
+    --to="Luiz Augusto von Dentz <luiz.dentz@gmail.com>" \
+    --cc="linux-bluetooth@vger.kernel.org" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/logging-cleanup/0001-Bluetooth-hci_qca-do-not-log-error-for-late-HCI_IBS_.patch
+
+------------------------------------------------------------------------
+Patch 2: USB Type-C (drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c)
+------------------------------------------------------------------------
+To:
+  Bryan O'Donoghue <bryan.odonoghue@linaro.org>
+  Heikki Krogerus <heikki.krogerus@linux.intel.com>
+  Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc:
+  linux-usb@vger.kernel.org
+  linux-arm-msm@vger.kernel.org
+  linux-kernel@vger.kernel.org
+
+  git send-email \
+    --to="Bryan O'Donoghue <bryan.odonoghue@linaro.org>" \
+    --to="Heikki Krogerus <heikki.krogerus@linux.intel.com>" \
+    --to="Greg Kroah-Hartman <gregkh@linuxfoundation.org>" \
+    --cc="linux-usb@vger.kernel.org" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/logging-cleanup/0002-usb-typec-qcom-pmic-typec-demote-normal-SIG_TX-IRQ-l.patch
+
+------------------------------------------------------------------------
+Patch 3: DRM/MSM DSI (drivers/gpu/drm/msm/dsi/dsi.c)
+------------------------------------------------------------------------
+Rebased onto consolidated `if (!phy_pdev || !msm_dsi->phy)` check using
+dev_err_probe().
+
+To:
+  Rob Clark <robin.clark@oss.qualcomm.com>
+  Dmitry Baryshkov <lumag@kernel.org>
+  Abhinav Kumar <abhinav.kumar@linux.dev>
+  Sean Paul <sean@poorly.run>
+  Marijn Suijten <marijn.suijten@somainline.org>
+Cc:
+  Jessica Zhang <jesszhan0024@gmail.com>
+  David Airlie <airlied@gmail.com>
+  Simona Vetter <simona@ffwll.ch>
+  linux-arm-msm@vger.kernel.org
+  dri-devel@lists.freedesktop.org
+  freedreno@lists.freedesktop.org
+  linux-kernel@vger.kernel.org
+
+  git send-email \
+    --to="Rob Clark <robin.clark@oss.qualcomm.com>" \
+    --to="Dmitry Baryshkov <lumag@kernel.org>" \
+    --to="Abhinav Kumar <abhinav.kumar@linux.dev>" \
+    --to="Sean Paul <sean@poorly.run>" \
+    --to="Marijn Suijten <marijn.suijten@somainline.org>" \
+    --cc="Jessica Zhang <jesszhan0024@gmail.com>" \
+    --cc="David Airlie <airlied@gmail.com>" \
+    --cc="Simona Vetter <simona@ffwll.ch>" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="dri-devel@lists.freedesktop.org" \
+    --cc="freedreno@lists.freedesktop.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/logging-cleanup/0003-drm-msm-dsi-use-dev_err_probe-for-deferred-PHY-looku.patch

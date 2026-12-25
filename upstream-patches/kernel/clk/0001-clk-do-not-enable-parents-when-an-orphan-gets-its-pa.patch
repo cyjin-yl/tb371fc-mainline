@@ -1,0 +1,131 @@
+From 101e89671376b3b045b9dfdd2a3484cdf8600d67 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:36:43 +0000
+Subject: [PATCH] clk: do not enable parents when an orphan gets its parent
+
+When a clock finds its parent after it was registered,
+clk_core_reparent_orphans_nolock() moves the prepare and enable counts
+with __clk_set_parent_before() and __clk_set_parent_after(). These also
+enable the new parent of a clock with CLK_OPS_PARENT_ENABLE, although no
+clk_ops touch the clock here. The new parent has only just been
+registered and may not be ready.
+
+On sm8250 the pixel clock sources of the display clock controller have
+that flag, and their parent is the PLL in the DSI PHY. Its driver cannot
+lock the PLL while it registers it: "DSI PLL(0) lock failed", and as the
+error is not looked at, clk_core_disable() and clk_core_unprepare() warn
+that the clock is already disabled and unprepared.
+
+Move the counts without that part. A clock that is in use still enables
+its new parent. The clk KUnit tests pass, also those for orphans.
+
+Fixes: 99652a469df1 ("clk: migrate the count of orphaned clocks at init")
+Cc: stable@vger.kernel.org
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/clk/clk.c | 49 +++++++++++++++++++++++++++++++----------------
+ 1 file changed, 32 insertions(+), 17 deletions(-)
+
+diff --git a/drivers/clk/clk.c b/drivers/clk/clk.c
+index 4f6396725..76bd0be59 100644
+--- a/drivers/clk/clk.c
++++ b/drivers/clk/clk.c
+@@ -2162,16 +2162,14 @@ static void clk_reparent(struct clk_core *core, struct clk_core *new_parent)
+ 	core->parent = new_parent;
+ }
+ 
+-static struct clk_core *__clk_set_parent_before(struct clk_core *core,
+-					   struct clk_core *parent)
++static struct clk_core *__clk_migrate_parent_before(struct clk_core *core,
++						    struct clk_core *parent)
+ {
+ 	unsigned long flags;
+ 	struct clk_core *old_parent = core->parent;
+ 
+ 	/*
+-	 * 1. enable parents for CLK_OPS_PARENT_ENABLE clock
+-	 *
+-	 * 2. Migrate prepare state between parents and prevent race with
++	 * Migrate prepare state between parents and prevent race with
+ 	 * clk_enable().
+ 	 *
+ 	 * If the clock is not prepared, then a race with
+@@ -2188,12 +2186,6 @@ static struct clk_core *__clk_set_parent_before(struct clk_core *core,
+ 	 * See also: Comment for clk_set_parent() below.
+ 	 */
+ 
+-	/* enable old_parent & parent if CLK_OPS_PARENT_ENABLE is set */
+-	if (core->flags & CLK_OPS_PARENT_ENABLE) {
+-		clk_core_prepare_enable(old_parent);
+-		clk_core_prepare_enable(parent);
+-	}
+-
+ 	/* migrate prepare count if > 0 */
+ 	if (core->prepare_count) {
+ 		clk_core_prepare_enable(parent);
+@@ -2208,9 +2200,22 @@ static struct clk_core *__clk_set_parent_before(struct clk_core *core,
+ 	return old_parent;
+ }
+ 
+-static void __clk_set_parent_after(struct clk_core *core,
+-				   struct clk_core *parent,
+-				   struct clk_core *old_parent)
++static struct clk_core *__clk_set_parent_before(struct clk_core *core,
++						struct clk_core *parent)
++{
++	struct clk_core *old_parent = core->parent;
++
++	/* enable old_parent & parent if CLK_OPS_PARENT_ENABLE is set */
++	if (core->flags & CLK_OPS_PARENT_ENABLE) {
++		clk_core_prepare_enable(old_parent);
++		clk_core_prepare_enable(parent);
++	}
++
++	return __clk_migrate_parent_before(core, parent);
++}
++
++static void __clk_migrate_parent_after(struct clk_core *core,
++				       struct clk_core *old_parent)
+ {
+ 	/*
+ 	 * Finish the migration of prepare state and undo the changes done
+@@ -2220,6 +2225,13 @@ static void __clk_set_parent_after(struct clk_core *core,
+ 		clk_core_disable_lock(core);
+ 		clk_core_disable_unprepare(old_parent);
+ 	}
++}
++
++static void __clk_set_parent_after(struct clk_core *core,
++				   struct clk_core *parent,
++				   struct clk_core *old_parent)
++{
++	__clk_migrate_parent_after(core, old_parent);
+ 
+ 	/* re-balance ref counting if CLK_OPS_PARENT_ENABLE is set */
+ 	if (core->flags & CLK_OPS_PARENT_ENABLE) {
+@@ -3950,15 +3962,18 @@ static void clk_core_reparent_orphans_nolock(void)
+ 		struct clk_core *parent = __clk_init_parent(orphan);
+ 
+ 		/*
+-		 * We need to use __clk_set_parent_before() and _after() to
++		 * We need to use __clk_migrate_parent_before() and _after() to
+ 		 * properly migrate any prepare/enable count of the orphan
+ 		 * clock. This is important for CLK_IS_CRITICAL clocks, which
+ 		 * are enabled during init but might not have a parent yet.
++		 *
++		 * No clk_ops touch the clock here, so CLK_OPS_PARENT_ENABLE does
++		 * not matter. The parent may not even be ready to be enabled.
+ 		 */
+ 		if (parent) {
+ 			/* update the clk tree topology */
+-			__clk_set_parent_before(orphan, parent);
+-			__clk_set_parent_after(orphan, parent, NULL);
++			__clk_migrate_parent_before(orphan, parent);
++			__clk_migrate_parent_after(orphan, NULL);
+ 			__clk_recalc_accuracies(orphan);
+ 			__clk_recalc_rates(orphan, true, 0);
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,76 @@
+From f7b6f7cb913e2172678a0b7dcf012e8e414de01f Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:47:08 +0000
+Subject: [PATCH 2/5] misc: fastrpc: set the DMA mask before the reserved
+ memory
+
+devm_of_reserved_mem_device_init() validates the reserved memory region
+against the device's coherent DMA mask. Because fastrpc_rpmsg_probe()
+called it before allocating fastrpc_channel_ctx and setting rdev->dma_mask
+and dma_set_mask_and_coherent(), the comparison ran without a DMA mask
+and could fail with "reserved memory is beyond device's set DMA address
+range".
+
+Move the DMA mask setup and devm_of_reserved_mem_device_init() together
+right after allocating the channel context and before
+fastrpc_init_reserved_mem(). Also clear rdev->dma_mask on the
+err_free_data unwind path so a failed probe does not leave a dangling
+pointer.
+
+Fixes: 1ce91d45ba77 ("misc: fastrpc: Add reserved mem support")
+Fixes: 9bde43a0e2f4 ("misc: fastrpc: Add dma_mask to fastrpc_channel_ctx")
+Cc: stable@vger.kernel.org
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/misc/fastrpc.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index 09f88fbc6..6f077a352 100644
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2873,9 +2873,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 		return -EINVAL;
+ 	}
+ 
+-	if (devm_of_reserved_mem_device_init(rdev))
+-		dev_dbg(rdev, "no reserved DMA memory for FASTRPC\n");
+-
+ 	vmcount = of_property_read_variable_u32_array(rdev->of_node,
+ 				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
+ 	if (vmcount < 0)
+@@ -2887,6 +2884,13 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	if (!data)
+ 		return -ENOMEM;
+ 
++	/* The reserved memory is checked against the coherent DMA mask */
++	rdev->dma_mask = &data->dma_mask;
++	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
++
++	if (devm_of_reserved_mem_device_init(rdev))
++		dev_dbg(rdev, "no reserved DMA memory for FASTRPC\n");
++
+ 	if (vmcount) {
+ 		data->vmcount = vmcount;
+ 		for (i = 0; i < data->vmcount; i++) {
+@@ -2908,8 +2912,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 	kref_init(&data->refcount);
+ 	atomic_set(&data->ctx_seq, 0);
+ 
+-	rdev->dma_mask = &data->dma_mask;
+-	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
+ 	INIT_LIST_HEAD(&data->users);
+ 	spin_lock_init(&data->lock);
+ 	idr_init(&data->ctx_idr);
+@@ -2991,6 +2993,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ err_free_data:
+ 	fastrpc_remote_heap_release(data, rpdev);
++	rdev->dma_mask = NULL;
+ 	kfree(data);
+ 	return err;
+ }
+-- 
+2.43.0
+

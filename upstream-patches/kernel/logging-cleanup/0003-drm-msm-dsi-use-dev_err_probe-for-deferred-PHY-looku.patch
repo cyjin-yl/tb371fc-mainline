@@ -1,0 +1,39 @@
+From 3ea406d342dffc4f707a3219c7366738464eacc4 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:44:54 +0000
+Subject: [PATCH] drm/msm/dsi: use dev_err_probe() for deferred PHY lookup
+
+When the DSI PHY driver has not probed yet, dsi_get_phy() returns
+-EPROBE_DEFER as part of normal probe ordering, but logs an error with
+DRM_DEV_ERROR() every time.
+
+Use dev_err_probe() so deferred probing is silenced and the defer reason
+is recorded in devices_deferred.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/gpu/drm/msm/dsi/dsi.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi.c b/drivers/gpu/drm/msm/dsi/dsi.c
+index f2b809289..80ef73076 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi.c
++++ b/drivers/gpu/drm/msm/dsi/dsi.c
+@@ -44,10 +44,9 @@ static int dsi_get_phy(struct msm_dsi *msm_dsi)
+ 
+ 	of_node_put(phy_node);
+ 
+-	if (!phy_pdev || !msm_dsi->phy) {
+-		DRM_DEV_ERROR(&pdev->dev, "%s: phy driver is not ready\n", __func__);
+-		return -EPROBE_DEFER;
+-	}
++	if (!phy_pdev || !msm_dsi->phy)
++		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
++				     "phy driver is not ready\n");
+ 
+ 	return 0;
+ }
+-- 
+2.43.0
+

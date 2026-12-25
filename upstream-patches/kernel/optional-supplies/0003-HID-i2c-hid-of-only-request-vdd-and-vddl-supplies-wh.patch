@@ -1,0 +1,72 @@
+From 7a6a00a9d89375807d323a35ee2f017bda78c3bf Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Fri, 25 Dec 2026 16:45:10 +0000
+Subject: [PATCH] HID: i2c-hid-of: only request vdd and vddl supplies when
+ present
+
+Both vdd-supply and vddl-supply are optional in the hid-over-i2c
+binding. When they are omitted from the devicetree, calling
+devm_regulator_bulk_get() unconditionally triggers regulator core
+warnings and creates dummy regulators.
+
+Only add supplies present in the device properties to the bulk array and
+enable/disable the actual count.
+
+Co-authored-by: Claude Opus 5.6 <noreply@anthropic.com>
+---
+# TODO(owner): add Signed-off-by:
+ drivers/hid/i2c-hid/i2c-hid-of.c | 17 +++++++++--------
+ 1 file changed, 9 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/hid/i2c-hid/i2c-hid-of.c b/drivers/hid/i2c-hid/i2c-hid-of.c
+index ec2665227..f208c9941 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -38,6 +38,7 @@ struct i2c_hid_of {
+ 	struct i2c_client *client;
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data supplies[2];
++	int num_supplies;
+ 	int post_power_delay_ms;
+ 	int post_reset_delay_ms;
+ };
+@@ -48,8 +49,7 @@ static int i2c_hid_of_power_up(struct i2chid_ops *ops)
+ 	struct device *dev = &ihid_of->client->dev;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(ihid_of->supplies),
+-				    ihid_of->supplies);
++	ret = regulator_bulk_enable(ihid_of->num_supplies, ihid_of->supplies);
+ 	if (ret) {
+ 		dev_warn(dev, "Failed to enable supplies: %d\n", ret);
+ 		return ret;
+@@ -70,8 +70,7 @@ static void i2c_hid_of_power_down(struct i2chid_ops *ops)
+ 	struct i2c_hid_of *ihid_of = container_of(ops, struct i2c_hid_of, ops);
+ 
+ 	gpiod_set_value_cansleep(ihid_of->reset_gpio, 1);
+-	regulator_bulk_disable(ARRAY_SIZE(ihid_of->supplies),
+-			       ihid_of->supplies);
++	regulator_bulk_disable(ihid_of->num_supplies, ihid_of->supplies);
+ }
+ 
+ static int i2c_hid_of_probe(struct i2c_client *client)
+@@ -118,10 +117,12 @@ static int i2c_hid_of_probe(struct i2c_client *client)
+ 	if (IS_ERR(ihid_of->reset_gpio))
+ 		return PTR_ERR(ihid_of->reset_gpio);
+ 
+-	ihid_of->supplies[0].supply = "vdd";
+-	ihid_of->supplies[1].supply = "vddl";
+-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(ihid_of->supplies),
+-				      ihid_of->supplies);
++	/* Both are optional in the binding */
++	if (device_property_present(dev, "vdd-supply"))
++		ihid_of->supplies[ihid_of->num_supplies++].supply = "vdd";
++	if (device_property_present(dev, "vddl-supply"))
++		ihid_of->supplies[ihid_of->num_supplies++].supply = "vddl";
++	ret = devm_regulator_bulk_get(dev, ihid_of->num_supplies, ihid_of->supplies);
+ 	if (ret)
+ 		return ret;
+ 
+-- 
+2.43.0
+

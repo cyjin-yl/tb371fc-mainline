@@ -1,0 +1,65 @@
+Subject: [PATCH 0/5] misc: fastrpc: suspend, reserved-mem DMA mask, and SSR DMA teardown fixes
+
+This series fixes five issues hit on Qualcomm SM8250 (Lenovo TB371FC) during
+system suspend/resume and sensor DSP subsystem restarts (SSR), rebased onto
+linux-next (next-20261221):
+
+1. Do not interrupt waiting invoke calls for PM suspend (originally 0083):
+   wait in TASK_INTERRUPTIBLE | TASK_FREEZABLE so long-running reverse-RPC
+   listeners (such as hexagonrpcd) freeze cleanly in place instead of waking
+   and bouncing through -ERESTARTSYS on every suspend/resume.
+2. Set rdev->dma_mask and the 32-bit coherent DMA mask before calling
+   devm_of_reserved_mem_device_init() (originally 0058), so the reserved
+   memory range check runs against the configured mask instead of no mask.
+3. Hold get_device() references on compute-cb session devices stored in
+   cctx->session[] (split from 0051) so open user handles do not dereference
+   freed devices after fastrpc_cb_devices_destroy().
+4. Track DSP response reference ownership directly with atomic_t dsp_ref
+   (split from 0051, refining upstream put_work_scheduled from d2aa638ce218)
+   so fastrpc_notify_users() cannot drop a reference for a context that was
+   never sent or whose rpmsg_send() failed.
+5. Track live fastrpc_buf and fastrpc_map objects on the channel and release
+   their DMA mappings under dma_rwsem before fastrpc_cb_devices_destroy()
+   (split from 0051, rebased onto fastrpc_cb_devices_destroy() and
+   dma_buf_unmap_sgt_unlocked(); obsolete invoke_interrupted_mmaps hunk
+   dropped). This prevents dma_free_coherent() from taking the direct DMA
+   path after IOMMU teardown and freeing live RAM / no-map reserved pages
+   at IOVA addresses.
+
+Notes:
+- Original local patch 0052 (channel init ordering in probe) is already
+  upstream in next-20261221 (367972113065) and has been dropped.
+- Patches 1 and 2 are independent and can also be sent standalone if
+  preferred; patches 3–5 form the 3-patch SSR lifecycle cleanup. All 5
+  apply and compile cleanly in sequence on next-20261221 (742bc5bf1c12).
+
+# BEFORE SENDING:
+#   1. Review all 5 patches and verify From:.
+#   2. Remove "# TODO(owner): add Signed-off-by:" from each patch and add
+#      your Signed-off-by: above "---" (and to this cover letter if sent as 0/5).
+#   3. Note: upstream fastrpc commits (e.g. 09fa66ec1b48) have used
+#      "Assisted-by: Claude:claude-opus-..." if you prefer that over
+#      "Co-authored-by:".
+
+To:
+  Srinivas Kandagatla <srini@kernel.org>
+  Ekansh Gupta <ekansh.gupta@oss.qualcomm.com>
+  Arnd Bergmann <arnd@arndb.de>
+  Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+
+Cc:
+  linux-arm-msm@vger.kernel.org
+  dri-devel@lists.freedesktop.org
+  linux-kernel@vger.kernel.org
+  stable@vger.kernel.org
+
+Send command template (full 5-patch series):
+  git send-email \
+    --to="Srinivas Kandagatla <srini@kernel.org>" \
+    --to="Ekansh Gupta <ekansh.gupta@oss.qualcomm.com>" \
+    --to="Arnd Bergmann <arnd@arndb.de>" \
+    --to="Greg Kroah-Hartman <gregkh@linuxfoundation.org>" \
+    --cc="linux-arm-msm@vger.kernel.org" \
+    --cc="dri-devel@lists.freedesktop.org" \
+    --cc="linux-kernel@vger.kernel.org" \
+    upstream-patches/kernel/fastrpc/000*.patch
