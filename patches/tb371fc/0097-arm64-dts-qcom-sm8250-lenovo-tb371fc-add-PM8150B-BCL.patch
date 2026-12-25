@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cyjin-yl <cyjin-yl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:43:11 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: add PM8150B BCL
+ zones
+
+Describe the PM8150B BCL peripheral (bcl@1d00, interrupts bcl-lvl0/1/2)
+and wire passive thermal zones mapping LVL0/1/2 to &cpu4, &cpu7, and &gpu
+to mirror stock kona-thermal-overlay.dtsi cooling.
+
+Because qcom_spmi_bcl_pmic5 keeps hardware monitoring off by default
+(monitor_enable=0), these zones read 0 and do not throttle until opted in.
+
+Signed-off-by: cyjin-yl <cyjin-yl@users.noreply.github.com>
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 87 +++++++++++++++++++
+ 1 file changed, 87 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 44051fc51..e5a9f1494 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -172,6 +172,83 @@ map0 {
+ 				};
+ 			};
+ 		};
++
++		/*
++		 * PM8150B BCL low-battery alarms (opt-in via
++		 * qcom_spmi_bcl_pmic5.monitor_enable=1; reports 0 until armed).
++		 */
++		pm8150b-bcl-lvl0 {
++			polling-delay-passive = <1000>;
++			polling-delay = <0>;
++			thermal-sensors = <&pm8150b_bcl 5>;
++
++			trips {
++				pm8150b_bcl_trip0: trip-lvl0 {
++					temperature = <1000>;
++					hysteresis = <0>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&pm8150b_bcl_trip0>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map1 {
++					trip = <&pm8150b_bcl_trip0>;
++					cooling-device = <&gpu 2 2>;
++				};
++			};
++		};
++
++		pm8150b-bcl-lvl1 {
++			polling-delay-passive = <1000>;
++			polling-delay = <0>;
++			thermal-sensors = <&pm8150b_bcl 6>;
++
++			trips {
++				pm8150b_bcl_trip1: trip-lvl1 {
++					temperature = <1000>;
++					hysteresis = <0>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&pm8150b_bcl_trip1>;
++					cooling-device = <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map1 {
++					trip = <&pm8150b_bcl_trip1>;
++					cooling-device = <&gpu 4 4>;
++				};
++			};
++		};
++
++		pm8150b-bcl-lvl2 {
++			polling-delay-passive = <1000>;
++			polling-delay = <0>;
++			thermal-sensors = <&pm8150b_bcl 7>;
++
++			trips {
++				pm8150b_bcl_trip2: trip-lvl2 {
++					temperature = <1000>;
++					hysteresis = <0>;
++					type = "passive";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&pm8150b_bcl_trip2>;
++					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
+ 	};
+ 
+ 	wcd938x: audio-codec {
+@@ -1740,6 +1817,16 @@ charger: charger@1000 {
+ 			power-supplies = <&pm8150b_typec>;
+ 			#cooling-cells = <2>;
+ 		};
++
++		pm8150b_bcl: bcl@1d00 {
++			compatible = "qcom,bcl-v5";
++			reg = <0x1d00>;
++			interrupts = <0x2 0x1d 0x0 IRQ_TYPE_EDGE_RISING>,
++				     <0x2 0x1d 0x1 IRQ_TYPE_EDGE_RISING>,
++				     <0x2 0x1d 0x2 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "bcl-lvl0", "bcl-lvl1", "bcl-lvl2";
++			#thermal-sensor-cells = <1>;
++		};
+ 	};
+ 
+ 	pmic@3 {
+-- 
+2.43.0
+

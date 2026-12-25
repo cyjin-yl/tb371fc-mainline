@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cyjin-yl <cyjin-yl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:43:09 +0000
+Subject: [PATCH] HID: i2c-hid: add opt-in screen-off notification for TB371FC
+ cover
+
+Hook the Lenovo TB371FC keyboard cover (17ef:6175) into drm_panel_follower
+so display blank/unblank can notify the cover MCU using the public Lenovo
+GPL (OSPURCET-780 / OSPURCET-1235) Output report ID 2 SET_REPORT sequence
+paired with the wake GPIO and I2C_HID_PWR_SLEEP/ON.
+
+Keep the cover off the generic panel-powered touchscreen follower path so
+boot probe and wakeup capability are preserved, and gate the screen-off
+command behind module parameter i2c_hid.screen_off_notify (default false)
+so wake-on-keypress cannot regress before hardware verification.
+
+Signed-off-by: cyjin-yl <cyjin-yl@users.noreply.github.com>
+---
+ drivers/hid/i2c-hid/i2c-hid-core.c | 134 ++++++++++++++++++++++++++++-
+ drivers/hid/i2c-hid/i2c-hid-of.c   |   8 ++
+ drivers/hid/i2c-hid/i2c-hid.h      |   2 +
+ 3 files changed, 143 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/hid/i2c-hid/i2c-hid-core.c b/drivers/hid/i2c-hid/i2c-hid-core.c
+index 506eacd78..b93a2b826 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-core.c
++++ b/drivers/hid/i2c-hid/i2c-hid-core.c
+@@ -64,6 +64,13 @@
+ #define I2C_HID_OPCODE_SET_PROTOCOL		0x07
+ #define I2C_HID_OPCODE_SET_POWER		0x08
+ 
++#define I2C_HID_REPORT_TYPE_OUTPUT		0x02
++
++static bool screen_off_notify;
++module_param(screen_off_notify, bool, 0644);
++MODULE_PARM_DESC(screen_off_notify,
++		 "Notify the TB371FC keyboard cover on display off/on (default: false)");
++
+ /* flags */
+ #define I2C_HID_STARTED		0
+ #define I2C_HID_RESET_PENDING	1
+@@ -116,6 +123,9 @@ struct i2c_hid {
+ 	struct work_struct	panel_follower_work;
+ 	bool			is_panel_follower;
+ 	bool			panel_follower_work_finished;
++	struct mutex		cover_lock;	/* serializes TB371FC cover screen state */
++	bool			is_tb371fc_cover_follower;
++	bool			cover_screen_off;
+ };
+ 
+ static const struct i2c_hid_quirks {
+@@ -1220,6 +1230,113 @@ static const struct drm_panel_follower_funcs
+ 	.panel_disabling = i2c_hid_core_panel_follower_suspend,
+ };
+ 
++/*
++ * Public Lenovo TB371FC GPL (OSPURCET-780 / OSPURCET-1235) sends a 6-byte
++ * vendor SET_REPORT payload on Output report ID 2 when the display blanks or
++ * unblanks, paired with the controller wake line and I2C_HID_PWR_SLEEP/ON.
++ * Kept opt-in via screen_off_notify=1 until wake-on-keypress is confirmed.
++ */
++static int tb371fc_cover_send_screen_cmd(struct i2c_hid *ihid, bool screen_on)
++{
++	static const u8 off_args[] = { 0x07, 0x00, 0x04, 0x00, 0x00, 0x05 };
++	static const u8 on_args[]  = { 0x07, 0x00, 0x04, 0x00, 0x01, 0x05 };
++	const u8 *args = screen_on ? on_args : off_args;
++	size_t length = 0;
++
++	guard(mutex)(&ihid->cmd_lock);
++
++	*(__le16 *)ihid->cmdbuf = ihid->hdesc.wCommandRegister;
++	length += sizeof(__le16);
++	length += i2c_hid_encode_command(ihid->cmdbuf + length,
++					 I2C_HID_OPCODE_SET_REPORT,
++					 I2C_HID_REPORT_TYPE_OUTPUT, 2);
++	memcpy(ihid->cmdbuf + length, args, sizeof(off_args));
++	length += sizeof(off_args);
++
++	return i2c_hid_xfer(ihid, ihid->cmdbuf, length, NULL, 0);
++}
++
++static int tb371fc_cover_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct i2c_hid *ihid = container_of(follower, struct i2c_hid,
++					    panel_follower);
++	int ret;
++
++	guard(mutex)(&ihid->cover_lock);
++
++	if (!READ_ONCE(screen_off_notify) || ihid->cover_screen_off)
++		return 0;
++
++	ret = tb371fc_cover_send_screen_cmd(ihid, false);
++	if (ret) {
++		dev_warn(&ihid->client->dev,
++			 "TB371FC cover screen-off report failed: %d\n", ret);
++		return 0;
++	}
++
++	if (ihid->ops->set_wake)
++		ihid->ops->set_wake(ihid->ops, false);
++
++	ret = i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
++	if (ret)
++		dev_warn(&ihid->client->dev,
++			 "TB371FC cover sleep command failed: %d\n", ret);
++
++	ihid->cover_screen_off = true;
++	return 0;
++}
++
++static int tb371fc_cover_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct i2c_hid *ihid = container_of(follower, struct i2c_hid,
++					    panel_follower);
++	int ret;
++
++	guard(mutex)(&ihid->cover_lock);
++
++	if (!ihid->cover_screen_off)
++		return 0;
++
++	if (ihid->ops->set_wake)
++		ihid->ops->set_wake(ihid->ops, true);
++
++	ret = i2c_hid_set_power(ihid, I2C_HID_PWR_ON);
++	if (ret)
++		dev_warn(&ihid->client->dev,
++			 "TB371FC cover wake command failed: %d\n", ret);
++
++	ret = tb371fc_cover_send_screen_cmd(ihid, true);
++	if (ret)
++		dev_warn(&ihid->client->dev,
++			 "TB371FC cover screen-on report failed: %d\n", ret);
++
++	ihid->cover_screen_off = false;
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs tb371fc_cover_panel_follower_funcs = {
++	.panel_prepared = tb371fc_cover_panel_prepared,
++	.panel_unpreparing = tb371fc_cover_panel_unpreparing,
++};
++
++static void tb371fc_cover_register_panel_follower(struct i2c_hid *ihid)
++{
++	struct device *dev = &ihid->client->dev;
++	int ret;
++
++	if (!drm_is_panel_follower(dev))
++		return;
++
++	ihid->panel_follower.funcs = &tb371fc_cover_panel_follower_funcs;
++	ret = drm_panel_add_follower(dev, &ihid->panel_follower);
++	if (ret) {
++		dev_warn(dev, "TB371FC cover panel follower failed: %d\n", ret);
++		return;
++	}
++
++	ihid->is_tb371fc_cover_follower = true;
++}
++
+ static int i2c_hid_core_register_panel_follower(struct i2c_hid *ihid)
+ {
+ 	struct device *dev = &ihid->client->dev;
+@@ -1278,11 +1395,13 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
+ 	ihid->ops = ops;
+ 	ihid->client = client;
+ 	ihid->wHIDDescRegister = cpu_to_le16(hid_descriptor_address);
+-	ihid->is_panel_follower = drm_is_panel_follower(&client->dev);
++	ihid->is_panel_follower = !tb371fc_keyboard_cover(client) &&
++				  drm_is_panel_follower(&client->dev);
+ 
+ 	init_waitqueue_head(&ihid->wait);
+ 	mutex_init(&ihid->cmd_lock);
+ 	mutex_init(&ihid->reset_lock);
++	mutex_init(&ihid->cover_lock);
+ 	INIT_WORK(&ihid->panel_follower_work, ihid_core_panel_follower_work);
+ 
+ 	/* we need to allocate the command buffer without knowing the maximum
+@@ -1333,6 +1452,9 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
+ 	if (ret)
+ 		goto err_free_irq;
+ 
++	if (tb371fc_keyboard_cover(client))
++		tb371fc_cover_register_panel_follower(ihid);
++
+ 	return 0;
+ 
+ err_free_irq:
+@@ -1358,6 +1480,11 @@ void i2c_hid_core_remove(struct i2c_client *client)
+ 	 * If we're a follower, the act of unfollowing will cause us to be
+ 	 * powered down. Otherwise we need to manually do it.
+ 	 */
++	if (ihid->is_tb371fc_cover_follower) {
++		drm_panel_remove_follower(&ihid->panel_follower);
++		ihid->is_tb371fc_cover_follower = false;
++	}
++
+ 	if (ihid->is_panel_follower)
+ 		drm_panel_remove_follower(&ihid->panel_follower);
+ 	else
+@@ -1382,6 +1509,11 @@ void i2c_hid_core_shutdown(struct i2c_client *client)
+ 	 * unfollowing will cause us to be powered down. Otherwise we need to
+ 	 * manually do it.
+ 	 */
++	if (ihid->is_tb371fc_cover_follower) {
++		drm_panel_remove_follower(&ihid->panel_follower);
++		ihid->is_tb371fc_cover_follower = false;
++	}
++
+ 	if (ihid->is_panel_follower)
+ 		drm_panel_remove_follower(&ihid->panel_follower);
+ 	else
+diff --git a/drivers/hid/i2c-hid/i2c-hid-of.c b/drivers/hid/i2c-hid/i2c-hid-of.c
+index 6cc2d897d..5f4078741 100644
+--- a/drivers/hid/i2c-hid/i2c-hid-of.c
++++ b/drivers/hid/i2c-hid/i2c-hid-of.c
+@@ -78,6 +78,13 @@ static void i2c_hid_of_power_down(struct i2chid_ops *ops)
+ 	regulator_bulk_disable(ihid_of->num_supplies, ihid_of->supplies);
+ }
+ 
++static void i2c_hid_of_set_wake(struct i2chid_ops *ops, bool awake)
++{
++	struct i2c_hid_of *ihid_of = container_of(ops, struct i2c_hid_of, ops);
++
++	gpiod_set_value_cansleep(ihid_of->wake_gpio, awake);
++}
++
+ /*
+  * The controller of the TB371FC keyboard cover stays on the bus when the cover
+  * is taken off, so its keyboard and touchpad do not go away. It sends report 6
+@@ -136,6 +143,7 @@ static int i2c_hid_of_probe(struct i2c_client *client)
+ 	ihid_of->client = client;
+ 	ihid_of->ops.power_up = i2c_hid_of_power_up;
+ 	ihid_of->ops.power_down = i2c_hid_of_power_down;
++	ihid_of->ops.set_wake = i2c_hid_of_set_wake;
+ 
+ 	ret = device_property_read_u32(dev, "hid-descr-addr", &val);
+ 	if (ret) {
+diff --git a/drivers/hid/i2c-hid/i2c-hid.h b/drivers/hid/i2c-hid/i2c-hid.h
+index fe74ce4d2..67a9bd4c8 100644
+--- a/drivers/hid/i2c-hid/i2c-hid.h
++++ b/drivers/hid/i2c-hid/i2c-hid.h
+@@ -29,6 +29,7 @@ static inline u32 i2c_hid_get_dmi_quirks(const u16 vendor, const u16 product)
+  * @shutdown_tail: called at the end of shutdown.
+  * @restore_sequence: hibernation restore sequence.
+  * @input_report: sees each input report, with its ID, before the HID core.
++ * @set_wake: assert or deassert an optional controller wake line.
+  */
+ struct i2chid_ops {
+ 	int (*power_up)(struct i2chid_ops *ops);
+@@ -36,6 +37,7 @@ struct i2chid_ops {
+ 	void (*shutdown_tail)(struct i2chid_ops *ops);
+ 	void (*restore_sequence)(struct i2chid_ops *ops);
+ 	void (*input_report)(struct i2chid_ops *ops, const u8 *data, size_t len);
++	void (*set_wake)(struct i2chid_ops *ops, bool awake);
+ };
+ 
+ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
+-- 
+2.43.0
+

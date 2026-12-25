@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cyjin-yl <cyjin-yl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:43:11 +0000
+Subject: [PATCH] thermal: qcom: add SPMI PMIC5 BCL driver
+
+Add a clean-room mainline thermal sensor driver for the Qualcomm PMIC5
+Battery Current Limit (qcom,bcl-v5) peripheral grounded in the public
+CLO/LineageOS GPL bcl_pmic5.c register map and IRQ definitions.
+
+Hardware monitoring (BCL_MONITOR_EN) and bcl-lvl0/1/2 IRQs are gated
+behind module parameter monitor_enable=1 (default false) so boards with an
+external fuel gauge can verify VBAT/IBAT and pre-programmed thresholds via
+sysfs before arming throttling. Original register values are restored on
+unbind and shutdown.
+
+Signed-off-by: cyjin-yl <cyjin-yl@users.noreply.github.com>
+---
+ drivers/thermal/qcom/Kconfig               |  11 +
+ drivers/thermal/qcom/Makefile              |   1 +
+ drivers/thermal/qcom/qcom-spmi-bcl-pmic5.c | 431 +++++++++++++++++++++
+ 3 files changed, 443 insertions(+)
+ create mode 100644 drivers/thermal/qcom/qcom-spmi-bcl-pmic5.c
+
+diff --git a/drivers/thermal/qcom/Kconfig b/drivers/thermal/qcom/Kconfig
+index a8cf7e258..27401f3d1 100644
+--- a/drivers/thermal/qcom/Kconfig
++++ b/drivers/thermal/qcom/Kconfig
+@@ -65,3 +65,14 @@ config QCOM_LMH
+ 	  input from temperature and current sensors.  On many newer Qualcomm SoCs
+ 	  LMh is configured in the firmware and this feature need not be enabled.
+ 	  However, on certain SoCs like sdm845 LMh has to be configured from kernel.
++
++config QCOM_SPMI_BCL_PMIC5
++	tristate "Qualcomm SPMI PMIC5 Battery Current Limit (BCL)"
++	depends on OF && SPMI
++	select REGMAP_SPMI
++	help
++	  This enables a thermal sensor driver for the Qualcomm PMIC5 Battery
++	  Current Limit (BCL) peripheral. It exposes hardware level alarms
++	  (bcl-lvl0/1/2) as thermal zones and read-only VBAT/IBAT diagnostics.
++	  Hardware monitoring and IRQ arming default to off until enabled via
++	  module parameter monitor_enable=1.
+diff --git a/drivers/thermal/qcom/Makefile b/drivers/thermal/qcom/Makefile
+index 937ba0fe2..9b0952faf 100644
+--- a/drivers/thermal/qcom/Makefile
++++ b/drivers/thermal/qcom/Makefile
+@@ -8,3 +8,4 @@ obj-$(CONFIG_QCOM_SPMI_ADC_TM5_GEN3)	+= qcom-spmi-adc-tm5-gen3.o
+ obj-$(CONFIG_QCOM_SPMI_MBG_TM) += qcom-spmi-mbg-tm.o
+ obj-$(CONFIG_QCOM_SPMI_TEMP_ALARM)	+= qcom-spmi-temp-alarm.o
+ obj-$(CONFIG_QCOM_LMH)		+= lmh.o
++obj-$(CONFIG_QCOM_SPMI_BCL_PMIC5)	+= qcom-spmi-bcl-pmic5.o
+diff --git a/drivers/thermal/qcom/qcom-spmi-bcl-pmic5.c b/drivers/thermal/qcom/qcom-spmi-bcl-pmic5.c
+new file mode 100644
+index 000000000..1d716dccb
+--- /dev/null
++++ b/drivers/thermal/qcom/qcom-spmi-bcl-pmic5.c
+@@ -0,0 +1,431 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm SPMI PMIC5 Battery Current Limit (BCL) thermal sensor driver.
++ *
++ * Register offsets, scaling factors, and level IRQ semantics are derived from
++ * the public CLO/LineageOS GPL drivers/thermal/qcom/bcl_pmic5.c driver.
++ */
++
++#include <linux/bits.h>
++#include <linux/bitops.h>
++#include <linux/cleanup.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/interrupt.h>
++#include <linux/math64.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/sysfs.h>
++#include <linux/thermal.h>
++
++#define BCL_IRQ_STATUS		0x08
++#define BCL_MONITOR_EN		0x46
++#define BCL_VBAT_ADC_LOW	0x48
++#define BCL_VBAT_COMP_LOW	0x49
++#define BCL_VBAT_COMP_TLOW	0x4a
++#define BCL_IBAT_HIGH		0x4b
++#define BCL_IBAT_TOO_HIGH	0x4c
++#define BCL_IADC_BF_DGL_CTL	0x59
++#define BCL_VBAT_READ		0x76
++#define BCL_IBAT_READ		0x86
++
++#define BCL_MONITOR_EN_BIT	BIT(7)
++#define BCL_IADC_BF_DGL_MASK	GENMASK(3, 0)
++#define BCL_IADC_BF_DGL_16MS	0x0e
++
++#define BCL_VBAT_NO_READING	127
++#define BCL_VBAT_SCALING_UV	49827
++#define BCL_VBAT_COMP_BASE_MV	2250
++#define BCL_VBAT_COMP_INC_MV	25
++#define BCL_VBAT_MAX_MV		3600
++
++#define BCL_IBAT_SCALING_UA	78127
++
++/* Match stock qcom,bcl-v5 thermal-sensors cell IDs for LVL0/1/2. */
++#define BCL_SENSOR_LVL0		5
++#define BCL_NUM_LEVELS		3
++
++/* Thermal value (mC) reported when a hardware BCL level bit is asserted. */
++#define BCL_TRIP_ASSERTED_MC	1000
++
++static bool monitor_enable;
++module_param(monitor_enable, bool, 0444);
++MODULE_PARM_DESC(monitor_enable,
++		 "Enable PMIC5 BCL hardware monitor and level IRQs (default: false)");
++
++struct bcl_pmic5_dev;
++
++struct bcl_pmic5_level {
++	struct bcl_pmic5_dev *bcl;
++	struct thermal_zone_device *tz_dev;
++	unsigned int status_bit;
++	int irq;
++	const char *name;
++};
++
++struct bcl_pmic5_dev {
++	struct device *dev;
++	struct regmap *regmap;
++	u32 base;
++	bool ibat_use_qg_adc;
++	bool monitoring;
++	unsigned int orig_monitor_en;
++	unsigned int orig_dgl_ctl;
++	int last_vbat_mv;
++	int last_ibat_ma;
++	struct mutex lock; /* serializes cached ADC readback */
++	struct bcl_pmic5_level levels[BCL_NUM_LEVELS];
++};
++
++static const char * const bcl_level_names[BCL_NUM_LEVELS] = {
++	"bcl-lvl0",
++	"bcl-lvl1",
++	"bcl-lvl2",
++};
++
++static int bcl_pmic5_read_vbat_mv(struct bcl_pmic5_dev *bcl, int *vbat_mv)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_VBAT_READ, &val);
++	if (ret)
++		return ret;
++
++	if (val == BCL_VBAT_NO_READING) {
++		*vbat_mv = bcl->last_vbat_mv;
++		return 0;
++	}
++
++	*vbat_mv = (int)div_u64((u64)val * BCL_VBAT_SCALING_UV, 1000);
++	bcl->last_vbat_mv = *vbat_mv;
++	return 0;
++}
++
++static int bcl_pmic5_read_ibat_ma(struct bcl_pmic5_dev *bcl, int *ibat_ma)
++{
++	unsigned int val;
++	s64 scaled;
++	int ret;
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_IBAT_READ, &val);
++	if (ret)
++		return ret;
++
++	if (!val) {
++		*ibat_ma = bcl->last_ibat_ma;
++		return 0;
++	}
++
++	scaled = (s64)sign_extend32(val, 7) * BCL_IBAT_SCALING_UA;
++	if (bcl->ibat_use_qg_adc)
++		*ibat_ma = (int)div_s64(scaled, 2000);
++	else
++		*ibat_ma = (int)div_s64(scaled, 1000);
++
++	bcl->last_ibat_ma = *ibat_ma;
++	return 0;
++}
++
++static int bcl_pmic5_lvl_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct bcl_pmic5_level *lvl = thermal_zone_device_priv(tz);
++	struct bcl_pmic5_dev *bcl = lvl->bcl;
++	unsigned int status;
++	int ret;
++
++	if (!bcl->monitoring) {
++		*temp = 0;
++		return 0;
++	}
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_IRQ_STATUS, &status);
++	if (ret)
++		return ret;
++
++	*temp = (status & lvl->status_bit) ? BCL_TRIP_ASSERTED_MC : 0;
++	return 0;
++}
++
++static const struct thermal_zone_device_ops bcl_pmic5_lvl_ops = {
++	.get_temp = bcl_pmic5_lvl_get_temp,
++};
++
++static irqreturn_t bcl_pmic5_irq_handler(int irq, void *data)
++{
++	struct bcl_pmic5_level *lvl = data;
++	struct bcl_pmic5_dev *bcl = lvl->bcl;
++	unsigned int status = 0;
++	int ret;
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_IRQ_STATUS, &status);
++	if (ret)
++		return IRQ_HANDLED;
++
++	if (status & lvl->status_bit) {
++		dev_dbg(bcl->dev, "%s triggered (status=0x%02x)\n",
++			lvl->name, status);
++		if (lvl->tz_dev)
++			thermal_zone_device_update(lvl->tz_dev,
++						   THERMAL_TRIP_VIOLATED);
++	}
++
++	return IRQ_HANDLED;
++}
++
++static ssize_t vbat_mv_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct bcl_pmic5_dev *bcl = dev_get_drvdata(dev);
++	int vbat_mv, ret;
++
++	guard(mutex)(&bcl->lock);
++	ret = bcl_pmic5_read_vbat_mv(bcl, &vbat_mv);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", vbat_mv);
++}
++static DEVICE_ATTR_RO(vbat_mv);
++
++static ssize_t ibat_ma_show(struct device *dev, struct device_attribute *attr,
++			    char *buf)
++{
++	struct bcl_pmic5_dev *bcl = dev_get_drvdata(dev);
++	int ibat_ma, ret;
++
++	guard(mutex)(&bcl->lock);
++	ret = bcl_pmic5_read_ibat_ma(bcl, &ibat_ma);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", ibat_ma);
++}
++static DEVICE_ATTR_RO(ibat_ma);
++
++static ssize_t vbat_thresholds_mv_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	struct bcl_pmic5_dev *bcl = dev_get_drvdata(dev);
++	unsigned int adc_low, comp_low, comp_tlow;
++	int t0, t1, t2, ret;
++
++	guard(mutex)(&bcl->lock);
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_VBAT_ADC_LOW, &adc_low);
++	if (ret)
++		return ret;
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_VBAT_COMP_LOW,
++			  &comp_low);
++	if (ret)
++		return ret;
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_VBAT_COMP_TLOW,
++			  &comp_tlow);
++	if (ret)
++		return ret;
++
++	t0 = (int)div_u64((u64)adc_low * BCL_VBAT_SCALING_UV, 2000);
++	t1 = min(BCL_VBAT_COMP_BASE_MV + (int)comp_low * BCL_VBAT_COMP_INC_MV,
++		 BCL_VBAT_MAX_MV);
++	t2 = min(BCL_VBAT_COMP_BASE_MV + (int)comp_tlow * BCL_VBAT_COMP_INC_MV,
++		 BCL_VBAT_MAX_MV);
++
++	return sysfs_emit(buf, "%d %d %d\n", t0, t1, t2);
++}
++static DEVICE_ATTR_RO(vbat_thresholds_mv);
++
++static ssize_t irq_status_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct bcl_pmic5_dev *bcl = dev_get_drvdata(dev);
++	unsigned int status;
++	int ret;
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_IRQ_STATUS, &status);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "0x%02x\n", status);
++}
++static DEVICE_ATTR_RO(irq_status);
++
++static ssize_t monitor_enabled_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct bcl_pmic5_dev *bcl = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_MONITOR_EN, &val);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%d\n", !!(val & BCL_MONITOR_EN_BIT));
++}
++static DEVICE_ATTR_RO(monitor_enabled);
++
++static struct attribute *bcl_pmic5_attrs[] = {
++	&dev_attr_vbat_mv.attr,
++	&dev_attr_ibat_ma.attr,
++	&dev_attr_vbat_thresholds_mv.attr,
++	&dev_attr_irq_status.attr,
++	&dev_attr_monitor_enabled.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(bcl_pmic5);
++
++static void bcl_pmic5_restore_hw(void *data)
++{
++	struct bcl_pmic5_dev *bcl = data;
++	int i;
++
++	if (!bcl->monitoring)
++		return;
++
++	for (i = 0; i < BCL_NUM_LEVELS; i++) {
++		if (bcl->levels[i].irq > 0)
++			disable_irq(bcl->levels[i].irq);
++	}
++
++	regmap_write(bcl->regmap, bcl->base + BCL_MONITOR_EN,
++		     bcl->orig_monitor_en);
++	regmap_write(bcl->regmap, bcl->base + BCL_IADC_BF_DGL_CTL,
++		     bcl->orig_dgl_ctl);
++	bcl->monitoring = false;
++}
++
++static int bcl_pmic5_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct bcl_pmic5_dev *bcl;
++	int i, ret;
++
++	bcl = devm_kzalloc(dev, sizeof(*bcl), GFP_KERNEL);
++	if (!bcl)
++		return -ENOMEM;
++
++	bcl->dev = dev;
++	mutex_init(&bcl->lock);
++	bcl->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!bcl->regmap)
++		return -ENXIO;
++
++	ret = device_property_read_u32(dev, "reg", &bcl->base);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read reg property\n");
++
++	bcl->ibat_use_qg_adc = device_property_read_bool(dev,
++							 "qcom,ibat-use-qg-adc-5a");
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_MONITOR_EN,
++			  &bcl->orig_monitor_en);
++	if (ret) {
++		dev_info(dev, "PMIC5 BCL at 0x%04x unavailable (%d)\n",
++			 bcl->base, ret);
++		return -ENODEV;
++	}
++
++	ret = regmap_read(bcl->regmap, bcl->base + BCL_IADC_BF_DGL_CTL,
++			  &bcl->orig_dgl_ctl);
++	if (ret)
++		return ret;
++
++	dev_set_drvdata(dev, bcl);
++
++	for (i = 0; i < BCL_NUM_LEVELS; i++) {
++		struct bcl_pmic5_level *lvl = &bcl->levels[i];
++		struct thermal_zone_device *tz;
++
++		lvl->bcl = bcl;
++		lvl->name = bcl_level_names[i];
++		lvl->status_bit = BIT(i);
++		lvl->irq = platform_get_irq_byname_optional(pdev, lvl->name);
++		if (lvl->irq > 0) {
++			ret = devm_request_threaded_irq(dev, lvl->irq, NULL,
++							bcl_pmic5_irq_handler,
++							IRQF_TRIGGER_RISING |
++							IRQF_ONESHOT |
++							IRQF_NO_AUTOEN,
++							lvl->name, lvl);
++			if (ret)
++				return dev_err_probe(dev, ret,
++						     "failed to request %s irq\n",
++						     lvl->name);
++		}
++
++		tz = devm_thermal_of_zone_register(dev, BCL_SENSOR_LVL0 + i,
++						   lvl, &bcl_pmic5_lvl_ops);
++		if (IS_ERR(tz)) {
++			if (PTR_ERR(tz) == -ENODEV)
++				continue;
++			return dev_err_probe(dev, PTR_ERR(tz),
++					     "failed to register %s zone\n",
++					     lvl->name);
++		}
++		lvl->tz_dev = tz;
++	}
++
++	if (!monitor_enable) {
++		dev_info(dev,
++			 "PMIC5 BCL ready in read-only mode (set monitor_enable=1 to arm)\n");
++		return 0;
++	}
++
++	ret = regmap_update_bits(bcl->regmap, bcl->base + BCL_IADC_BF_DGL_CTL,
++				 BCL_IADC_BF_DGL_MASK, BCL_IADC_BF_DGL_16MS);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(bcl->regmap, bcl->base + BCL_MONITOR_EN,
++			   BCL_MONITOR_EN_BIT);
++	if (ret) {
++		regmap_write(bcl->regmap, bcl->base + BCL_IADC_BF_DGL_CTL,
++			     bcl->orig_dgl_ctl);
++		return ret;
++	}
++
++	bcl->monitoring = true;
++	ret = devm_add_action_or_reset(dev, bcl_pmic5_restore_hw, bcl);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < BCL_NUM_LEVELS; i++) {
++		if (bcl->levels[i].irq > 0)
++			enable_irq(bcl->levels[i].irq);
++	}
++
++	dev_info(dev, "PMIC5 BCL hardware monitor armed (base 0x%04x)\n",
++		 bcl->base);
++	return 0;
++}
++
++static void bcl_pmic5_shutdown(struct platform_device *pdev)
++{
++	struct bcl_pmic5_dev *bcl = platform_get_drvdata(pdev);
++
++	if (bcl)
++		bcl_pmic5_restore_hw(bcl);
++}
++
++static const struct of_device_id bcl_pmic5_of_match[] = {
++	{ .compatible = "qcom,bcl-v5" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bcl_pmic5_of_match);
++
++static struct platform_driver bcl_pmic5_driver = {
++	.probe = bcl_pmic5_probe,
++	.shutdown = bcl_pmic5_shutdown,
++	.driver = {
++		.name = "qcom-spmi-bcl-pmic5",
++		.of_match_table = bcl_pmic5_of_match,
++		.dev_groups = bcl_pmic5_groups,
++	},
++};
++module_platform_driver(bcl_pmic5_driver);
++
++MODULE_DESCRIPTION("Qualcomm SPMI PMIC5 Battery Current Limit driver");
++MODULE_LICENSE("GPL");
+-- 
+2.43.0
+

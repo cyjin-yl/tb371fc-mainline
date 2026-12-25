@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cyjin-yl <cyjin-yl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:41:47 +0000
+Subject: [PATCH] Input: nt36523: add sysfs orientation and edge filter
+ controls
+
+Add opt-in orientation (0|90|180|270|unset) and edge_filter (0..3|unset)
+sysfs attributes on the NT36523 SPI device for the Lenovo TB371FC so
+userspace can tell the touch firmware which edge to reject.
+
+The host command codes (0xBA/0xBC/0xBD/0xBB for 0/90/180/270 degrees and
+0x72 <0..3> for edge filter level) and the EVENT_MAP_HOST_CMD (0x50) zero
+ACK handshake follow the public Lenovo TB371FC nt36532 and LineageOS
+SM8250 nt36523 GPL drivers.
+
+Both controls default to unset (-1) at probe so existing behaviour is
+unchanged until written, and any configured values are re-applied after
+resume and ESD/WDT firmware recovery.
+
+Signed-off-by: cyjin-yl <cyjin-yl@users.noreply.github.com>
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 231 ++++++++++++++++++++
+ drivers/input/touchscreen/nt36523/nt36xxx.h |   3 +
+ 2 files changed, 234 insertions(+)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index ef39822ec..8454a1e76 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -48,6 +48,9 @@ static int32_t nvt_ts_suspend(struct device *dev);
+ static int32_t nvt_ts_resume(struct device *dev);
+ static int32_t disable_pen_input_device(bool disable);
+ static int nvt_tb371fc_tell_charger(bool on);
++static int nvt_tb371fc_apply_orientation_locked(int deg);
++static int nvt_tb371fc_apply_edge_filter_locked(int level);
++static void nvt_tb371fc_reapply_touch_prefs_locked(void);
+ 
+ /* Spinel's userspace interface selects the generation, not the controller ID. */
+ static int tb371fc_pen_version = -1;
+@@ -1065,6 +1068,8 @@ static void nvt_recover_after_fault(void)
+ 			ret = disable_pen_input_device(false);
+ 		if (!ret)
+ 			ret = nvt_tb371fc_tell_charger(ts->charger_on);
++		if (!ret)
++			nvt_tb371fc_reapply_touch_prefs_locked();
+ 	}
+ 	if (ret)
+ 		NVT_ERR("fault recovery failed: %d\n", ret);
+@@ -1214,8 +1219,120 @@ static ssize_t pen_mode_show(struct device *dev, struct device_attribute *attr,
+ }
+ static DEVICE_ATTR_RO(pen_mode);
+ 
++/*
++ * Orientation and edge-filter host commands from public Novatek/Lenovo GPL
++ * nt36523/nt36532 drivers. Writing "unset" clears the stored override so
++ * resume stops re-sending it. Probe defaults to unset (-1) so behaviour is
++ * unchanged until userspace configures a value.
++ */
++static ssize_t orientation_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	int deg;
++
++	if (!ts)
++		return -ENODEV;
++
++	deg = READ_ONCE(ts->tb371fc_orientation);
++	if (deg < 0)
++		return sysfs_emit(buf, "unset\n");
++
++	return sysfs_emit(buf, "%d\n", deg);
++}
++
++static ssize_t orientation_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int deg, ret;
++
++	if (!ts)
++		return -ENODEV;
++
++	if (sysfs_streq(buf, "unset") || sysfs_streq(buf, "none") ||
++	    sysfs_streq(buf, "off")) {
++		guard(mutex)(&ts->lock);
++		WRITE_ONCE(ts->tb371fc_orientation, -1);
++		return count;
++	}
++
++	ret = kstrtoint(buf, 10, &deg);
++	if (ret)
++		return ret;
++	if (deg != 0 && deg != 90 && deg != 180 && deg != 270)
++		return -EINVAL;
++
++	guard(mutex)(&ts->lock);
++	if (!bTouchIsAwake) {
++		WRITE_ONCE(ts->tb371fc_orientation, deg);
++		return count;
++	}
++
++	ret = nvt_tb371fc_apply_orientation_locked(deg);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(ts->tb371fc_orientation, deg);
++	return count;
++}
++static DEVICE_ATTR_RW(orientation);
++
++static ssize_t edge_filter_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	int level;
++
++	if (!ts)
++		return -ENODEV;
++
++	level = READ_ONCE(ts->tb371fc_edge_filter);
++	if (level < 0)
++		return sysfs_emit(buf, "unset\n");
++
++	return sysfs_emit(buf, "%d\n", level);
++}
++
++static ssize_t edge_filter_store(struct device *dev,
++				 struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	int level, ret;
++
++	if (!ts)
++		return -ENODEV;
++
++	if (sysfs_streq(buf, "unset") || sysfs_streq(buf, "none") ||
++	    sysfs_streq(buf, "off")) {
++		guard(mutex)(&ts->lock);
++		WRITE_ONCE(ts->tb371fc_edge_filter, -1);
++		return count;
++	}
++
++	ret = kstrtoint(buf, 10, &level);
++	if (ret)
++		return ret;
++	if (level < 0 || level > 3)
++		return -EINVAL;
++
++	guard(mutex)(&ts->lock);
++	if (!bTouchIsAwake) {
++		WRITE_ONCE(ts->tb371fc_edge_filter, level);
++		return count;
++	}
++
++	ret = nvt_tb371fc_apply_edge_filter_locked(level);
++	if (ret)
++		return ret;
++
++	WRITE_ONCE(ts->tb371fc_edge_filter, level);
++	return count;
++}
++static DEVICE_ATTR_RW(edge_filter);
++
+ static struct attribute *nvt_tb371fc_attrs[] = {
+ 	&dev_attr_pen_mode.attr,
++	&dev_attr_orientation.attr,
++	&dev_attr_edge_filter.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(nvt_tb371fc);
+@@ -1682,6 +1799,117 @@ static int nvt_tb371fc_tell_charger(bool on)
+ 	return 0;
+ }
+ 
++#define NVT_HOST_CMD_EDGE_REJECT_0	0xBA
++#define NVT_HOST_CMD_EDGE_REJECT_270	0xBB
++#define NVT_HOST_CMD_EDGE_REJECT_90	0xBC
++#define NVT_HOST_CMD_EDGE_REJECT_180	0xBD
++#define NVT_HOST_CMD_EDGE_FILTER	0x72
++
++/*
++ * Wait for firmware to clear EVENT_MAP_HOST_CMD (0x50) to 0x00.
++ * Caller holds ts->lock and has set the event buffer page.
++ */
++static int nvt_tb371fc_host_cmd_ack_locked(u8 *last_status)
++{
++	u8 buf[2];
++	int poll, ret;
++
++	for (poll = 0; poll < 4; poll++) {
++		usleep_range(5000, 6000);
++		buf[0] = EVENT_MAP_HOST_CMD;
++		buf[1] = 0xff;
++		ret = CTP_SPI_READ(ts->client, buf, sizeof(buf));
++		if (ret < 0)
++			return ret;
++		if (buf[1] == 0x00)
++			return 0;
++	}
++
++	if (last_status)
++		*last_status = buf[1];
++	return -ETIMEDOUT;
++}
++
++static int nvt_tb371fc_send_host_cmd_locked(u8 cmd, bool has_arg, u8 arg)
++{
++	u8 buf[3];
++	u8 status = 0xff;
++	int i, ret;
++	u16 len = has_arg ? 3 : 2;
++
++	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
++	if (ret < 0)
++		return ret;
++
++	for (i = 0; i < 5; i++) {
++		buf[0] = EVENT_MAP_HOST_CMD;
++		buf[1] = cmd;
++		buf[2] = arg;
++		ret = CTP_SPI_WRITE(ts->client, buf, len);
++		if (ret < 0)
++			return ret;
++
++		ret = nvt_tb371fc_host_cmd_ack_locked(&status);
++		if (!ret) {
++			dev_dbg(&ts->client->dev,
++				"host cmd 0x%02x (arg 0x%02x) acked on attempt %d\n",
++				cmd, has_arg ? arg : 0, i + 1);
++			return 0;
++		}
++		if (ret != -ETIMEDOUT)
++			return ret;
++	}
++
++	dev_warn_ratelimited(&ts->client->dev,
++			     "host cmd 0x%02x not acknowledged (status=0x%02x)\n",
++			     cmd, status);
++	return -ETIMEDOUT;
++}
++
++static int nvt_tb371fc_apply_orientation_locked(int deg)
++{
++	u8 cmd;
++
++	switch (deg) {
++	case 0:
++		cmd = NVT_HOST_CMD_EDGE_REJECT_0;
++		break;
++	case 90:
++		cmd = NVT_HOST_CMD_EDGE_REJECT_90;
++		break;
++	case 180:
++		cmd = NVT_HOST_CMD_EDGE_REJECT_180;
++		break;
++	case 270:
++		cmd = NVT_HOST_CMD_EDGE_REJECT_270;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return nvt_tb371fc_send_host_cmd_locked(cmd, false, 0);
++}
++
++static int nvt_tb371fc_apply_edge_filter_locked(int level)
++{
++	if (level < 0 || level > 3)
++		return -EINVAL;
++
++	return nvt_tb371fc_send_host_cmd_locked(NVT_HOST_CMD_EDGE_FILTER,
++						true, level);
++}
++
++static void nvt_tb371fc_reapply_touch_prefs_locked(void)
++{
++	int deg = READ_ONCE(ts->tb371fc_orientation);
++	int level = READ_ONCE(ts->tb371fc_edge_filter);
++
++	if (deg >= 0)
++		nvt_tb371fc_apply_orientation_locked(deg);
++	if (level >= 0)
++		nvt_tb371fc_apply_edge_filter_locked(level);
++}
++
+ static void nvt_tb371fc_power_work(struct work_struct *work)
+ {
+ 	bool on = power_supply_is_system_supplied() > 0;
+@@ -1800,6 +2028,8 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 	}
+ 
+ 	ts->client = client;
++	ts->tb371fc_orientation = -1;
++	ts->tb371fc_edge_filter = -1;
+ 	spi_set_drvdata(client, ts);
+ 
+ 	//---prepare for spi parameter---
+@@ -2411,6 +2641,7 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 		ret = nvt_tb371fc_tell_charger(ts->charger_on);
+ 		if (ret)
+ 			goto failed;
++		nvt_tb371fc_reapply_touch_prefs_locked();
+ 	}
+ 	ts->ic_state = NVT_IC_RESUME_OUT;
+ 	if (ts->gesture_command_delayed >= 0) {
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.h b/drivers/input/touchscreen/nt36523/nt36xxx.h
+index c6133c16c..200efbf49 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -163,6 +163,9 @@ struct nvt_ts_data {
+ 	struct work_struct power_work;
+ 	/* What the firmware was told about the charger. */
+ 	bool charger_on;
++	/* Configured orientation (0/90/180/270 deg, -1 unset) and edge filter (0..3, -1 unset). */
++	int tb371fc_orientation;
++	int tb371fc_edge_filter;
+ 	bool stylus_resol_double;
+ 	u32 super_resolution;
+ 	u32 width_mm;
+-- 
+2.43.0
+

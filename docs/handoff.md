@@ -75,12 +75,12 @@ On 2026-12-24 every driver and the device tree were compared with the stock sour
 |---|---|---|
 | Charger watchdog | armed | off (`wd-cfg` 0x00). First find out how charging comes back after it has fired |
 | Speaker TDM sync mode | 0 | 1. Sound comes out; compare by ear |
-| Cover while the screen is off | is told so | is not told |
-| Battery level of the cover | from its report | not read |
-| Touches at the edge | firmware knows the orientation | not told |
+| Cover while the screen is off | is told so | opt-in via `i2c_hid.screen_off_notify=1` (0093, 0094); pending hardware wake check |
+| Battery level of the cover | from its report | HID descriptor has no battery usage (checked 2026-12-26); downstream reads `inbuf[9]` of report `0x06` — verify cover report length before adding a supply |
+| Touches at the edge | firmware knows the orientation | opt-in sysfs `orientation` and `edge_filter` on `spi14.0` (0092); pending hardware ACK check |
 | Antenna switch supplies L16A and L5C | requested | not requested. Compare the signal strength |
 | SD card pins | 16 mA, pull-ups | as the boot loader leaves them |
-| Low battery, hot DDR | throttle | nothing |
+| Low battery, hot DDR | throttle | hot DDR GPU cooling (0087); opt-in PM8150B BCL driver/zones `monitor_enable=1` (0095–0097) + `settings/power/` MM8013 helper |
 | USB 3 PHY | board tuning | mainline values |
 | Sound over USB-C display | yes | no link in the device tree |
 | Panel | restarts after a static discharge, wakes on double tap | neither |
