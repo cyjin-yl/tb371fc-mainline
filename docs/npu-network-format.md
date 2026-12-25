@@ -334,7 +334,7 @@ number is rnd(b / (si*sw)). The stock compiler takes int32 biases with a range (
 rnd(value * ((f32(bmax)-f32(bmin)) / 2^32 / (si*sw))).
 **Depthwise convolution with e = 1 (8 bit input): 32 times this number**, because its sums have 5 more bits (SHIFT(e1 + 5)). This comes from runs on the NPU
 (2026-12-24, 6 layers of MobileNet, then the whole network with every byte equal), not from samples: all their depthwise layers have the bias 0. **For 16 bit input with
-e = 1 (SHIFT(e1 + 4)): 16 times this number**, confirmed on the NPU (2026-12-25, stride 2 and odd width with raw and real biases, every output byte equal).
+e = 1 (SHIFT(e1 + 4)): 16 times this number**, confirmed on the NPU (2026-12-25, stride 2 and odd width with raw and real biases, every output byte equal). Convolution schedules B and D use unscaled biases (1x), confirmed bit-exact on the NPU (2026-12-25, 163,840 output bytes each plus MobileNet v1 1.0, MobileNetV2 1.0, and Inception v1).
 
 **Weights**: raw bytes without compression (the log of the compiler says that compression is off).
 Missing input and output channels are the zero point zw. Order, slowest first:

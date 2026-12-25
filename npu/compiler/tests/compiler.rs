@@ -312,9 +312,15 @@ fn branches() {
     let l = lower(&g).unwrap();
     let out = run_plans(&l, &c.plans, &input, Rounding::default()).unwrap();
     assert_eq!(out.len(), 6 * 6 * 128);
-    // A result that nobody reads, a tensor from below, and an add of different sizes.
-    g.layers[2].from = vec![2, 2];
-    assert!(compile(&g).unwrap_err().0.contains("with itself"));
+    // An add of a tensor with itself inserts a copy and compiles cleanly.
+    let mut self_add = Graph::chain(
+        (6, 6, 32),
+        UNIT,
+        vec![at(conv(32), &[0]), at(Op::Add { out: Range { min: 0.0, max: 2.0 } }, &[1, 1])],
+    );
+    self_add.layers[1].from = vec![1, 1];
+    check(&compile(&self_add).unwrap()).unwrap();
+    // A result that nobody reads, a tensor from below.
     g.layers[2].from = vec![1, 5];
     assert!(compile(&g).unwrap_err().0.contains("made later"));
     g.layers[2].from = vec![1, 0];
@@ -556,4 +562,194 @@ fn average_no_again_and_large_table() {
     check(&compile(&avg9).unwrap()).unwrap();
     let avg15 = Graph::chain((32, 32, 32), UNIT, vec![layer(Op::AvgPool, (15, 15), (1, 1), Padding::Same)]);
     assert!(compile(&avg15).unwrap_err().0.contains("too many different sizes"));
+}
+
+/// Explicit asymmetric padding (for fused PAD/PADV2) compiles, passes bounds check, and matches reference.
+#[test]
+fn explicit_padding() {
+    let w = weights(9 * 32 * 32, 32, 1);
+    let g = Graph::chain(
+        (8, 8, 32),
+        UNIT,
+        vec![
+            layer(Op::Conv { channels: 32, weights: w.clone(), out: Range { min: 0.0, max: 10.0 } }, (3, 3), (2, 2), Padding::Explicit { top: 1, bottom: 1, left: 1, right: 1 }),
+            layer(Op::Depthwise { weights: weights(9 * 32, 32, 1), out: Range { min: 0.0, max: 10.0 } }, (3, 3), (1, 1), Padding::Explicit { top: 1, bottom: 0, left: 0, right: 1 }),
+            layer(Op::MaxPool, (2, 2), (2, 2), Padding::Explicit { top: 0, bottom: 1, left: 0, right: 1 }),
+        ],
+    );
+    let c = compile(&g).unwrap();
+    check(&c).unwrap();
+    assert_eq!(c.output, (2, 2, 32));
+    // Text format round-trip with padding=top,bottom,left,right.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("explicit_pad");
+    std::fs::create_dir_all(&dir).unwrap();
+    let text = "\
+input size=6,6,32 range=0,1
+maxpool kernel=3,3 stride=2,2 padding=1,1,1,1
+avgpool kernel=3,3 stride=1,1 padding=1,0,1,0
+";
+    let parsed = parse(text, &dir).unwrap();
+    let c2 = parsed.compile().unwrap();
+    check(&c2).unwrap();
+    assert_eq!(c2.output, (2, 2, 32));
+    // Padded avgpool with explicit top=1,left=1 on 3x3 (same output size) must use AveragePadded.
+    let (l, _) = parsed.steps().unwrap();
+    assert_eq!(l.steps[1].shape.kind, npuc::graph::Kind::AveragePadded);
+    // Input with 1 at (0,0) and 0 elsewhere: explicit pad 1,1,1,1 with stride 2 puts (0,0) in output (0,0).
+    let mut input = vec![0u8; 6 * 6 * 32];
+    input[0] = 200;
+    let out = run(&parsed.graph, &[input], Rounding::default()).unwrap();
+    assert_eq!(out[0], 50); // avgpool 3x3 with top=1,left=1 covers 2x2=4 real pixels -> 200/4 = 50
+}
+
+/// Multi-branch concat where branches tile y with different extra trailing rows (Inception v1 pattern).
+#[test]
+fn concat_extra_rows_bounds() {
+    let conv = |in_c: u32, out_c: u32, k: u32| Op::Conv {
+        channels: out_c,
+        weights: weights(k * k * in_c * out_c, out_c, 1),
+        out: UNIT,
+    };
+    let at = |op, from: &[usize], k| Layer {
+        from: from.to_vec(),
+        ..layer(op, (k, k), (1, 1), Padding::Same)
+    };
+    // 14x14 with 4 branches including 208ch and 48ch (channel gaps + differing yt tiling).
+    let g = Graph {
+        inputs: vec![Input { size: (14, 14, 192), range: UNIT }],
+        layers: vec![
+            at(conv(192, 192, 1), &[0], 1),
+            at(conv(192, 208, 3), &[0], 3),
+            at(conv(192, 48, 3), &[0], 3),
+            at(conv(192, 64, 1), &[0], 1),
+            at(Op::Concat, &[1, 2, 3, 4], 1),
+        ],
+    };
+    let c = compile(&g).unwrap();
+    check(&c).unwrap();
+    assert_eq!(c.output, (14, 14, 512));
+}
+
+/// Extended TFLite operators: PAD, PADV2, MEAN, SQUEEZE, FULLY_CONNECTED, MUL const, ADD const,
+/// RELU_N1_TO_1, QUANTIZE, pooling with range/activation clipping, optional conv bias.
+#[test]
+fn tflite_extended_ops() {
+    use Value::{Byte, Int, List, Table, Tables};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("tflite_ext");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let quant = |scale: f32, zero: i64| {
+        [(2, List(4, scale.to_le_bytes().to_vec())), (3, List(8, zero.to_le_bytes().to_vec()))]
+    };
+    // Build a complete model exercising:
+    //   input [1,4,4,2] (u8, scale=1, zero=0)
+    //   -> PAD [[0,0],[1,1],[1,1],[0,0]] -> [1,6,6,2]
+    //   -> CONV_2D 3x3 stride 2 VALID (no bias!) -> [1,2,2,2]
+    //   -> MUL by constant scalar 2 -> [1,2,2,2]
+    //   -> ADD by per-channel constant [10, 20] -> [1,2,2,2]
+    //   -> QUANTIZE (range change 0..255 -> 0..127.5, scale=0.5) -> [1,2,2,2]
+    //   -> MEAN axes=[1,2] keep_dims=false -> [1,2]
+    //   -> FULLY_CONNECTED 2->2 with bias & RELU6 -> [1,2]
+    //   -> SOFTMAX -> [1,2]
+    let q_u8 = quant(1.0, 0);
+    let q_half = quant(0.5, 0);
+    let q_fc_out = quant(1.0, 10); // range -10..245, RELU6 clips to 0..6
+    let pads_data: Vec<u8> = [0i32, 0, 1, 1, 1, 1, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    // Conv 3x3: identity on center pixel (ky=1, kx=1) for each channel, weight=1
+    let mut conv_w = vec![0u8; 2 * 3 * 3 * 2];
+    conv_w[0 * 18 + 4 * 2 + 0] = 1; // out=0 reads in=0 at center
+    conv_w[1 * 18 + 4 * 2 + 1] = 1; // out=1 reads in=1 at center
+    let mul_c = vec![2u8];
+    let add_c = vec![10u8, 20u8];
+    let mean_axes: Vec<u8> = [1i32, 2].iter().flat_map(|x| x.to_le_bytes()).collect();
+    // FC 2->2: out0 = 1*x0 + 0*x1 - 50, out1 = 0*x0 + 1*x1 - 60
+    let fc_w = vec![1u8, 0, 0, 1];
+    let fc_b: Vec<u8> = [-50i32, -60].iter().flat_map(|x| x.to_le_bytes()).collect();
+
+    let conv_opts = [(0, Byte(1)), (1, Int(2)), (2, Int(2)), (3, Byte(0))]; // VALID, stride 2
+    let fc_opts = [(0, Byte(3))]; // RELU6
+    let softmax_opts = [(0, Int(0x3f80_0000))]; // beta=1.0
+
+    let mut b = vec![0; 8];
+    let root = table(
+        &mut b,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![
+                &[(0, Byte(34)), (3, Int(34))],   // 0: PAD
+                &[(0, Byte(3)), (3, Int(3))],     // 1: CONV_2D
+                &[(0, Byte(18)), (3, Int(18))],   // 2: MUL
+                &[(0, Byte(0)), (3, Int(0))],     // 3: ADD
+                &[(0, Byte(114)), (3, Int(114))], // 4: QUANTIZE
+                &[(0, Byte(40)), (3, Int(40))],   // 5: MEAN
+                &[(0, Byte(9)), (3, Int(9))],     // 6: FULLY_CONNECTED
+                &[(0, Byte(25)), (3, Int(25))],   // 7: SOFTMAX
+            ])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&[1, 4, 4, 2])), (1, Byte(3)), (4, Table(&q_u8))],                 // 0: input
+                    &[(0, ints(&[4, 2])), (1, Byte(2)), (2, Int(1))],                             // 1: pads
+                    &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_u8))],                 // 2: padded
+                    &[(0, ints(&[2, 3, 3, 2])), (1, Byte(3)), (2, Int(2)), (4, Table(&q_u8))],    // 3: conv_w
+                    &[(0, ints(&[1, 2, 2, 2])), (1, Byte(3)), (4, Table(&q_u8))],                 // 4: conv_out
+                    &[(0, ints(&[1])), (1, Byte(3)), (2, Int(3)), (4, Table(&q_u8))],             // 5: mul_c
+                    &[(0, ints(&[1, 2, 2, 2])), (1, Byte(3)), (4, Table(&q_u8))],                 // 6: mul_out
+                    &[(0, ints(&[2])), (1, Byte(3)), (2, Int(4)), (4, Table(&q_u8))],             // 7: add_c
+                    &[(0, ints(&[1, 2, 2, 2])), (1, Byte(3)), (4, Table(&q_u8))],                 // 8: add_out
+                    &[(0, ints(&[1, 2, 2, 2])), (1, Byte(3)), (4, Table(&q_half))],               // 9: quant_out
+                    &[(0, ints(&[2])), (1, Byte(2)), (2, Int(5))],                                // 10: mean_axes
+                    &[(0, ints(&[1, 2])), (1, Byte(3)), (4, Table(&q_half))],                     // 11: mean_out
+                    &[(0, ints(&[2, 2])), (1, Byte(3)), (2, Int(6)), (4, Table(&q_u8))],          // 12: fc_w
+                    &[(0, ints(&[2])), (1, Byte(2)), (2, Int(7))],                                // 13: fc_b
+                    &[(0, ints(&[1, 2])), (1, Byte(3)), (4, Table(&q_fc_out))],                   // 14: fc_out
+                    &[(0, ints(&[1, 2])), (1, Byte(3)), (4, Table(&q_fc_out))],                   // 15: softmax_out
+                ])),
+                (1, ints(&[0])),
+                (2, ints(&[15])),
+                (3, Tables(vec![
+                    &[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2]))],
+                    &[(0, Int(1)), (1, ints(&[2, 3])), (2, ints(&[4])), (4, Table(&conv_opts))],
+                    &[(0, Int(2)), (1, ints(&[4, 5])), (2, ints(&[6]))],
+                    &[(0, Int(3)), (1, ints(&[6, 7])), (2, ints(&[8]))],
+                    &[(0, Int(4)), (1, ints(&[8])), (2, ints(&[9]))],
+                    &[(0, Int(5)), (1, ints(&[9, 10])), (2, ints(&[11]))],
+                    &[(0, Int(6)), (1, ints(&[11, 12, 13])), (2, ints(&[14])), (4, Table(&fc_opts))],
+                    &[(0, Int(7)), (1, ints(&[14])), (2, ints(&[15])), (4, Table(&softmax_opts))],
+                ])),
+            ]])),
+            (4, Tables(vec![
+                &[],
+                &[(0, List(1, pads_data))],
+                &[(0, List(1, conv_w))],
+                &[(0, List(1, mul_c))],
+                &[(0, List(1, add_c))],
+                &[(0, List(1, mean_axes))],
+                &[(0, List(1, fc_w))],
+                &[(0, List(1, fc_b))],
+            ])),
+        ],
+    );
+    point(&mut b, 0, root);
+    b[4..8].copy_from_slice(b"TFL3");
+
+    let m = import(&b).unwrap();
+    m.write(&dir).unwrap();
+    let parsed = parse(&m.text, &dir).unwrap();
+    assert_eq!(parsed.softmax, Some(1.0));
+    let compiled = parsed.compile().unwrap();
+    check(&compiled).unwrap();
+    // Input: constant [10, 15] everywhere.
+    // PAD+Conv(center, stride 2) -> [10, 15]
+    // MUL*2 -> [20, 30]
+    // ADD+[10,20] -> [30, 50]
+    // QUANTIZE(0..127.5) -> real [30, 50] (q=[60, 100])
+    // MEAN -> real [30, 50] (q=[60, 100])
+    // FC(scale_in=0.5, scale_w=1, bias_raw=[-50,-60] => real bias=[-25,-30]):
+    //   out0 = 30 - 25 = 5.0 (in RELU6 [0..6] -> byte round(5/6*255) = 213)
+    //   out1 = 50 - 30 = 20.0 (clipped by RELU6 to 6.0 -> byte 255)
+    let input: Vec<u8> = (0..16).flat_map(|_| [10u8, 15u8]).collect();
+    let out = run(&parsed.graph, &[input], Rounding::default()).unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out[0].abs_diff(213) <= 2, "out={out:?}");
+    assert_eq!(out[1], 255, "out={out:?}");
 }

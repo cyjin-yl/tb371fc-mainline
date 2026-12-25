@@ -2,7 +2,7 @@
 
 Turns a small graph of 8 bit layers into a network for the NPU firmware: the network file, the constants and the list of addresses to patch. It can also run the network through our driver (`/dev/accel/accel0`), and compute the same graph in software.
 
-State: the files are equal to those of the stock compiler for all 1,018 samples across the four sample sets (48 of them we refuse to compile for a run on the NPU for safety), see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. MobileNet v1 0.25 with its real weights ran too. **Copy as an operation of its own and networks in several files have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
+State: the files are equal to those of the stock compiler for all 1,018 samples across the four sample sets (48 of them we refuse to compile for a run on the NPU for safety), see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. MobileNet v1 0.25 (128x128), MobileNet v1 1.0 (224x224), MobileNetV2 1.0 (224x224, 64 layers with 10 residual adds and 1280-channel global average pooling), and Inception v1 (224x224, 75 NPU layers across 2 files with 9 multi-branch concat modules) all ran on the NPU (2026-12-25) with every output byte equal to the software reference, along with standalone copy, schedule B/D real biases, explicit asymmetric padding, self-add, and extended TFLite operations. It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
 
 ## Provenance: clean room
 
@@ -73,7 +73,7 @@ As a library: `npuc::compile(&Graph)`, `npuc::lower` (graph to layers of the fil
 
 ### Long networks
 
-A file has up to 70 layers, in chunks of at most 30720 bytes, the largest values in the samples. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part reads the output of the one before, so a cut is only possible where one tensor is enough for the rest. `run` and `check` then take the hashes of all parts with commas. Two chunks have run on the NPU, several files have not.
+A file has up to 70 layers, in chunks of at most 30720 bytes, the largest values in the samples. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part reads the output of the one before, so a cut is only possible where one tensor is enough for the rest. `run` and `check` then take the hashes of all parts with commas. Both multi-chunk files (up to 3 chunks in MobileNetV2 1.0) and multi-file networks (72-layer 2-file chain and 75-layer 2-file Inception v1 224x224) have run bit-exact on the NPU.
 
 ### Check of all addresses
 
@@ -93,9 +93,10 @@ It found one in our own choice at once: with a large kernel, the padding at the 
 
 | Taken | Refused |
 |---|---|
-| conv, depthwise with multiplier 1, average and max pooling, add, concat in depth | dilation, groups, other multipliers |
-| relu, relu6, relu -1 to 1, as the range of the output | an activation that cuts off a part of the range of a pooling |
-| reshape and softmax at the end; softmax runs on the CPU | reshape in between, operators after it |
+| conv (with optional bias), depthwise with multiplier 1, fully connected (1x1 or HxW valid conv), average and max pooling, spatial `MEAN` over `[1,2]`, `ADD` (dynamic or constant broadcast), `MUL` (constant broadcast), concat in depth | dilation, groups, other multipliers, dynamic elementwise `MUL` |
+| `PAD` and `PADV2` (spatial zero-point padding fused into following `VALID` conv/depthwise, or zero-byte padding into `VALID` maxpool) | non-spatial pad, non-zero-point pad, unfused pad |
+| `RELU`, `RELU6`, `RELU_N1_TO_1`, `QUANTIZE` (8-bit requantize via copy, or alias if unchanged), pooling with clipping activation or range change (via trailing copy) | unsupported activations |
+| `RESHAPE` and `SQUEEZE` (in between before `FULLY_CONNECTED` or at the end before `SOFTMAX`); `SOFTMAX` at the end runs on the CPU | spatial reshapes feeding spatial ops, operators after `SOFTMAX` |
 | one scale and zero point for each tensor | **scales for each channel** (the format page has one factor for a layer), sparse and float tensors |
 
 If an activation cuts off a part of the range that the model has for a tensor, our tensor gets the smaller range, and its bytes stand for other numbers than in the model. `graph.txt` shows the range.
@@ -121,13 +122,23 @@ says whether every word outside of the weights and biases (which it does not che
 
 `examples/run-model.sh` prepares and runs it with photos: model checksum, structure, bounds, hash, then the NPU, every byte against `npuc reference`, the time of each run, and the kernel messages after it. **It ran on the NPU on 2026-12-24 with every byte equal, 1.70 ms for one run**; see [`docs/npu.md`](../../docs/npu.md), "A complete network".
 
+### Full 224x224 ImageNet networks on the NPU (2026-12-25)
+
+Three larger official Apache-2.0 quantised TFLite models (from `google-coral/test_data`, per-tensor `uint8`) import, compile, pass `check()`, and run bit-exact on `/dev/accel/accel0` (level 4, `debug_map_at=0`, SELinux Enforcing, 0 kernel errors, 0 SELinux denials) on a 224x224 photo (`resized_cat.bmp`), noise, and gradient inputs:
+
+| Model (224x224) | SHA-256 prefix | NPU layout | NPU vs software | Latency (mean of 20) | Top-1 on cat photo |
+|---|---|---|---|---|---|
+| MobileNet v1 1.0 | `2d0ebfa2` | 29 layers, 1 file (2 chunks), 115 blocks | 0 diff (3 inputs + 5 synthetic) | **3.48 ms** | Egyptian cat (0.804) |
+| MobileNetV2 1.0 | `7aad0c74` | 64 layers, 1 file (3 chunks), 255 blocks, 10 residual adds, 1280ch global avgpool | 0 diff (3 inputs) | **4.16 ms** | Egyptian cat (0.789) |
+| Inception v1 | `ab998b9b` | 75 NPU layers, **2 files** (`part0` 66 + `part1` 9), 271 blocks, 9 multi-branch concats | 0 diff (3 inputs) | **9.51 ms** (7.96 + 1.55) | tabby / Egyptian cat (0.364) |
+
 ## Supported
 
 | | |
 |---|---|
 | Operations | convolution, 1x1 convolution, depthwise convolution, max pooling, average pooling with and without padding, copy with another range, add, concat in depth |
 | Networks | chains and branches, up to 70 layers in a file; longer ones in several files |
-| Padding | `same`, `valid` |
+| Padding | `same`, `valid`, explicit `top,bottom,left,right` |
 | Kernel | up to 49 values (7x7); max pooling 64, average pooling without padding 168, convolution with schedule B 315 |
 | Width of the input | up to 224 (500 with `form=few`), cut into parts next to each other in x where needed |
 | Input channels | 1 or more; 1 to 15 also as planes (`form=few`, `form=few16`) |
@@ -140,7 +151,7 @@ Between layers a tensor can have a few extra columns, if the width is not a mult
 
 `reference` computes the layers of the file, with the copies and the ranges that the compiler adds. So it shows the rounding of these, but a mistake in `src/lower.rs` would be in both. The tests check small examples by hand.
 
-Not supported: an add of the result of a layer with itself (of an input of the network it works), groups, dilation, depth multiplier, batches, 16 bit inputs and outputs, compressed weights, and what the format page lists under "Not covered".
+Not supported: groups, dilation, depth multiplier, batches, 16 bit inputs and outputs, compressed weights, and what the format page lists under "Not covered".
 
 ## Results
 

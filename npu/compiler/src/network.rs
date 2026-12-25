@@ -370,9 +370,10 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
 /// A tensor in the buffer for tensors between layers.
 #[derive(Debug, Clone, Copy)]
 struct Between {
-    /// bytes to reserve, and bytes with values
+    /// bytes to reserve, bytes written (with any extra tiled rows), and real tensor bytes
     room: usize,
     written: usize,
+    real: usize,
     /// first and last layer of the file that uses it
     from: usize,
     to: usize,
@@ -588,7 +589,13 @@ pub fn compile_order(
                 } else if let Some(n) = from {
                     between[n].to = at;
                 }
-                let size = Between { room: piece.room, written: piece.written, from: at, to: at };
+                let real = if k + 1 < count || j.shape.kind == Kind::Add {
+                    piece.written
+                } else {
+                    let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { 1 };
+                    (j.shape.oh * j.geo.ox * j.groups * 32 * b) as usize
+                };
+                let size = Between { room: piece.room, written: piece.written, real, from: at, to: at };
                 let to = if k + 1 < count {
                     between.push(size);
                     Some(between.len() - 1)
@@ -598,6 +605,7 @@ pub fn compile_order(
                     let b = &mut between[n];
                     (b.room, b.to) = (b.room.max(size.room), at);
                     b.written = b.written.max(size.written);
+                    b.real = b.real.max(size.real);
                     Some(n)
                 } else {
                     between.push(size);
@@ -689,6 +697,12 @@ pub fn compile_order(
         }
     }
     let output_size = pieces[count - 1].1.room;
+    let last_job = &jobs[pieces[count - 1].0];
+    let output_real = if last_job.shape.kind == Kind::Add {
+        pieces[count - 1].1.written
+    } else {
+        (last_job.shape.oh * last_job.geo.ox * last_job.groups * 32) as usize
+    };
 
     // Chunks: section list, code, blocks, commands.
     let ends = match choices.chunks {
@@ -752,8 +766,9 @@ pub fn compile_order(
                     },
                     Role::Output => {
                         let n = writes.map(|w| w.0);
-                        let (at, room) = n.map_or((0, output_size), |n| (places[n], between[n].room));
-                        (Use::Write { tensor: n }, at as u32, room as u32)
+                        let (at, room, real) = n
+                            .map_or((0, output_size, output_real), |n| (places[n], between[n].room, between[n].real));
+                        (Use::Write { tensor: n, real: real as u32 }, at as u32, room as u32)
                     }
                     Role::Bias => (Use::Constant, data_at[*step][0].0, data_at[*step][0].1),
                     Role::Weights => (Use::Constant, data_at[*step][1].0, data_at[*step][1].1),

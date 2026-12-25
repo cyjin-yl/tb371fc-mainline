@@ -69,9 +69,17 @@ fn best(data: &[u8]) -> String {
     order.iter().take(3).map(|&i| format!(" {i} ({})", data[i])).collect()
 }
 
-/// `given`: inputs for a network with one input.
-fn check(l: &Lowered, c: &Compiled, hash: &str, given: &[&str]) -> Result<()> {
-    // Five times the data for all inputs.
+/// `given`: inputs for a network with one input. Works for both single-file and multi-file networks.
+fn check_parts(parts: Vec<(Part, String)>, given: &[&str]) -> Result<()> {
+    let mut compiled = Vec::with_capacity(parts.len());
+    for (p, hash) in &parts {
+        let c = p.parsed.compile()?;
+        if format!("{:016x}", c.hash()) != *hash {
+            fail!("the network has the hash {:016x}, not {hash}; it was not started", c.hash());
+        }
+        compiled.push(c);
+    }
+    // Five times the data for all inputs of part 0.
     let own = if given.is_empty() { 5 } else { 0 };
     let mut inputs: Vec<Vec<Vec<u8>>> = (0..own as u32)
         .map(|kind| {
@@ -83,32 +91,57 @@ fn check(l: &Lowered, c: &Compiled, hash: &str, given: &[&str]) -> Result<()> {
                     _ => noise(n, 1 + kind + 10 * at),
                 }
             };
-            (0..).zip(&c.inputs).map(one).collect()
+            (0..).zip(&compiled[0].inputs).map(one).collect()
         })
         .collect();
     for path in given {
         inputs.push(vec![read(path)?]);
     }
-    let mut npu = device(c, hash)?;
-    let mut results = Vec::new();
-    for (i, input) in inputs.iter().enumerate() {
-        // Filled with other bytes, to notice places that are not written.
-        let expected = run_plans(l, &c.plans, input, Rounding::default())?;
-        npu.fill_output(!expected[0]);
-        let got = npu.run(input)?;
-        // For a classifier: the best channels.
-        if let Some(path) = given.get(i) {
-            let n = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
-            println!("{path}: {n} of {} bytes differ, best on the NPU{}, in software{}", got.len(), best(&got), best(&expected));
+    let run_soft = |input: &[Vec<u8>], rounding: Rounding| -> Result<Vec<u8>> {
+        let mut cur = input.to_vec();
+        for ((p, _), c) in parts.iter().zip(&compiled) {
+            let (l, _) = p.parsed.steps()?;
+            cur = vec![run_plans(&l, &c.plans, &cur, rounding)?];
         }
-        results.push(got);
+        Ok(cur.pop().unwrap_or_default())
+    };
+    let mut cur = inputs.clone();
+    let mut total_ms = 0.0;
+    for (idx, ((p, hash), c)) in parts.iter().zip(&compiled).enumerate() {
+        let (l, _) = p.parsed.steps()?;
+        let mut npu = device(c, hash)?;
+        let mut next = Vec::with_capacity(cur.len());
+        for input in &cur {
+            // Filled with other bytes, to notice places that are not written.
+            let expected = run_plans(&l, &c.plans, input, Rounding::default())?;
+            npu.fill_output(!expected[0]);
+            next.push(vec![npu.run(input)?]);
+        }
+        let start = Instant::now();
+        for _ in 0..20 {
+            npu.start()?;
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        if parts.len() > 1 {
+            println!("part {idx} (from layer {}): {ms:.3} ms for one run", p.first);
+        }
+        total_ms += ms;
+        cur = next;
+    }
+    let results: Vec<Vec<u8>> = cur.into_iter().map(|mut v| v.pop().unwrap_or_default()).collect();
+    for (i, (input, got)) in inputs.iter().zip(&results).enumerate() {
+        if let Some(path) = given.get(i) {
+            let expected = run_soft(input, Rounding::default())?;
+            let n = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            println!("{path}: {n} of {} bytes differ, best on the NPU{}, in software{}", got.len(), best(got), best(&expected));
+        }
     }
     // Largest difference and number of unequal bytes with the rounding that fits best.
-    let mut best = (u8::MAX, usize::MAX);
+    let mut best_diff = (u8::MAX, usize::MAX);
     for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
         let (mut equal, mut one, mut worst, mut all) = (0, 0, 0u8, 0);
         for (input, got) in inputs.iter().zip(&results) {
-            for (a, b) in run_plans(l, &c.plans, input, Rounding { first, second })?.iter().zip(got) {
+            for (a, b) in run_soft(input, Rounding { first, second })?.iter().zip(got) {
                 let diff = a.abs_diff(*b);
                 equal += usize::from(diff == 0);
                 one += usize::from(diff == 1);
@@ -117,20 +150,16 @@ fn check(l: &Lowered, c: &Compiled, hash: &str, given: &[&str]) -> Result<()> {
             }
         }
         println!("first={first} second={second}: {equal} of {all} equal, {one} by 1, worst {worst}");
-        best = best.min((worst, all - equal));
+        best_diff = best_diff.min((worst, all - equal));
     }
     let clipped = results.iter().flatten().filter(|&&b| b == 0 || b == 255).count();
     println!("{clipped} bytes are 0 or 255");
-    match best {
+    match best_diff {
         (0, _) => println!("result: equal"),
         (1, n) => println!("result: {n} bytes differ by 1"),
         (worst, n) => fail!("result: {n} bytes differ, by up to {worst}"),
     }
-    let start = Instant::now();
-    for _ in 0..20 {
-        npu.start()?;
-    }
-    println!("{:.3} ms for one run", start.elapsed().as_secs_f64() * 1000.0 / 20.0);
+    println!("{total_ms:.3} ms for one run");
     Ok(())
 }
 
@@ -274,14 +303,7 @@ fn main_() -> Result<()> {
             finish(softmax, output, &data[0])?;
         }
         ["check", graph, hashes, ref inputs @ ..] => {
-            let parts = with_hashes(load(graph)?, hashes)?;
-            if parts.len() > 1 && !inputs.is_empty() {
-                fail!("inputs are only for a network in one file");
-            }
-            for (p, hash) in parts {
-                let (l, _) = p.parsed.steps()?;
-                check(&l, &p.parsed.compile()?, &hash, inputs)?;
-            }
+            check_parts(with_hashes(load(graph)?, hashes)?, inputs)?;
         }
         ["trace", graph, hash, input] => {
             for (p, hash) in with_hashes(load(graph)?, hash)?.into_iter().take(1) {
