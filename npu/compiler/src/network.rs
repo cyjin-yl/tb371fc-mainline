@@ -307,14 +307,15 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
     let zw = j.f.out.zw as u8;
     let (d, o) = (s.groups_in(), s.groups_out());
     let mut bias = quant::bias(&weights.bias, j.f.input, weights.range.quant()?, s.bytes)?;
-    // One column at once: the sums have 5 bits more, which the shift by e1 + 5 takes away. The
-    // samples do not show it, their depthwise layers have no bias; it was found on the NPU.
+    // One column at once: the sums have 5 (8 bit) or 4 (16 bit) bits more, which the extra shift
+    // takes away. The samples do not show it, their depthwise layers have no bias; it was found on the NPU.
     if s.kind == Kind::Depthwise && j.geo.e == 1 && bias.iter().any(|&b| b != 0) {
-        if s.bytes == 2 {
-            fail!("a bias for one column of 16 bit values at once was never tried");
-        }
+        let factor = if s.bytes == 2 { 16 } else { 32 };
+        let bits = if s.bytes == 2 { 28 } else { 27 };
         for b in &mut bias {
-            let Some(more) = b.checked_mul(32) else { fail!("a bias needs more than 27 bits") };
+            let Some(more) = b.checked_mul(factor) else {
+                fail!("a bias needs more than {bits} bits");
+            };
             *b = more;
         }
     }

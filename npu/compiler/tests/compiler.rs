@@ -52,7 +52,8 @@ fn reference_by_hand() {
     assert_eq!(run(&g, &input, Rounding::default()).unwrap(), [219]);
 }
 
-/// With one column at once the sums have 5 bits more, and so has the bias. Seen on the NPU.
+/// With one column at once the sums have 5 (8 bit) or 4 (16 bit) bits more, and so has the bias.
+/// Both factors were confirmed on the NPU.
 #[test]
 fn bias_of_depthwise() {
     for (stride, factor) in [(1, 1), (2, 32)] {
@@ -63,6 +64,41 @@ fn bias_of_depthwise() {
         let c = compile(&Graph::chain((16, 16, 8), UNIT, layers)).unwrap();
         assert_eq!(c.constants[..4], (-207i32 * factor).to_le_bytes());
     }
+    // 16 bit input from few16: e = 2 (stride 1, even width) uses factor 1; e = 1 (stride 2, or
+    // stride 1 with odd width) uses factor 16. Raw biases also scale by 257 for 16 bit inputs.
+    for (input, stride, factor) in [((32, 32, 3), 1, 1), ((32, 32, 3), 2, 16), ((14, 14, 3), 1, 16)] {
+        let conv = Op::Conv { channels: 8, weights: weights(9 * 3 * 8, 8, 1), out: UNIT };
+        let mut dw = weights(9 * 8, 8, 1);
+        dw.bias = Bias::Raw(vec![-13; 8]);
+        let layers = vec![
+            layer(conv, (3, 3), (2, 2), Padding::Same),
+            layer(Op::Depthwise { weights: dw, out: UNIT }, (3, 3), (stride, stride), Padding::Same),
+        ];
+        let g = Graph::chain(input, UNIT, layers);
+        let l = lower(&g).unwrap();
+        let first = npuc::few::choose(&l.steps[0].shape, true).unwrap();
+        let plans = npuc::network::plans(&l, |i, _| Ok((i == 0).then_some(first))).unwrap();
+        let c = compile_with(&l, &plans).unwrap();
+        // Depthwise constants start after layer 0 (aligned to 256 bytes); bias is first.
+        let blocks = check(&c).unwrap();
+        let dw_bias = blocks.iter().filter(|t| t.layer == 1 && t.buffer == Buffer::Constants).min_by_key(|t| t.from).unwrap();
+        let at = dw_bias.from as usize;
+        assert_eq!(c.constants[at..at + 4], (-13i32 * 257 * factor).to_le_bytes());
+    }
+    // Overflow past 28 bits for 16 bit depthwise e = 1 is refused.
+    let conv = Op::Conv { channels: 8, weights: weights(9 * 3 * 8, 8, 1), out: UNIT };
+    let mut dw = weights(9 * 8, 8, 1);
+    dw.bias = Bias::Raw(vec![1_000_000; 8]);
+    let layers = vec![
+        layer(conv, (3, 3), (2, 2), Padding::Same),
+        layer(Op::Depthwise { weights: dw, out: UNIT }, (3, 3), (2, 2), Padding::Same),
+    ];
+    let g = Graph::chain((32, 32, 3), UNIT, layers);
+    let l = lower(&g).unwrap();
+    let first = npuc::few::choose(&l.steps[0].shape, true).unwrap();
+    let plans = npuc::network::plans(&l, |i, _| Ok((i == 0).then_some(first))).unwrap();
+    let err = compile_with(&l, &plans).unwrap_err().0;
+    assert!(err.contains("28 bits"), "{err}");
 }
 
 #[test]
@@ -484,4 +520,40 @@ fn bounds() {
         bad.file[entry + 4..][..4].copy_from_slice(&(r.value + 32).to_le_bytes());
         assert!(check(&bad).is_err());
     }
+}
+
+/// Global average pooling with `no_again` (deep-074) and 9x9 padded average pooling (table-112..114).
+#[test]
+fn average_no_again_and_large_table() {
+    let text = "input name=t0 size=7,7,512 range=0,1\navgpool name=t1 from=t0 kernel=7,7 stride=1,1 padding=valid\n";
+    let parsed = parse(text, Path::new(".")).unwrap();
+    let (l, own) = parsed.steps().unwrap();
+    assert!(!own[0].no_again);
+    let all = npuc::plan::all(&l.steps[0].shape, true);
+    let alt = *all.iter().find(|p| p.no_again && p.nin == own[0].nin && p.nout == own[0].nout).unwrap();
+    let c_own = compile_with(&l, &own).unwrap();
+    let c_alt = compile_with(&l, &[alt]).unwrap();
+    check(&c_own).unwrap();
+    check(&c_alt).unwrap();
+    assert_ne!(c_own.file, c_alt.file);
+    // Plan text round-trip with the 12th field for no_again.
+    let plan_str = npuc::text::plan_texts(&l, &[alt])[0].clone();
+    assert!(plan_str.ends_with(",1,1"), "{plan_str}");
+    let with_plan = format!(
+        "input name=t0 size=7,7,512 range=0,1\navgpool name=t1 from=t0 kernel=7,7 stride=1,1 padding=valid plan={plan_str}\n"
+    );
+    let reparsed = parse(&with_plan, Path::new(".")).unwrap();
+    assert_eq!(reparsed.compile().unwrap().file, c_alt.file);
+    // no_again is refused on non-Average layers.
+    let bad = format!(
+        "input name=t0 size=7,7,32 range=0,1\nmaxpool name=t1 from=t0 kernel=7,7 stride=1,1 padding=valid plan={plan_str}\n"
+    );
+    assert!(parse(&bad, Path::new(".")).unwrap().compile().is_err());
+
+    // 9x9 padded average pooling (LCM = 6,350,400 < 2^27) compiles and passes bounds check;
+    // 15x15 padded average pooling (LCM >= 2^27) stays refused.
+    let avg9 = Graph::chain((32, 32, 32), UNIT, vec![layer(Op::AvgPool, (9, 9), (1, 1), Padding::Same)]);
+    check(&compile(&avg9).unwrap()).unwrap();
+    let avg15 = Graph::chain((32, 32, 32), UNIT, vec![layer(Op::AvgPool, (15, 15), (1, 1), Padding::Same)]);
+    assert!(compile(&avg15).unwrap_err().0.contains("too many different sizes"));
 }

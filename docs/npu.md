@@ -336,7 +336,7 @@ The first run gave 3,961 wrong bytes and no error. How the cause was found:
 
 **Cause: a depthwise convolution that computes one column at once (always with stride 2) needs its bias times 32.** Its sums have 5 more bits, which the shift by e1 + 5 takes away. The format page did not say so, and could not: none of the 326 depthwise layers with a bias in the samples has one that is not 0 after the conversion to steps. For the same reason the earlier runs, all of samples, say nothing about biases of depthwise layers. Of 773 convolutions 4 have one; MobileNet now confirms the rule for those with its real biases.
 
-So a file that is equal to a sample proves only what the values of the sample use. Not tried: a bias with one column of 16 bit values at once (`npuc` refuses it), and biases in schedule B and D on the NPU.
+So a file that is equal to a sample proves only what the values of the sample use. A bias with one column of 16 bit values at once (`e = 1`, `SHIFT(e1 + 4)`) was tested on the NPU on 2026-12-25 (stride 2 and odd width, raw and real biases, 9,640 output bytes total, every byte equal to the software reference, no kernel errors): it needs its bias times 16. Still not tried: biases in schedule B and D on the NPU.
 
 ## One interface for Linux and Android
 

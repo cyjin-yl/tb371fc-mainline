@@ -73,7 +73,9 @@ fn sizes(s: &Shape, p: &LayerPlan) -> Result<Sizes> {
     if s.kind != Kind::Conv || s.d > 15 {
         fail!("the form for few channels is for a convolution with 1 to 15 input channels");
     }
-    if (p.schedule, p.g, p.nt, p.q, p.r, p.nw, p.round) != (Schedule::Few, 1, 1, 1, 1, 1, false) {
+    if (p.schedule, p.g, p.nt, p.q, p.r, p.nw, p.round, p.no_again)
+        != (Schedule::Few, 1, 1, 1, 1, 1, false, false)
+    {
         fail!("the form for few channels has no such choice");
     }
     // "Some up to 500": those are of this form.
