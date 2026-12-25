@@ -757,7 +757,10 @@ pub fn compile_order(
                 let (what, start, size) = match b.role {
                     // An add reads whole parts; there is room for them after the tensor.
                     Role::Input => match uses[i].0 {
-                        Some(n) if s.shape.kind == Kind::Add => (Use::Read, value, between[n].room as u32),
+                        Some(n) if s.shape.kind == Kind::Add => {
+                            let room = s.from.iter().filter_map(|&t| number[t]).map(|k| between[k].room as u32).min().unwrap_or(between[n].room as u32);
+                            (Use::Read, value, room)
+                        }
                         Some(n) => (Use::Read, value, between[n].written as u32),
                         None => {
                             let (h, w, d) = l.tensors[s.from[0]].size;

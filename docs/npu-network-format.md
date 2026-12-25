@@ -682,7 +682,7 @@ QUANT for max pooling
 d 0 0                       40000000
 ```
 
-Limits: Y*W = 1024, ow*yt = 512 (both occur). Largest values seen, not limits: W = 226, nx = 193, K = 225, D = 32. The rings hold whole images in y, so pooling and depthwise
+Limits: Y*W = 1024, ow*yt = 512 (both occur). Largest values seen, not limits: W = 226, nx = 193, K = 225, D = 32 (and D = 64 for 1x1 `Copy`, i.e. 2,048 channels, verified bit-exact on NPU230 hardware on 2026-12-26). The rings hold whole images in y, so pooling and depthwise
 need parts in x only if a few rows of the full width do not fit.
 
 ## Copy
@@ -805,7 +805,7 @@ The operation does not know rows or columns: a tensor is a list of N = h*D*w slo
 * Both tensors are in one buffer. The second starts `gap` slots after the first; gap >= a*m (free). Either of the two can be the first:
   A below is the one that is first in memory.
 * e = slots at once: 2, 4, 8 or 16. With e = 2 always correct (159 samples), 4 (6), 8 (10), 16 (29).
-* X = a/e. nin = 1 to 8, nin*a <= 512. nout = 1 to 8, nout*a <= 1008. t = nout*a/4.
+* X = a/e. nin = 1 to 8, nin*a <= 512. nout = 1 to 8, nout*a <= 1008. t = nout*a/4, which **must be an exact integer** (`nout*a` divisible by 4; verified on NPU230 hardware on 2026-12-26 where `a = 254, nout = 3` truncates `t` to 190 and corrupts output from slot 760 onward).
 * **Weights** wA and wB: two positive 16 bit numbers with wA : wB = sA : sB (the scales). Any good pair should do. The stock compiler takes
   this one in 39 of 40 fresh samples (213 of 222 in total; the others are exact ties, where it takes the same fraction with a slightly smaller factor, for example 4092 : 9207 and not 4488 : 10098):
   both 1 if the scales are equal. Else r = f32(small scale / big scale). top = 65535; while top*(1+r) >= 16384: top = top*7/8 rounded down. For each big weight M from 1
@@ -1078,4 +1078,4 @@ Send only checked files to the NPU: a wrong address in a block can write to a wr
   and the stock compiler writes the factor m = 0, which looks like an overflow of its own. With up to 6.35 million (9x9) all samples match.
 * Add of tensors with different ranges of channels or sizes (broadcast), and an add without a range of the result.
 * Average pooling with padding that reads the 16 bit values of "Few channels" directly (3 samples of the long networks). Write layer P first; that is always correct.
-* Mirrored padding, dilation, groups, depth multiplier, batches, 16 bit network inputs and outputs, compressed weights.
+* Mirrored padding, native dilation/groups/depth-multiplier/per-channel-scale instructions (all lowered in software by `npuc` onto documented primitives, see `npu/compiler/README.md`), batches, 16 bit network inputs and outputs, compressed weights.

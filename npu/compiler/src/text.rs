@@ -52,27 +52,38 @@ impl Parsed {
         let mut parts: Vec<Part> = Vec::new();
         let mut first = 0;
         while first < count {
-            let mut best = None;
-            for &end in ends.iter().filter(|&&e| e > first) {
+            let cands: Vec<usize> = ends.iter().copied().filter(|&e| e > first).collect();
+            let make_part = |end: usize| {
                 let input = sizes[(self.graph.inputs.len() + first).saturating_sub(1)];
-                let parsed = Parsed {
+                Parsed {
                     graph: self.graph.part(first, end, input),
                     choices: self.choices[first..end].to_vec(),
                     places: None,
                     softmax: None,
-                };
-                match parsed.compile() {
-                    Ok(_) => best = Some((end, parsed)),
-                    Err(e) if best.is_none() => {
-                        if ends.len() == 1 {
-                            return Err(whole);
-                        }
-                        fail!("layers {first} to {}, which cannot be cut: {e}", end - 1);
-                    }
-                    Err(_) => break,
+                }
+            };
+            // Check shortest cut first; if even that fails, report the error cleanly.
+            let first_p = make_part(cands[0]);
+            if let Err(e) = first_p.compile() {
+                if ends.len() == 1 {
+                    return Err(whole);
+                }
+                fail!("layers {first} to {}, which cannot be cut: {e}", cands[0] - 1);
+            }
+            // Binary search for the longest prefix that compiles into one NPU file.
+            let (mut lo, mut hi) = (0usize, cands.len() - 1);
+            let mut best = (cands[0], first_p);
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                let p = make_part(cands[mid]);
+                if p.compile().is_ok() {
+                    lo = mid;
+                    best = (cands[mid], p);
+                } else {
+                    hi = mid - 1;
                 }
             }
-            let Some((end, parsed)) = best else { return Err(whole) };
+            let (end, parsed) = best;
             parts.push(Part { first, parsed });
             first = end;
         }
@@ -277,9 +288,17 @@ fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Lay
         "copy" => Op::Copy { out: None },
         "add" => Op::Add { out: f.range("out_range")? },
         "concat" => Op::Concat,
+        "select" => {
+            let text = f.take("channels")?;
+            let channels: Vec<u32> = text.split(',').filter_map(|x| x.parse().ok()).collect();
+            if channels.is_empty() || channels.len() != text.split(',').count() {
+                fail!("channels={text}: expected a non-empty list of channel indices");
+            }
+            Op::Select { channels }
+        }
         _ => fail!("unknown operation {kind}"),
     };
-    if matches!(op, Op::Copy { .. } | Op::Add { .. } | Op::Concat) {
+    if matches!(op, Op::Copy { .. } | Op::Add { .. } | Op::Concat | Op::Select { .. }) {
         return Ok(Layer { from, ..Layer::new(op, (1, 1), (1, 1), Padding::Valid) });
     }
     let (k, s) = (f.list("kernel", 2)?, f.list("stride", 2)?);

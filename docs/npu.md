@@ -348,6 +348,14 @@ On 2026-12-25, biases in schedules B and D (163,840 output bytes each, non-zero 
 
 Schedule B and D biases require no extra scaling factor (plain `rnd(b / (si * sw))`, same as schedules A and C).
 
+On 2026-12-26, Wave 2 extended `npuc` with per-channel weight quantisation lowering (1–4 scale buckets per layer), channel `select` (fused with `concat`), dilated/grouped convolutions, `depth_multiplier > 1`, `SUB` / `SPLIT` / `SLICE` / `STRIDED_SLICE`, and NPU piecewise-linear activations (`LEAKY_RELU`, `PRELU`, `LOGISTIC`, `TANH`, `HARD_SWISH`), plus 64-depth-group (2,048-channel) `1x1` `copy`. Hardware testing on `tf2_mobilenet_v2_1.0_224_ptq` uncovered an undocumented `Add` ring constraint: `t = nout * a / 4` must be an exact integer (`nout * a` divisible by 4); `56x56x5` had chosen `a = 254, nout = 3` (`762 / 4 = 190` truncated), corrupting output from slot 760 onward. Enforcing `(nout * a) % 4 == 0` in `plan.rs` restored bit-exact output across the whole model. All 10 targeted Wave-2 feature tests (`w2_select_fusion`, `w2_copy_2048`, `w2_pc_exact`, `w2_pc_multi`, `w2_ops_exact`, `w2_leaky`, `w2_prelu`, `w2_sigmoid`, `w2_tanh`, `w2_hswish`; 0.24–0.76 ms each) and three modern TF2 per-channel INT8 PTQ 224x224 ImageNet models ran bit-exact on `/dev/accel/accel0` (level 4, `debug_map_at=0`, SELinux Enforcing, 0 kernel errors, 0 SMMU faults, 0 SELinux denials):
+
+| Per-channel PTQ network (224x224) | Files / layers / blocks | NPU vs software (cat, grad, noise) | Mean latency (20 runs) | Top-1 on cat photo |
+|---|---|---|---|---|
+| TF2 MobileNet v1 1.0 PTQ (`e4b7ecf7`) | **2 files** (`69+53`) / 122 layers / 485 blocks | **0 of 1,001** bytes differ (3/3 inputs) | **10.83–11.41 ms** | Egyptian cat (class 286) |
+| TF2 MobileNetV2 1.0 PTQ (`5d313724`) | **4 files** (`59+70+65+16`) / 210 layers / 833 blocks | **0 of 1,001** bytes differ (3/3 inputs) | **15.19–16.20 ms** | Egyptian cat (class 286) |
+| TFHub TF2 ResNet-50 PTQ (`26e94334`) | **4 files** (`62+66+64+25`) / 217 layers / 857 blocks | **0 of 4,004** bytes (`1,001 f32`) differ (3/3 inputs) | **33.27–34.01 ms** | Egyptian cat (0-idx class 285, p=0.549) |
+
 ## One interface for Linux and Android
 
 Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody who ports Android to this kernel can use the same driver.

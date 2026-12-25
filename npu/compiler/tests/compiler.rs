@@ -450,8 +450,18 @@ fn tflite() {
         files.push(parsed.compile().unwrap().file);
     }
     assert_eq!(files[0], files[1]);
-    let e = import(&model(true, &[1.0, 2.0])).err().unwrap().0;
-    assert!(e.contains("different scales"), "{e}");
+    // Per-channel weights [1.0, 2.0] now import cleanly and compute exact per-channel results.
+    let pc_dir = dir.join("pc_ok");
+    std::fs::create_dir_all(&pc_dir).unwrap();
+    let m_pc = import(&model(true, &[1.0, 2.0])).unwrap();
+    m_pc.write(&pc_dir).unwrap();
+    let parsed_pc = parse(&m_pc.text, &pc_dir).unwrap();
+    let compiled_pc = parsed_pc.compile().unwrap();
+    check(&compiled_pc).unwrap();
+    let out_pc = run(&parsed_pc.graph, &[vec![10, 20, 0, 3]], Rounding::default()).unwrap();
+    // ch0 (scale 1.0): 1*10 + 2*20 + 5 = 55; 1*0 + 2*3 + 5 = 11
+    // ch1 (scale 2.0): (3*10 - 7)*2 = 46; (3*0 - 7)*2 = -14 -> relu 0
+    assert_eq!(out_pc, [55, 46, 11, 0].map(|x| (f64::from(x) * 255.0 / 245.0).round() as u8));
 
     let good = model(false, &[1.0]);
     for n in 0..good.len() {
@@ -752,4 +762,540 @@ fn tflite_extended_ops() {
     assert_eq!(out.len(), 2);
     assert!(out[0].abs_diff(213) <= 2, "out={out:?}");
     assert_eq!(out[1], 255, "out={out:?}");
+}
+
+/// Standalone `Op::Select` and `Concat + Select` fusion into a single gather 1x1 Conv.
+#[test]
+fn select_and_concat_select_fusion() {
+    let conv = |in_c: u32, out_c: u32, v: u8| Op::Conv {
+        channels: out_c,
+        weights: weights(in_c * out_c, out_c, v),
+        out: UNIT,
+    };
+    let at = |op, from: &[usize]| Layer {
+        from: from.to_vec(),
+        ..layer(op, (1, 1), (1, 1), Padding::Valid)
+    };
+    // Two branches (3ch + 5ch = 8ch) -> Concat -> Select (reorder & slice to 4ch).
+    let g = Graph {
+        inputs: vec![Input { size: (4, 4, 4), range: UNIT }],
+        layers: vec![
+            at(conv(4, 3, 1), &[0]),
+            at(conv(4, 5, 2), &[0]),
+            at(Op::Concat, &[1, 2]),
+            at(Op::Select { channels: vec![7, 0, 4, 2] }, &[3]),
+        ],
+    };
+    let l = npuc::lower(&g).unwrap();
+    // Concat + Select must fuse into ONE gather step (total 3 steps: conv0, conv1, fused gather).
+    assert_eq!(l.steps.len(), 3, "expected Concat+Select fusion to 3 steps, got {}", l.steps.len());
+    let c = compile(&g).unwrap();
+    check(&c).unwrap();
+    assert_eq!(c.output, (4, 4, 4));
+    let input = vec![10u8; 4 * 4 * 4]; // sum across 4 inputs = 40 -> branch0=40, branch1=80
+    let out = run(&g, &[input], Rounding::default()).unwrap();
+    assert_eq!(&out[..4], &[80, 40, 80, 40]);
+
+    // Standalone Select via text format.
+    let txt = "input name=x size=2,2,4 range=0,255\nselect name=y from=x channels=3,1,0\n";
+    let parsed = parse(txt, Path::new(".")).unwrap();
+    let c2 = parsed.compile().unwrap();
+    check(&c2).unwrap();
+    let inp: Vec<u8> = (0..16).map(|i| i as u8).collect();
+    let out2 = run(&parsed.graph, &[inp], Rounding::default()).unwrap();
+    assert_eq!(out2, vec![3, 1, 0, 7, 5, 4, 11, 9, 8, 15, 13, 12]);
+}
+
+/// Per-channel quantization for CONV_2D, DEPTHWISE_CONV_2D (both zero-inclusive and zero-exclusive
+/// output ranges), FULLY_CONNECTED, dead zero-scale channels, multi-bucket (>4 scales),
+/// asymmetric i8 PAD fusion, and trailing QUANTIZE after SOFTMAX.
+#[test]
+fn per_channel_conv_depthwise_fc_edge_cases() {
+    use Value::{Byte, Int, List, Table, Tables};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pc_edge");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let pc_quant = |scales: &[f32], zeros: &[i64], dim: i32| {
+        let s = scales.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let z = zeros.iter().flat_map(|x| x.to_le_bytes()).collect();
+        vec![(2, List(4, s)), (3, List(8, z)), (6, Int(dim))]
+    };
+    let q1 = |scale: f32, zero: i64| pc_quant(&[scale], &[zero], 0);
+
+    // 1) Exact 4-channel CONV_2D with 3 distinct scales + 1 dead zero-scale channel + negative/zero/pos bias
+    //    + asymmetric i8 PAD (zp=-10 -> u8 118) -> VALID 3x3 CONV_2D -> per-channel DEPTHWISE (dim=3)
+    //    -> per-channel FC (dim=0) -> SOFTMAX -> trailing QUANTIZE (int8 -> uint8).
+    let q_in_u8 = q1(1.0, 118); // u8 range -118..137 (real 0 at 118)
+    let q_in_i8 = q1(1.0, -10); // i8 equivalent (-10 + 128 = 118)
+    let q_conv_w = pc_quant(&[0.5, 1.0, 2.0, 0.0], &[0, 0, 0, 0], 0);
+    let q_mid = q1(1.0, 0); // i8 zero=0 -> u8 128, range -128..127
+    let q_dw_w = pc_quant(&[0.5, 1.5, 0.25, 1.0], &[0, 0, 0, 0], 3);
+    let q_fc_w = pc_quant(&[0.5, 2.0], &[0, 0], 0);
+    let q_sm_i8 = q1(1.0 / 256.0, -128);
+    let q_sm_u8 = q1(1.0 / 256.0, 0);
+
+    let pads_data: Vec<u8> = [0i32, 0, 1, 1, 1, 1, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    // Conv 3x3, in=1, out=4, center weight [2, 3, 4, 5] (ch3 has scale 0 -> 0 output!)
+    let mut conv_w = vec![0u8; 4 * 3 * 3 * 1];
+    conv_w[0 * 9 + 4] = 2u8;
+    conv_w[1 * 9 + 4] = 3u8;
+    conv_w[2 * 9 + 4] = 4u8;
+    conv_w[3 * 9 + 4] = 5u8;
+    // Biases in raw units of (1.0 * scale[c]): real biases = [10*0.5=5, -4*1=-4, 0, 0]
+    let conv_b: Vec<u8> = [10i32, -4, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    // Depthwise 1x1, 4ch, weights [2, 2, 4, 1], biases [0, 0, 20, 0] (real [0,0,5,0])
+    let dw_w = vec![2u8, 2, 4, 1];
+    let dw_b: Vec<u8> = [0i32, 0, 20, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    // FC: 2x2x4=16 inputs -> 2 outputs; out0 reads pixel0 ch0..3 with w=1; out1 reads pixel0 ch0..3 with w=1
+    let mut fc_w = vec![0u8; 2 * 16];
+    fc_w[0..4].copy_from_slice(&[1, 1, 1, 1]);
+    fc_w[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    let fc_b: Vec<u8> = [0i32, -10].iter().flat_map(|x| x.to_le_bytes()).collect();
+
+    let conv_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Byte(0))];
+    let dw_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Int(1)), (4, Byte(0))];
+    let sm_opts = [(0, Int(0x3f80_0000))];
+
+    let mut b = vec![0; 8];
+    let root = table(
+        &mut b,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![
+                &[(0, Byte(114)), (3, Int(114))], // 0: QUANTIZE
+                &[(0, Byte(34)), (3, Int(34))],   // 1: PAD
+                &[(0, Byte(3)), (3, Int(3))],     // 2: CONV_2D
+                &[(0, Byte(4)), (3, Int(4))],     // 3: DEPTHWISE_CONV_2D
+                &[(0, Byte(22)), (3, Int(22))],   // 4: RESHAPE
+                &[(0, Byte(9)), (3, Int(9))],     // 5: FULLY_CONNECTED
+                &[(0, Byte(25)), (3, Int(25))],   // 6: SOFTMAX
+            ])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&[1, 2, 2, 1])), (1, Byte(3)), (4, Table(&q_in_u8))],              // 0: in u8
+                    &[(0, ints(&[1, 2, 2, 1])), (1, Byte(9)), (4, Table(&q_in_i8))],              // 1: in i8
+                    &[(0, ints(&[4, 2])), (1, Byte(2)), (2, Int(1))],                             // 2: pads
+                    &[(0, ints(&[1, 4, 4, 1])), (1, Byte(9)), (4, Table(&q_in_i8))],              // 3: padded
+                    &[(0, ints(&[4, 3, 3, 1])), (1, Byte(9)), (2, Int(2)), (4, Table(&q_conv_w))],// 4: conv_w
+                    &[(0, ints(&[4])), (1, Byte(2)), (2, Int(3))],                                // 5: conv_b
+                    &[(0, ints(&[1, 2, 2, 4])), (1, Byte(9)), (4, Table(&q_mid))],                // 6: conv_out
+                    &[(0, ints(&[1, 1, 1, 4])), (1, Byte(9)), (2, Int(4)), (4, Table(&q_dw_w))],  // 7: dw_w
+                    &[(0, ints(&[4])), (1, Byte(2)), (2, Int(5))],                                // 8: dw_b
+                    &[(0, ints(&[1, 2, 2, 4])), (1, Byte(9)), (4, Table(&q_mid))],                // 9: dw_out
+                    &[(0, ints(&[1, 16])), (1, Byte(9)), (4, Table(&q_mid))],                     // 10: flat
+                    &[(0, ints(&[2, 16])), (1, Byte(9)), (2, Int(6)), (4, Table(&q_fc_w))],       // 11: fc_w
+                    &[(0, ints(&[2])), (1, Byte(2)), (2, Int(7))],                                // 12: fc_b
+                    &[(0, ints(&[1, 2])), (1, Byte(9)), (4, Table(&q_mid))],                      // 13: fc_out
+                    &[(0, ints(&[1, 2])), (1, Byte(9)), (4, Table(&q_sm_i8))],                    // 14: sm_i8
+                    &[(0, ints(&[1, 2])), (1, Byte(3)), (4, Table(&q_sm_u8))],                    // 15: sm_u8
+                ])),
+                (1, ints(&[0])),
+                (2, ints(&[15])),
+                (3, Tables(vec![
+                    &[(0, Int(0)), (1, ints(&[0])), (2, ints(&[1]))],
+                    &[(0, Int(1)), (1, ints(&[1, 2])), (2, ints(&[3]))],
+                    &[(0, Int(2)), (1, ints(&[3, 4, 5])), (2, ints(&[6])), (4, Table(&conv_opts))],
+                    &[(0, Int(3)), (1, ints(&[6, 7, 8])), (2, ints(&[9])), (4, Table(&dw_opts))],
+                    &[(0, Int(4)), (1, ints(&[9])), (2, ints(&[10]))],
+                    &[(0, Int(5)), (1, ints(&[10, 11, 12])), (2, ints(&[13]))],
+                    &[(0, Int(6)), (1, ints(&[13])), (2, ints(&[14])), (4, Table(&sm_opts))],
+                    &[(0, Int(0)), (1, ints(&[14])), (2, ints(&[15]))],
+                ])),
+            ]])),
+            (4, Tables(vec![
+                &[],
+                &[(0, List(1, pads_data))],
+                &[(0, List(1, conv_w))],
+                &[(0, List(1, conv_b))],
+                &[(0, List(1, dw_w))],
+                &[(0, List(1, dw_b))],
+                &[(0, List(1, fc_w))],
+                &[(0, List(1, fc_b))],
+            ])),
+        ],
+    );
+    point(&mut b, 0, root);
+    b[4..8].copy_from_slice(b"TFL3");
+
+    let m = import(&b).unwrap();
+    m.write(&dir).unwrap();
+    let parsed = parse(&m.text, &dir).unwrap();
+    assert_eq!(parsed.softmax, Some(1.0));
+    let compiled = parsed.compile().unwrap();
+    check(&compiled).unwrap();
+    // Input pixel = 122 (real = 122 - 118 = +4.0):
+    //   conv: ch0 = 4*2*0.5 + 5 = 9.0, ch1 = 4*3*1.0 - 4 = 8.0, ch2 = 4*4*2.0 = 32.0, ch3 = 0.0
+    //   dw:   ch0 = 9*2*0.5 = 9.0, ch1 = 8*2*1.5 = 24.0, ch2 = 32*4*0.25 + 5 = 37.0, ch3 = 0.0
+    //   sum of dw ch0..3 = 9 + 24 + 37 + 0 = 70.0
+    //   fc:   out0 = 70 * 0.5 = 35.0 (-> u8 128 + 35 = 163)
+    //         out1 = 70 * 2.0 - 20.0 = 120.0 (-> u8 128 + 120 = 248)
+    let out = run(&parsed.graph, &[vec![122u8; 4]], Rounding::default()).unwrap();
+    assert_eq!(out, vec![163, 248]);
+
+    // 2) Multi-bucket (>4 distinct scales, 100x range) CONV_2D + zero-exclusive DEPTHWISE_CONV_2D fallback.
+    let dir2 = dir.join("multi");
+    std::fs::create_dir_all(&dir2).unwrap();
+    let scales8 = [0.005f32, 0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.50];
+    let q_w8 = pc_quant(&scales8, &[0; 8], 0);
+    let q_dw8 = pc_quant(&scales8, &[0; 8], 3);
+    let q_x = q1(1.0, 0);
+    let q_y = q1(1.0, 0); // u8 0..255
+    let q_dw_no0 = q1(1.0, 0);
+    // 8ch 1x1 conv with weight w[c] = round(10.0 / scales8[c]) clamped <= 100 so real weight = scales8[c] * w[c]
+    let w8: Vec<u8> = scales8.iter().map(|&s| ((10.0 / s).round().min(100.0) as i8) as u8).collect();
+    let dw8: Vec<u8> = scales8.iter().map(|&s| ((2.0 / s).round().min(100.0) as i8) as u8).collect();
+    let mut b2 = vec![0; 8];
+    let root2 = table(
+        &mut b2,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![&[(0, Byte(3)), (3, Int(3))], &[(0, Byte(4)), (3, Int(4))]])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&[1, 2, 2, 1])), (1, Byte(3)), (4, Table(&q_x))],
+                    &[(0, ints(&[8, 1, 1, 1])), (1, Byte(9)), (2, Int(1)), (4, Table(&q_w8))],
+                    &[(0, ints(&[1, 2, 2, 8])), (1, Byte(3)), (4, Table(&q_y))],
+                    &[(0, ints(&[1, 1, 1, 8])), (1, Byte(9)), (2, Int(2)), (4, Table(&q_dw8))],
+                    &[(0, ints(&[1, 2, 2, 8])), (1, Byte(3)), (4, Table(&q_dw_no0))],
+                ])),
+                (1, ints(&[0])),
+                (2, ints(&[4])),
+                (3, Tables(vec![
+                    &[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(&conv_opts))],
+                    &[(0, Int(1)), (1, ints(&[2, 3])), (2, ints(&[4])), (4, Table(&dw_opts))],
+                ])),
+            ]])),
+            (4, Tables(vec![&[], &[(0, List(1, w8))], &[(0, List(1, dw8))]])),
+        ],
+    );
+    point(&mut b2, 0, root2);
+    b2[4..8].copy_from_slice(b"TFL3");
+    let m2 = import(&b2).unwrap();
+    m2.write(&dir2).unwrap();
+    let p2 = parse(&m2.text, &dir2).unwrap();
+    let c2 = p2.compile().unwrap();
+    check(&c2).unwrap();
+    // Input = 2 -> conv real = 2 * min(10, 100*s), dw real = conv * min(2, 100*s)
+    let out2 = run(&p2.graph, &[vec![2u8; 4]], Rounding::default()).unwrap();
+    for (c, &s) in scales8.iter().enumerate() {
+        let wc = (10.0 / s).round().min(100.0) * s;
+        let dc = (2.0 / s).round().min(100.0) * s;
+        let expected = (2.0 * wc * dc).round().clamp(0.0, 255.0) as u8;
+        assert!(out2[c].abs_diff(expected) <= 2, "ch {c}: got {}, expected {expected}", out2[c]);
+    }
+}
+
+/// Wave 2 exact ops: dynamic SUB, constant SUB(x,c)/SUB(c,x), dilated CONV/DEPTHWISE,
+/// grouped CONV, depth_multiplier>1 DEPTHWISE, SPLIT, SLICE, and STRIDED_SLICE.
+#[test]
+fn tflite_wave2_ops_exact() {
+    use Value::{Byte, Int, List, Table, Tables};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave2_exact");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let quant = |scale: f32, zero: i64| {
+        [(2, List(4, scale.to_le_bytes().to_vec())), (3, List(8, zero.to_le_bytes().to_vec()))]
+    };
+    let q_u8 = quant(1.0, 0);
+    let q_signed = quant(1.0, 100); // range -100..155
+    let q_c = quant(1.0, 0);
+
+    // Graph:
+    //   in [1,6,6,4] (u8, 0..255)
+    //   -> SPLIT axis=3 into 2x [1,6,6,2]: a, b
+    //   -> SUB dynamic (a - b) -> [1,6,6,2] (range -100..155)
+    //   -> SUB const (x - [1,1,2] = [2, 3]) -> [1,6,6,2] (range -100..155)
+    //   -> SUB const ([10, 20] - x) -> [1,6,6,2] (range -100..155)
+    //   -> Dilated DEPTHWISE 2x2 dilation=(2,2) VALID -> [1,4,4,2] (depth_multiplier=2 -> [1,4,4,4]!)
+    //   -> Grouped CONV 1x1 groups=2 -> [1,4,4,4]
+    //   -> STRIDED_SLICE spatial stride 2,2 + channel 0..2 -> [1,2,2,2]
+    let axis3: Vec<u8> = 3i32.to_le_bytes().to_vec();
+    let sub_c1 = vec![2u8, 3u8];
+    let sub_c2 = vec![10u8, 20u8];
+    // Depthwise 2x2, depth_mult=2 (in=2, out=4), weights [1,2,2,4]: all 1 for (0,0) and (1,1), 0 elsewhere
+    let mut dw_w = vec![0u8; 4 * 4];
+    for c in 0..4 {
+        dw_w[0 * 4 + c] = 1; // (0,0)
+        dw_w[3 * 4 + c] = 1; // (1,1) -> at dilation (2,2), samples (y,x) and (y+2,x+2)
+    }
+    // Grouped Conv 1x1, in=4 (in_g=2), out=4 (o_g=2), groups=2: identity inside each group
+    let grp_w: Vec<u8> = vec![
+        1, 0, // out0 = in0
+        0, 1, // out1 = in1
+        1, 0, // out2 = in2
+        0, 1, // out3 = in3
+    ];
+    let ss_begin: Vec<u8> = [0i32, 0, 0, 0].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let ss_end: Vec<u8> = [1i32, 4, 4, 2].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let ss_strides: Vec<u8> = [1i32, 2, 2, 1].iter().flat_map(|x| x.to_le_bytes()).collect();
+
+    let dw_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Int(2)), (4, Byte(0)), (5, Int(2)), (6, Int(2))];
+    let conv_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Byte(0))];
+
+    let mut b = vec![0; 8];
+    let root = table(
+        &mut b,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![
+                &[(0, Byte(49)), (3, Int(49))], // 0: SPLIT
+                &[(0, Byte(41)), (3, Int(41))], // 1: SUB
+                &[(0, Byte(4)), (3, Int(4))],   // 2: DEPTHWISE_CONV_2D
+                &[(0, Byte(3)), (3, Int(3))],   // 3: CONV_2D
+                &[(0, Byte(45)), (3, Int(45))], // 4: STRIDED_SLICE
+            ])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&[1, 6, 6, 4])), (1, Byte(3)), (4, Table(&q_u8))],              // 0: in
+                    &[(0, ints(&[])), (1, Byte(2)), (2, Int(1))],                              // 1: axis=3
+                    &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_u8))],              // 2: split0
+                    &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_u8))],              // 3: split1
+                    &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_signed))],          // 4: dyn_sub
+                    &[(0, ints(&[1, 1, 2])), (1, Byte(3)), (2, Int(2)), (4, Table(&q_c))],     // 5: sub_c1
+                    &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_signed))],          // 6: x - c1
+                    &[(0, ints(&[2])), (1, Byte(3)), (2, Int(3)), (4, Table(&q_c))],           // 7: sub_c2
+                    &[(0, ints(&[1, 6, 6, 2])), (1, Byte(3)), (4, Table(&q_signed))],          // 8: c2 - x
+                    &[(0, ints(&[1, 2, 2, 4])), (1, Byte(3)), (2, Int(4)), (4, Table(&q_u8))], // 9: dw_w
+                    &[(0, ints(&[1, 4, 4, 4])), (1, Byte(3)), (4, Table(&q_signed))],          // 10: dw_out
+                    &[(0, ints(&[4, 1, 1, 2])), (1, Byte(3)), (2, Int(5)), (4, Table(&q_u8))], // 11: grp_w
+                    &[(0, ints(&[1, 4, 4, 4])), (1, Byte(3)), (4, Table(&q_signed))],          // 12: grp_out
+                    &[(0, ints(&[4])), (1, Byte(2)), (2, Int(6))],                             // 13: ss_begin
+                    &[(0, ints(&[4])), (1, Byte(2)), (2, Int(7))],                             // 14: ss_end
+                    &[(0, ints(&[4])), (1, Byte(2)), (2, Int(8))],                             // 15: ss_strides
+                    &[(0, ints(&[1, 2, 2, 2])), (1, Byte(3)), (4, Table(&q_signed))],          // 16: out
+                ])),
+                (1, ints(&[0])),
+                (2, ints(&[16])),
+                (3, Tables(vec![
+                    &[(0, Int(0)), (1, ints(&[1, 0])), (2, ints(&[2, 3]))],
+                    &[(0, Int(1)), (1, ints(&[2, 3])), (2, ints(&[4]))],
+                    &[(0, Int(1)), (1, ints(&[4, 5])), (2, ints(&[6]))],
+                    &[(0, Int(1)), (1, ints(&[7, 6])), (2, ints(&[8]))],
+                    &[(0, Int(2)), (1, ints(&[8, 9])), (2, ints(&[10])), (4, Table(&dw_opts))],
+                    &[(0, Int(3)), (1, ints(&[10, 11])), (2, ints(&[12])), (4, Table(&conv_opts))],
+                    &[(0, Int(4)), (1, ints(&[12, 13, 14, 15])), (2, ints(&[16]))],
+                ])),
+            ]])),
+            (4, Tables(vec![
+                &[],
+                &[(0, List(1, axis3))],
+                &[(0, List(1, sub_c1))],
+                &[(0, List(1, sub_c2))],
+                &[(0, List(1, dw_w))],
+                &[(0, List(1, grp_w))],
+                &[(0, List(1, ss_begin))],
+                &[(0, List(1, ss_end))],
+                &[(0, List(1, ss_strides))],
+            ])),
+        ],
+    );
+    point(&mut b, 0, root);
+    b[4..8].copy_from_slice(b"TFL3");
+
+    let m = import(&b).unwrap();
+    m.write(&dir).unwrap();
+    let parsed = parse(&m.text, &dir).unwrap();
+    let compiled = parsed.compile().unwrap();
+    check(&compiled).unwrap();
+    // Constant pixel [20, 30, 15, 22]:
+    //   split: a=[20,30], b=[15,22]
+    //   a - b = [5, 8]
+    //   - [2, 3] = [3, 5]
+    //   [10, 20] - x = [7, 15]
+    //   dilated dw 2x2 (1+1=2x): in0 -> ch0,ch1 = 14,14; in1 -> ch2,ch3 = 30,30
+    //   grouped conv identity: [14, 14, 30, 30]
+    //   strided slice ch 0..2: [14, 14] -> byte 100 + 14 = 114
+    let input: Vec<u8> = (0..36).flat_map(|_| [20u8, 30, 15, 22]).collect();
+    let out = run(&parsed.graph, &[input], Rounding::default()).unwrap();
+    assert_eq!(out, vec![114u8; 8]);
+}
+
+/// Non-linear activations: LEAKY_RELU, PRELU, LOGISTIC, TANH, HARD_SWISH.
+#[test]
+fn tflite_wave2_activations() {
+    use Value::{Byte, Int, List, Table, Tables};
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("wave2_acts");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let quant = |scale: f32, zero: i64| {
+        [(2, List(4, scale.to_le_bytes().to_vec())), (3, List(8, zero.to_le_bytes().to_vec()))]
+    };
+    let run_act = |name: &str, code: i32, opts: &[(usize, Value)], in_q: (f32, i64), out_q: (f32, i64), extra_c: Option<(Vec<u8>, (f32, i64))>| -> Vec<f64> {
+        let qi = quant(in_q.0, in_q.1);
+        let qo = quant(out_q.0, out_q.1);
+        let qc = extra_c.as_ref().map(|(_, q)| quant(q.0, q.1));
+        let mut b = vec![0; 8];
+        let root = if let Some((ref cdata, _)) = extra_c {
+            let qc_ref = qc.as_ref().unwrap();
+            table(
+                &mut b,
+                &[
+                    (0, Int(3)),
+                    (1, Tables(vec![&[(0, Byte(code as u8)), (3, Int(code))]])),
+                    (2, Tables(vec![&[
+                        (0, Tables(vec![
+                            &[(0, ints(&[1, 1, 17, 2])), (1, Byte(3)), (4, Table(&qi))],
+                            &[(0, ints(&[2])), (1, Byte(3)), (2, Int(1)), (4, Table(qc_ref))],
+                            &[(0, ints(&[1, 1, 17, 2])), (1, Byte(3)), (4, Table(&qo))],
+                        ])),
+                        (1, ints(&[0])),
+                        (2, ints(&[2])),
+                        (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(opts))]])),
+                    ]])),
+                    (4, Tables(vec![&[], &[(0, List(1, cdata.clone()))]])),
+                ],
+            )
+        } else {
+            table(
+                &mut b,
+                &[
+                    (0, Int(3)),
+                    (1, Tables(vec![&[(0, Byte(code as u8)), (3, Int(code))]])),
+                    (2, Tables(vec![&[
+                        (0, Tables(vec![
+                            &[(0, ints(&[1, 1, 17, 2])), (1, Byte(3)), (4, Table(&qi))],
+                            &[(0, ints(&[1, 1, 17, 2])), (1, Byte(3)), (4, Table(&qo))],
+                        ])),
+                        (1, ints(&[0])),
+                        (2, ints(&[1])),
+                        (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0])), (2, ints(&[1])), (4, Table(opts))]])),
+                    ]])),
+                    (4, Tables(vec![&[]])),
+                ],
+            )
+        };
+        point(&mut b, 0, root);
+        b[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&b).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        let compiled = parsed.compile().unwrap();
+        check(&compiled).unwrap();
+        // 17 points linearly spanning [-6.0, +6.0] (steps of 0.75)
+        let mut inp = Vec::with_capacity(34);
+        for i in 0..17 {
+            let x = -6.0 + 0.75 * i as f64;
+            let q = ((x / f64::from(in_q.0)).round() as i64 + in_q.1).clamp(0, 255) as u8;
+            inp.push(q);
+            inp.push(q);
+        }
+        let out = run(&parsed.graph, &[inp], Rounding::default()).unwrap();
+        out.iter().map(|&v| (i64::from(v) - out_q.1) as f64 * f64::from(out_q.0)).collect()
+    };
+
+    let in_q = (12.0 / 255.0, 128);
+    let xs: Vec<f64> = (0..17).map(|i| {
+        let x = -6.0 + 0.75 * i as f64;
+        let q = ((x / f64::from(in_q.0)).round() as i64 + in_q.1).clamp(0, 255);
+        (q - in_q.1) as f64 * f64::from(in_q.0)
+    }).collect();
+
+    // LEAKY_RELU (alpha = 0.2)
+    let lr = run_act("leaky", 98, &[(0, Int(0.2f32.to_bits() as i32))], in_q, (10.0 / 255.0, 64), None);
+    for (i, &x) in xs.iter().enumerate() {
+        let exp = if x >= 0.0 { x } else { 0.2 * x };
+        assert!((lr[2 * i] - exp).abs() <= 0.06, "leaky x={x}: got {}, exp {exp}", lr[2 * i]);
+    }
+
+    // PRELU (alpha = [0.1, 0.25])
+    let pr = run_act("prelu", 54, &[], in_q, (10.0 / 255.0, 64), Some((vec![10, 25], (0.01, 0))));
+    for (i, &x) in xs.iter().enumerate() {
+        let exp0 = if x >= 0.0 { x } else { 0.10 * x };
+        let exp1 = if x >= 0.0 { x } else { 0.25 * x };
+        assert!((pr[2 * i] - exp0).abs() <= 0.08, "prelu0 x={x}: got {}, exp {exp0}", pr[2 * i]);
+        assert!((pr[2 * i + 1] - exp1).abs() <= 0.08, "prelu1 x={x}: got {}, exp {exp1}", pr[2 * i + 1]);
+    }
+
+    // LOGISTIC (Sigmoid)
+    let sg = run_act("sigmoid", 14, &[], in_q, (1.0 / 255.0, 0), None);
+    for (i, &x) in xs.iter().enumerate() {
+        let exp = 1.0 / (1.0 + (-x).exp());
+        assert!((sg[2 * i] - exp).abs() <= 0.02, "sigmoid x={x}: got {}, exp {exp}", sg[2 * i]);
+    }
+
+    // TANH
+    let th = run_act("tanh", 28, &[], in_q, (2.0 / 255.0, 128), None);
+    for (i, &x) in xs.iter().enumerate() {
+        let exp = x.tanh();
+        assert!((th[2 * i] - exp).abs() <= 0.035, "tanh x={x}: got {}, exp {exp}", th[2 * i]);
+    }
+
+    // HARD_SWISH
+    let hs = run_act("hswish", 117, &[], in_q, (7.0 / 255.0, 20), None);
+    for (i, &x) in xs.iter().enumerate() {
+        let exp = if x <= -3.0 { 0.0 } else if x >= 3.0 { x } else { x * (x + 3.0) / 6.0 };
+        let tol = if (-3.0..=3.0).contains(&x) { 0.08 } else { 0.05 };
+        assert!((hs[2 * i] - exp).abs() <= tol, "hswish x={x}: got {}, exp {exp}", hs[2 * i]);
+    }
+}
+
+/// Regression: residual Add where one operand has extra tiled rows and the second sits at the end
+/// of the intermediate buffer, plus 1x1 Copy at 40 (1280ch) and 64 (2048ch) depth groups.
+#[test]
+fn add_mismatched_room_and_copy_64_groups() {
+    for ch in [1280u32, 2048] {
+        let g = Graph::chain(
+            (1, 1, ch),
+            Range { min: 0.0, max: 6.0 },
+            vec![layer(Op::Copy { out: Some(Range { min: 0.0, max: 3.0 }) }, (1, 1), (1, 1), Padding::Valid)],
+        );
+        let c = compile(&g).unwrap();
+        check(&c).unwrap();
+        let inp: Vec<u8> = (0..ch as usize).map(|i| (i % 100) as u8).collect();
+        let out = run(&g, &[inp.clone()], Rounding::default()).unwrap();
+        assert_eq!(out[10], 20);
+    }
+
+    // Two consecutive 28x28x512 residual blocks where Conv tiles extra rows while Add does not.
+    let conv1 = |d: u32, o: u32| Op::Conv {
+        channels: o,
+        weights: weights(d * o, o, 1),
+        out: UNIT,
+    };
+    let at = |op, from: &[usize]| Layer {
+        from: from.to_vec(),
+        ..layer(op, (1, 1), (1, 1), Padding::Valid)
+    };
+    let g = Graph {
+        inputs: vec![Input { size: (28, 28, 512), range: UNIT }],
+        layers: vec![
+            at(conv1(512, 128), &[0]),
+            at(conv1(128, 512), &[1]),
+            at(Op::Add { out: UNIT }, &[2, 0]),
+            at(conv1(512, 128), &[3]),
+            at(conv1(128, 512), &[4]),
+            at(Op::Add { out: UNIT }, &[5, 3]),
+        ],
+    };
+    let c = compile(&g).unwrap();
+    check(&c).unwrap();
+}
+
+/// Regression: Add output ring tag `t = nout * a / 4` must be an exact integer.
+/// On 56x56x5 (15680 slots), `a = 254` with `nout = 3` gives `762 / 4` (truncated to 190) and
+/// corrupts output from slot 760 onward on real NPU230 hardware.
+#[test]
+fn add_nout_times_a_multiple_of_4() {
+    let g = Graph {
+        inputs: vec![
+            Input { size: (56, 56, 144), range: UNIT },
+            Input { size: (56, 56, 144), range: UNIT },
+        ],
+        layers: vec![Layer {
+            from: vec![0, 1],
+            ..layer(Op::Add { out: UNIT }, (1, 1), (1, 1), Padding::Valid)
+        }],
+    };
+    let c = compile(&g).unwrap();
+    check(&c).unwrap();
+    let add_plan = c.plans.iter().find(|p| p.add.is_some()).expect("add plan");
+    let a = add_plan.add.unwrap().a;
+    assert_eq!((add_plan.nout * a) % 4, 0, "nout={} a={}", add_plan.nout, a);
+
+    // Explicitly verify check_add refuses odd nout with a % 4 == 2.
+    let bad_text = "input name=a size=56,56,144 range=0,1\ninput name=b size=56,56,144 range=0,1\nadd from=a,b out_range=0,1 plan=add,254,2,2,3,1,1\n";
+    let parsed = parse(bad_text, Path::new(".")).unwrap();
+    assert!(parsed.compile().is_err());
 }

@@ -4,8 +4,9 @@
 //! in the format description. Copies are added where a tensor must move.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
-use crate::graph::{Bias, Graph, Input, Kind, Layer, Op, Padding, Range, Shape, Weights};
+use crate::graph::{Bias, Graph, Input, Kind, Layer, MAX_SIDE, Op, Padding, Range, Shape, Weights};
 use crate::{Error, Result, fail, up};
 
 /// Where a tensor is.
@@ -95,7 +96,7 @@ impl Joint {
             let Some(from) = t.checked_sub(graph.inputs.len()) else { return false };
             readers[t] == 1
                 && match graph.layers[from].op {
-                    Op::Conv { .. } | Op::Depthwise { .. } => true,
+                    Op::Conv { .. } | Op::Depthwise { .. } | Op::Select { .. } => true,
                     Op::MaxPool | Op::AvgPool | Op::Copy { .. } => sizes[t].range == range,
                     // They do not write rows.
                     Op::Add { .. } | Op::Concat => false,
@@ -166,6 +167,15 @@ pub fn sizes(graph: &Graph) -> Result<Vec<Input>> {
                 }
                 Op::Conv { out, .. } | Op::Depthwise { out, .. } | Op::Add { out } => range = *out,
                 Op::Copy { out } => range = out.unwrap_or(range),
+                Op::Select { channels } => {
+                    if channels.is_empty() || channels.len() > MAX_SIDE as usize {
+                        fail!("select needs 1 to {MAX_SIDE} channels");
+                    }
+                    if let Some(&c) = channels.iter().find(|&&c| c >= d) {
+                        fail!("select channel {c} is out of range for {d} channels");
+                    }
+                    return Ok(Input { size: (h, w, channels.len() as u32), range });
+                }
                 Op::MaxPool | Op::AvgPool => {}
             }
             let s = l.shape(first.size)?;
@@ -242,6 +252,20 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
         .enumerate()
         .map(|(i, t)| Tensor { size: t.size, range: t.range, place: Place::Input(i) })
         .collect();
+    // Detect Concat whose sole reader is a Select so both fuse into one gather 1x1 Conv.
+    let mut concat_to_select = vec![false; graph.layers.len()];
+    for l in &graph.layers {
+        if matches!(l.op, Op::Select { .. }) {
+            let src = l.from[0];
+            if let Some(ci) = src.checked_sub(first) {
+                if graph.layers[ci].op == Op::Concat && readers[src] == 1 {
+                    concat_to_select[ci] = true;
+                }
+            }
+        }
+    }
+    let mut fused_concat: HashMap<usize, (usize, u32, Range, Vec<u32>)> = HashMap::new();
+
     // The tensor of the file for each one of the graph.
     let mut now: Vec<usize> = (0..first).collect();
     let mut w = Lower { out: Lowered { steps: vec![], tensors }, layer: 0 };
@@ -257,6 +281,14 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                     }
                 }
                 let depths = l.from.iter().map(|&t| sizes[t].size.2);
+                if concat_to_select[i] {
+                    let slot_map: Vec<u32> = depths
+                        .zip(&j.groups)
+                        .flat_map(|(d, g)| (0..d).map(move |c| g * 32 + c))
+                        .collect();
+                    fused_concat.insert(first + i, (joint, j.all * 32, j.range, slot_map));
+                    return Ok(joint);
+                }
                 // Channels that do not fill a group leave a gap in front of the next input.
                 if depths.clone().rev().skip(1).any(|d| d % 32 != 0) {
                     let from: Vec<u32> = depths
@@ -274,6 +306,34 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 }
                 let to = w.tensor(sizes[first + i], true);
                 w.copy(joint, to, 0)?;
+                return Ok(to);
+            }
+            if let Op::Select { channels } = &l.op {
+                let (to, group) = match into[first + i] {
+                    None => (w.tensor(sizes[first + i], last), 0),
+                    Some((c, k)) => {
+                        let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
+                        (j.tensor(&mut w.out.tensors), j.groups[k])
+                    }
+                };
+                let (src_tensor, src_inputs, range, mapped) = if let Some((joint, all_c, jrange, slot_map)) =
+                    fused_concat.remove(&l.from[0])
+                {
+                    let mapped: Vec<u32> = channels.iter().map(|&c| slot_map[c as usize]).collect();
+                    (joint, all_c, jrange, mapped)
+                } else {
+                    let src = now[l.from[0]];
+                    (src, w.out.tensors[src].size.2, sizes[l.from[0]].range, channels.clone())
+                };
+                let out_range = match into[first + i] {
+                    Some((c, _)) => joints[c].as_ref().map_or(range, |j| j.range),
+                    None => range,
+                };
+                let mut g_layer = gather(&mapped, src_inputs, out_range);
+                if let Op::Conv { out, .. } = &mut g_layer.op {
+                    *out = out_range;
+                }
+                w.step(Cow::Owned(g_layer), vec![src_tensor], to, group)?;
                 return Ok(to);
             }
             let mut from: Vec<usize> = l.from.iter().map(|&t| now[t]).collect();
