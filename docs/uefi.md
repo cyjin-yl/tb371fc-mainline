@@ -113,7 +113,7 @@ The kernel, modules and ramdisk of image `sel2`, with the ramdisk and `configs/c
 | The same kernel, not signed | "Refused: BOOTAA64.EFI is not signed with a key of this image", restart after 20 s |
 | Signed, with the tablet's full device tree | Runs until `qcom_pdc_probe`, then an external abort: the model has no PDC at `0x0b230000`. A limit of the model, so the run above used the model's own device tree |
 
-The kernel is 66 MB, the FAT disk 68 MB, the UEFI 0.5 MB: a boot image of these stays under the 99 MiB of `recovery_a`. How to build it: [`uefi/kernel.sh`](../uefi/kernel.sh). (It wraps the steps that were used; the script itself has only had a syntax check.)
+The kernel is 66 MB, the FAT disk 68 MB, the UEFI 0.5 MB: a boot image of these stays under the 99 MiB of `recovery_a`. How to build it: [`uefi/kernel.sh`](../uefi/kernel.sh). (Run as it is on 2026-12-25; the kernel that it built, signed with `uefi/build.sh disk`, started under Secure Boot on QEMU and reached `/init`.)
 
 If the kernel prints nothing: `console=tty0` is the panel. Add `console=ttyMSM0,115200 earlycon` for QEMU, or read the log from the memory: the monitor's `memsave` on the address in `log_buf` (from `System.map`) also works after a panic.
 
