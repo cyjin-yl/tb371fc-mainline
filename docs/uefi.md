@@ -109,7 +109,7 @@ The **full target** builds with patches 1 and 3 (debug, and debug with Secure Bo
 
 Needs:
 
-1. **A kernel with EFI.** `configs/tb371fc_defconfig` has `CONFIG_EFI` off, so our kernel can not be started by any UEFI. Turn on `CONFIG_EFI` and `CONFIG_EFI_STUB`, with a built-in command line. Test that kernel the normal way first.
+1. **A kernel with EFI.** Done: the kernel of image `sel2` has `CONFIG_EFI` and `CONFIG_EFI_STUB` and runs on the tablet the normal way. Still missing: a built-in command line (`CONFIG_CMDLINE` is empty) and the ramdisk. With Secure Boot the UEFI drops the command line of the boot image, and the ramdisk slot holds the FAT disk, so the ramdisk has to be built into the signed kernel (`CONFIG_INITRAMFS_SOURCE`).
 2. The debug image without Secure Boot, then with it.
 3. One of two ways in. **kexec** from our running Linux writes to no partition, but the device tree and ramdisk have to be placed inside `0xa0000000`–`0xafffffff`, and the panel and the DSPs are then not in the state the boot loader leaves. Or `recovery_a` with a backup, as for our kernels: the state is the real one, at the price of one write to UFS by the flashing tool. `fastboot boot` is refused by this boot loader.
 4. A person at the tablet who can hold the power button, and the user's word for that start.

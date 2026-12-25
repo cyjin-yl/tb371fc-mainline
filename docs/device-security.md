@@ -17,6 +17,8 @@ It takes about 20 minutes on the tablet, half of them for downloads. A newer fwu
 
 **HSI:0, and that is the truth.** The checks are made for PCs: there is no UEFI Secure Boot, no TPM, and fwupd does not know the processor. The boot loader is unlocked. Do not patch the checks to look better.
 
+**When does GNOME stop saying "Security Checks Failed"?** At HSI:1, and for that all four checks of level 1 must pass (looked up on the tablet, 2026-12-25): boot service variables (passes), UEFI Secure Boot, TPM 2.0 and a known processor. So our UEFI can turn Secure Boot green, but the heading stays "failed" as long as there is no TPM. The kernel lockdown check belongs to the runtime suffix `!`, not to the level.
+
 | Check | Shown | Can we change it |
 |---|---|---|
 | UEFI Secure Boot, TPM 2.0, supported CPU | not found, unknown | No. The tablet has none of them; its secure world is not visible to fwupd. With [our UEFI](uefi.md) Secure Boot would show as on. It would check the kernel, but nobody checks the UEFI |
