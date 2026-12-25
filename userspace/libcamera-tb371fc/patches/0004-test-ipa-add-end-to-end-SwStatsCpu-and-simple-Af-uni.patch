@@ -1,0 +1,600 @@
+From 55e4784927daf95ebd670a09d16b1667fc03538f Mon Sep 17 00:00:00 2001
+From: cyjin-yl <cyjin-yl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:09:46 +0000
+Subject: [PATCH] test: ipa: add end-to-end SwStatsCpu and simple Af unit test
+
+Exercise SwStatsCpu scalar focus contrast statistics on synthetic
+SGRBG10_CSI2P (s5k4h7 format) defocused frames together with
+ipa::soft::algorithms::Af across unimodal convergence, mid-scan AGC
+brightness jumps, bimodal local-extremum escape, flat/dark scenes,
+manual clamping, continuous re-triggering, and lens-less sensors.
+
+Signed-off-by: cyjin-yl <cyjin-yl@users.noreply.github.com>
+---
+ test/ipa/meson.build        |   1 +
+ test/ipa/simple/af.cpp      | 529 ++++++++++++++++++++++++++++++++++++
+ test/ipa/simple/meson.build |  24 ++
+ 3 files changed, 554 insertions(+)
+ create mode 100644 test/ipa/simple/af.cpp
+ create mode 100644 test/ipa/simple/meson.build
+
+diff --git a/test/ipa/meson.build b/test/ipa/meson.build
+index ceed15b..9b60b26 100644
+--- a/test/ipa/meson.build
++++ b/test/ipa/meson.build
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: CC0-1.0
+ 
+ subdir('libipa')
++subdir('simple')
+ 
+ ipa_test = [
+     {'name': 'ipa_module_test', 'sources': ['ipa_module_test.cpp']},
+diff --git a/test/ipa/simple/af.cpp b/test/ipa/simple/af.cpp
+new file mode 100644
+index 0000000..a0671bb
+--- /dev/null
++++ b/test/ipa/simple/af.cpp
+@@ -0,0 +1,529 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Copyright (C) 2026, cyjin-yl
++ *
++ * End-to-end unit test for SwStatsCpu scalar focus statistics and
++ * ipa::soft::algorithms::Af contrast-based autofocus.
++ */
++
++#include <algorithm>
++#include <cmath>
++#include <iostream>
++#include <stdint.h>
++#include <sys/mman.h>
++#include <vector>
++
++#include <libcamera/camera_manager.h>
++#include <libcamera/control_ids.h>
++#include <libcamera/formats.h>
++#include <libcamera/geometry.h>
++#include <libcamera/stream.h>
++
++#include "libcamera/internal/software_isp/swisp_stats.h"
++#include "libcamera/internal/software_isp/swstats_cpu.h"
++#include "libcamera/internal/value_node.h"
++
++#include "algorithms/af.h"
++#include "ipa_context.h"
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::soft;
++
++namespace {
++
++constexpr unsigned int kWidth = 320;
++constexpr unsigned int kHeight = 240;
++constexpr unsigned int kStride10P = kWidth * 5 / 4;
++constexpr int32_t kMinFocus = 0;
++constexpr int32_t kMaxFocus = 1023;
++constexpr int32_t kDefaultFocus = 350;
++
++/*
++ * Generate a synthetic 10-bit CSI2-packed SGRBG10_CSI2P frame representing an
++ * optical target defocused by blurSigma pixels, scaled by brightnessScale.
++ * Pixels are only kept in local memory for SwStatsCpu and immediately discarded.
++ */
++std::vector<uint8_t> renderSyntheticSgrbg10P(double blurSigma,
++					     double brightnessScale,
++					     bool flatScene,
++					     double baseLuma = 90.0)
++{
++	std::vector<double> luma(kWidth * kHeight, baseLuma);
++
++	if (!flatScene) {
++		/* High-contrast checkerboard + vertical/horizontal bars in centre */
++		for (unsigned int y = 0; y < kHeight; y++) {
++			for (unsigned int x = 0; x < kWidth; x++) {
++				bool inTarget = (x >= kWidth / 5 && x < 4 * kWidth / 5 &&
++						 y >= kHeight / 5 && y < 4 * kHeight / 5);
++				if (!inTarget)
++					continue;
++				bool stripe = ((x / 10) + (y / 10)) % 2 == 0;
++				luma[y * kWidth + x] = stripe ? 185.0 : 35.0;
++			}
++		}
++
++		/* Separable Gaussian blur simulating optical defocus PSF */
++		if (blurSigma > 0.2) {
++			int radius = std::min(18, static_cast<int>(std::ceil(blurSigma * 2.5)));
++			std::vector<double> kernel(2 * radius + 1);
++			double ksum = 0.0;
++			for (int k = -radius; k <= radius; k++) {
++				double v = std::exp(-0.5 * (k * k) / (blurSigma * blurSigma));
++				kernel[k + radius] = v;
++				ksum += v;
++			}
++			for (double &v : kernel)
++				v /= ksum;
++
++			std::vector<double> tmp(kWidth * kHeight, 0.0);
++			for (unsigned int y = 0; y < kHeight; y++) {
++				for (unsigned int x = 0; x < kWidth; x++) {
++					double acc = 0.0;
++					for (int k = -radius; k <= radius; k++) {
++						int sx = std::clamp(static_cast<int>(x) + k,
++								    0, static_cast<int>(kWidth) - 1);
++						acc += luma[y * kWidth + sx] * kernel[k + radius];
++					}
++					tmp[y * kWidth + x] = acc;
++				}
++			}
++			for (unsigned int y = 0; y < kHeight; y++) {
++				for (unsigned int x = 0; x < kWidth; x++) {
++					double acc = 0.0;
++					for (int k = -radius; k <= radius; k++) {
++						int sy = std::clamp(static_cast<int>(y) + k,
++								    0, static_cast<int>(kHeight) - 1);
++						acc += tmp[sy * kWidth + x] * kernel[k + radius];
++					}
++					luma[y * kWidth + x] = acc;
++				}
++			}
++		}
++	}
++
++	std::vector<uint8_t> packed(kStride10P * kHeight, 0);
++	for (unsigned int y = 0; y < kHeight; y++) {
++		uint8_t *row = packed.data() + y * kStride10P;
++		for (unsigned int x = 0; x < kWidth; x += 4) {
++			uint8_t p[4];
++			for (unsigned int i = 0; i < 4; i++) {
++				double v = std::clamp(luma[y * kWidth + x + i] * brightnessScale,
++						      0.0, 255.0);
++				p[i] = static_cast<uint8_t>(std::lround(v));
++			}
++			unsigned int b = (x / 4) * 5;
++			row[b + 0] = p[0];
++			row[b + 1] = p[1];
++			row[b + 2] = p[2];
++			row[b + 3] = p[3];
++			row[b + 4] = 0; /* 2-bit LSBs */
++		}
++	}
++
++	return packed;
++}
++
++SwIspStats runSwStatsOnBuffer(SwStatsCpu &swStats, const SwIspStats *mapped,
++			      const std::vector<uint8_t> &buf, uint32_t frame)
++{
++	swStats.startFrame(frame);
++	for (unsigned int y = 0; y < kHeight; y += 2) {
++		const uint8_t *lines[3] = {
++			buf.data() + (y > 0 ? (y - 1) : 0) * kStride10P,
++			buf.data() + y * kStride10P,
++			buf.data() + std::min(y + 1, kHeight - 1) * kStride10P,
++		};
++		swStats.processLine0(frame, y, lines, 0);
++	}
++	swStats.finishFrame(frame, 0);
++	return *mapped;
++}
++
++class SoftAfTest : public Test
++{
++protected:
++	int init() override
++	{
++		cm_ = std::make_unique<CameraManager>();
++		swStats_ = std::make_unique<SwStatsCpu>(*cm_);
++		if (!swStats_->isValid()) {
++			std::cerr << "SwStatsCpu initialization failed" << std::endl;
++			return TestFail;
++		}
++
++		StreamConfiguration cfg;
++		cfg.pixelFormat = formats::SGRBG10_CSI2P;
++		cfg.size = Size(kWidth, kHeight);
++		cfg.stride = kStride10P;
++		if (swStats_->configure(cfg, 1) != 0) {
++			std::cerr << "SwStatsCpu configure failed" << std::endl;
++			return TestFail;
++		}
++		swStats_->setWindow(Rectangle(0, 0, kWidth, kHeight));
++
++		void *mem = mmap(nullptr, sizeof(SwIspStats), PROT_READ,
++				 MAP_SHARED, swStats_->getStatsFD().get(), 0);
++		if (mem == MAP_FAILED) {
++			std::cerr << "Failed to mmap SwIspStats" << std::endl;
++			return TestFail;
++		}
++		mappedStats_ = static_cast<const SwIspStats *>(mem);
++		return TestPass;
++	}
++
++	void cleanup() override
++	{
++		if (mappedStats_)
++			munmap(const_cast<SwIspStats *>(mappedStats_), sizeof(SwIspStats));
++		swStats_.reset();
++		cm_.reset();
++	}
++
++	IPAContext makeContext(bool lensPresent)
++	{
++		IPAContext ctx(16);
++		ctx.configuration.lens.present = lensPresent;
++		ctx.configuration.lens.minFocus = kMinFocus;
++		ctx.configuration.lens.maxFocus = kMaxFocus;
++		ctx.configuration.lens.defaultFocus = kDefaultFocus;
++		ctx.activeState.af.focusPosition = kDefaultFocus;
++		ctx.activeState.af.lensChanged = false;
++		return ctx;
++	}
++
++	int testSwStatsMonotonicityAndScaleInvariance()
++	{
++		std::vector<double> sigmas = { 0.0, 1.5, 3.5, 7.0 };
++		double prevScore = 1e9;
++
++		for (double s : sigmas) {
++			auto buf = renderSyntheticSgrbg10P(s, 1.0, false);
++			SwIspStats st = runSwStatsOnBuffer(*swStats_, mappedStats_, buf, 0);
++			if (!st.valid || st.focusSamples == 0) {
++				std::cerr << "Invalid stats for sigma=" << s << std::endl;
++				return TestFail;
++			}
++			double meanLuma = static_cast<double>(st.focusLumaSum) / st.focusSamples;
++			double score = (static_cast<double>(st.focusContrast) / st.focusSamples) /
++				       (meanLuma * meanLuma);
++			if (score >= prevScore) {
++				std::cerr << "Focus contrast not monotonically decreasing at sigma="
++					  << s << " score=" << score << " prev=" << prevScore << std::endl;
++				return TestFail;
++			}
++			prevScore = score;
++		}
++
++		/* Check 2x brightness scaling invariance */
++		auto buf1 = renderSyntheticSgrbg10P(1.5, 0.5, false);
++		auto buf2 = renderSyntheticSgrbg10P(1.5, 1.0, false);
++		SwIspStats st1 = runSwStatsOnBuffer(*swStats_, mappedStats_, buf1, 0);
++		SwIspStats st2 = runSwStatsOnBuffer(*swStats_, mappedStats_, buf2, 0);
++		double m1 = static_cast<double>(st1.focusLumaSum) / st1.focusSamples;
++		double m2 = static_cast<double>(st2.focusLumaSum) / st2.focusSamples;
++		double sc1 = (static_cast<double>(st1.focusContrast) / st1.focusSamples) / (m1 * m1);
++		double sc2 = (static_cast<double>(st2.focusContrast) / st2.focusSamples) / (m2 * m2);
++		double relErr = std::abs(sc1 - sc2) / std::max(sc1, sc2);
++		if (relErr > 0.05) {
++			std::cerr << "Brightness invariance failed: relErr=" << relErr << std::endl;
++			return TestFail;
++		}
++
++		std::cout << "[PASS] SwStatsCpu monotonicity & 2x brightness invariance (relErr="
++			  << relErr << ")" << std::endl;
++		return TestPass;
++	}
++
++	int testUnimodalConvergence(int32_t trueFocus, bool midScanBrightnessJump)
++	{
++		IPAContext ctx = makeContext(true);
++		algorithms::Af af;
++		ValueNode emptyTuning;
++		if (af.init(ctx, emptyTuning) != 0)
++			return TestFail;
++
++		IPAConfigInfo cfgInfo;
++		if (af.configure(ctx, cfgInfo) != 0)
++			return TestFail;
++
++		int32_t lensPos = ctx.activeState.af.focusPosition;
++		int32_t afState = controls::AfStateIdle;
++		unsigned int steps = 0;
++
++		for (uint32_t frame = 0; frame < 200; frame += SwStatsCpu::kStatPerNumFrames) {
++			double sigma = std::abs(lensPos - trueFocus) / 45.0;
++			double scale = (midScanBrightnessJump && steps >= 6) ? 1.35 : 0.7;
++			auto buf = renderSyntheticSgrbg10P(sigma, scale, false);
++			SwIspStats st = runSwStatsOnBuffer(*swStats_, mappedStats_, buf, frame);
++
++			IPAFrameContext fc{};
++			ControlList metadata(controls::controls);
++			af.process(ctx, frame, fc, &st, metadata);
++
++			if (ctx.activeState.af.lensChanged) {
++				lensPos = ctx.activeState.af.focusPosition;
++				ctx.activeState.af.lensChanged = false;
++				if (lensPos < kMinFocus || lensPos > kMaxFocus) {
++					std::cerr << "Lens out of bounds: " << lensPos << std::endl;
++					return TestFail;
++				}
++			}
++
++			afState = metadata.get(controls::AfState).value_or(controls::AfStateIdle);
++			steps++;
++			if (afState == controls::AfStateFocused)
++				break;
++		}
++
++		int32_t err = std::abs(lensPos - trueFocus);
++		if (afState != controls::AfStateFocused || err > 12) {
++			std::cerr << "Unimodal convergence failed: true=" << trueFocus
++				  << " got=" << lensPos << " err=" << err
++				  << " state=" << afState << std::endl;
++			return TestFail;
++		}
++
++		std::cout << "[PASS] Unimodal AF (true=" << trueFocus
++			  << ", locked=" << lensPos << ", err=" << err
++			  << ", stats_cycles=" << steps
++			  << ", agc_jump=" << midScanBrightnessJump << ")" << std::endl;
++		return TestPass;
++	}
++
++	int testBimodalLocalExtremumEscape()
++	{
++		/* Synthetic pure-stats bimodal curve: false peak at 220 (0.045), true peak at 680 (0.095) */
++		IPAContext ctx = makeContext(true);
++		algorithms::Af af;
++		ValueNode emptyTuning;
++		af.init(ctx, emptyTuning);
++		IPAConfigInfo cfgInfo;
++		af.configure(ctx, cfgInfo);
++
++		int32_t lensPos = ctx.activeState.af.focusPosition;
++		int32_t afState = controls::AfStateIdle;
++		unsigned int cycles = 0;
++
++		for (uint32_t frame = 0; frame < 240; frame += SwStatsCpu::kStatPerNumFrames) {
++			double dTrue = (lensPos - 680.0) / 55.0;
++			double dFalse = (lensPos - 220.0) / 50.0;
++			double score = 0.005 + 0.090 * std::exp(-0.5 * dTrue * dTrue) +
++				       0.045 * std::exp(-0.5 * dFalse * dFalse);
++
++			SwIspStats st{};
++			st.valid = true;
++			st.focusSamples = 10000;
++			double meanLuma = 100.0;
++			st.focusLumaSum = static_cast<uint64_t>(meanLuma * st.focusSamples);
++			st.focusContrast = static_cast<uint64_t>(
++				score * meanLuma * meanLuma * st.focusSamples);
++
++			IPAFrameContext fc{};
++			ControlList metadata(controls::controls);
++			af.process(ctx, frame, fc, &st, metadata);
++			if (ctx.activeState.af.lensChanged) {
++				lensPos = ctx.activeState.af.focusPosition;
++				ctx.activeState.af.lensChanged = false;
++			}
++			afState = metadata.get(controls::AfState).value_or(controls::AfStateIdle);
++			cycles++;
++			if (afState == controls::AfStateFocused)
++				break;
++		}
++
++		if (afState != controls::AfStateFocused || std::abs(lensPos - 680) > 10) {
++			std::cerr << "Bimodal escape failed: got=" << lensPos
++				  << " state=" << afState << std::endl;
++			return TestFail;
++		}
++
++		std::cout << "[PASS] Bimodal local-extremum escape (false=220, true=680, locked="
++			  << lensPos << ", cycles=" << cycles << ")" << std::endl;
++		return TestPass;
++	}
++
++	int testFlatAndDarkScenes()
++	{
++		for (int kind = 0; kind < 2; kind++) {
++			bool dark = (kind == 1);
++			IPAContext ctx = makeContext(true);
++			algorithms::Af af;
++			ValueNode emptyTuning;
++			af.init(ctx, emptyTuning);
++			IPAConfigInfo cfgInfo;
++			af.configure(ctx, cfgInfo);
++
++			int32_t lensPos = ctx.activeState.af.focusPosition;
++			int32_t afState = controls::AfStateIdle;
++
++			auto buf = renderSyntheticSgrbg10P(0.0, 1.0, true, dark ? 2.0 : 120.0);
++			for (uint32_t frame = 0; frame < 160; frame += SwStatsCpu::kStatPerNumFrames) {
++				SwIspStats st = runSwStatsOnBuffer(*swStats_, mappedStats_, buf, frame);
++				IPAFrameContext fc{};
++				ControlList metadata(controls::controls);
++				af.process(ctx, frame, fc, &st, metadata);
++				if (ctx.activeState.af.lensChanged) {
++					lensPos = ctx.activeState.af.focusPosition;
++					ctx.activeState.af.lensChanged = false;
++				}
++				afState = metadata.get(controls::AfState).value_or(controls::AfStateIdle);
++				if (afState == controls::AfStateFailed)
++					break;
++			}
++
++			if (afState != controls::AfStateFailed || lensPos != kDefaultFocus) {
++				std::cerr << "Flat/dark handling failed (dark=" << dark
++					  << "): state=" << afState << " pos=" << lensPos << std::endl;
++				return TestFail;
++			}
++		}
++
++		std::cout << "[PASS] Flat & dark scenes detect AfStateFailed and park at default="
++			  << kDefaultFocus << std::endl;
++		return TestPass;
++	}
++
++	int testManualClampAutoAndContinuousRetrigger()
++	{
++		IPAContext ctx = makeContext(true);
++		algorithms::Af af;
++		ValueNode emptyTuning;
++		af.init(ctx, emptyTuning);
++		IPAConfigInfo cfgInfo;
++		af.configure(ctx, cfgInfo);
++
++		/* Manual mode clamping */
++		IPAFrameContext fc{};
++		ControlList req(controls::controls);
++		req.set(controls::AfMode, controls::AfModeManual);
++		req.set(controls::LensPosition, 99.0f);
++		af.queueRequest(ctx, 1, fc, req);
++		if (ctx.activeState.af.focusPosition != kMaxFocus) {
++			std::cerr << "Manual upper clamp failed: " << ctx.activeState.af.focusPosition << std::endl;
++			return TestFail;
++		}
++		req.set(controls::LensPosition, -5.0f);
++		af.queueRequest(ctx, 2, fc, req);
++		if (ctx.activeState.af.focusPosition != kMinFocus) {
++			std::cerr << "Manual lower clamp failed: " << ctx.activeState.af.focusPosition << std::endl;
++			return TestFail;
++		}
++
++		/* Auto mode: stays idle until AfTriggerStart */
++		ControlList reqAuto(controls::controls);
++		reqAuto.set(controls::AfMode, controls::AfModeAuto);
++		af.queueRequest(ctx, 3, fc, reqAuto);
++		SwIspStats dummy{};
++		dummy.valid = true;
++		dummy.focusSamples = 1000;
++		dummy.focusLumaSum = 100000;
++		dummy.focusContrast = 100000;
++		ControlList meta(controls::controls);
++		af.process(ctx, 4, fc, &dummy, meta);
++		if (meta.get(controls::AfState).value_or(-1) != controls::AfStateIdle) {
++			std::cerr << "Auto mode should stay Idle before trigger" << std::endl;
++			return TestFail;
++		}
++
++		/* Continuous mode lock at 300, then scene shifts to 760 -> must re-trigger and lock */
++		ControlList reqCont(controls::controls);
++		reqCont.set(controls::AfMode, controls::AfModeContinuous);
++		af.queueRequest(ctx, 5, fc, reqCont);
++
++		int32_t lensPos = ctx.activeState.af.focusPosition;
++		int32_t target = 300;
++		bool lockedFirst = false;
++		bool lockedSecond = false;
++
++		for (uint32_t frame = 8; frame < 600; frame += SwStatsCpu::kStatPerNumFrames) {
++			double d = (lensPos - static_cast<double>(target)) / 50.0;
++			double score = 0.005 + 0.085 * std::exp(-0.5 * d * d);
++			SwIspStats st{};
++			st.valid = true;
++			st.focusSamples = 10000;
++			st.focusLumaSum = 1000000;
++			st.focusContrast = static_cast<uint64_t>(score * 100.0 * 100.0 * 10000.0);
++
++			ControlList m(controls::controls);
++			af.process(ctx, frame, fc, &st, m);
++			if (ctx.activeState.af.lensChanged) {
++				lensPos = ctx.activeState.af.focusPosition;
++				ctx.activeState.af.lensChanged = false;
++			}
++			int32_t stVal = m.get(controls::AfState).value_or(-1);
++			if (!lockedFirst && stVal == controls::AfStateFocused &&
++			    std::abs(lensPos - 300) <= 10) {
++				lockedFirst = true;
++				target = 760; /* Scene changes! */
++			} else if (lockedFirst && stVal == controls::AfStateFocused &&
++				   std::abs(lensPos - 760) <= 10) {
++				lockedSecond = true;
++				break;
++			}
++		}
++
++		if (!lockedFirst || !lockedSecond) {
++			std::cerr << "Continuous retrigger failed: first=" << lockedFirst
++				  << " second=" << lockedSecond << " pos=" << lensPos << std::endl;
++			return TestFail;
++		}
++
++		std::cout << "[PASS] Manual clamping, Auto trigger idle, and Continuous re-trigger (300 -> 760, locked="
++			  << lensPos << ")" << std::endl;
++		return TestPass;
++	}
++
++	int testNoLensCameraIsNoOp()
++	{
++		IPAContext ctx = makeContext(false);
++		algorithms::Af af;
++		ValueNode emptyTuning;
++		if (af.init(ctx, emptyTuning) != 0)
++			return TestFail;
++		if (!ctx.ctrlMap.empty()) {
++			std::cerr << "No-lens camera must not advertise AF controls" << std::endl;
++			return TestFail;
++		}
++		IPAConfigInfo cfgInfo;
++		if (af.configure(ctx, cfgInfo) != 0)
++			return TestFail;
++		if (ctx.activeState.af.lensChanged) {
++			std::cerr << "No-lens camera must not emit lens moves" << std::endl;
++			return TestFail;
++		}
++		std::cout << "[PASS] No-lens sensor stays clean no-op (0 controls)" << std::endl;
++		return TestPass;
++	}
++
++	int run() override
++	{
++		if (testSwStatsMonotonicityAndScaleInvariance() != TestPass)
++			return TestFail;
++		for (int32_t target : { 140, 420, 785, 975 }) {
++			if (testUnimodalConvergence(target, false) != TestPass)
++				return TestFail;
++		}
++		if (testUnimodalConvergence(512, true) != TestPass)
++			return TestFail;
++		if (testBimodalLocalExtremumEscape() != TestPass)
++			return TestFail;
++		if (testFlatAndDarkScenes() != TestPass)
++			return TestFail;
++		if (testManualClampAutoAndContinuousRetrigger() != TestPass)
++			return TestFail;
++		if (testNoLensCameraIsNoOp() != TestPass)
++			return TestFail;
++		return TestPass;
++	}
++
++private:
++	std::unique_ptr<CameraManager> cm_;
++	std::unique_ptr<SwStatsCpu> swStats_;
++	const SwIspStats *mappedStats_ = nullptr;
++};
++
++} /* namespace */
++
++TEST_REGISTER(SoftAfTest)
+diff --git a/test/ipa/simple/meson.build b/test/ipa/simple/meson.build
+new file mode 100644
+index 0000000..15d0b5a
+--- /dev/null
++++ b/test/ipa/simple/meson.build
+@@ -0,0 +1,24 @@
++# SPDX-License-Identifier: CC0-1.0
++
++soft_af_test = executable(
++    'soft_af',
++    [
++        'af.cpp',
++        '../../../src/ipa/simple/algorithms/af.cpp',
++        '../../../src/ipa/simple/ipa_context.cpp',
++    ],
++    dependencies : [libcamera_private, libipa_dep],
++    implicit_include_directories : false,
++    link_with : [test_libraries],
++    include_directories : [
++        test_includes_internal,
++        ipa_includes,
++        '../../../include/libcamera/ipa',
++        '../../../include/libcamera',
++        '../../../src/ipa/simple/',
++        '../../../src/ipa/simple/algorithms/',
++        '../../../src/ipa/libipa/',
++    ],
++)
++
++test('soft_af', soft_af_test, suite : 'ipa')
+-- 
+2.43.0
+
