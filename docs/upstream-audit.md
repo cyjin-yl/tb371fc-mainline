@@ -8,6 +8,8 @@ Audited on 2026-12-25 for [issue #19](https://github.com/cyjin-yl/tb371fc-mainli
 - **Userspace targets:**
   - `hexagonrpc`: `https://github.com/linux-msm/hexagonrpc` `HEAD` `3702396` (20 commits after `v0.5.0`).
   - `libssc`: `https://codeberg.org/DylanVanAssche/libssc` `HEAD` `61d3f46` (12 commits after `v0.4.4`).
+- **Fedora SELinux policy target (audited 2026-12-26 for [issue #15](https://github.com/cyjin-yl/tb371fc-mainline/issues/15)):**
+  - `fedora-selinux/selinux-policy` (`rawhide`): `HEAD` `1a2ab6c2c579` (`Remove smartmon module`).
 - **Mesa:** Not touched here. Per [mesa-upstream.md](mesa-upstream.md) and Mesa policy, Mesa issues and merge requests must be written and sent by a person.
 - **External submissions:** None sent. Every kernel and userspace submission requires human sign-off (`Signed-off-by:`) and review follow-up.
 
@@ -121,6 +123,26 @@ Audited on 2026-12-25 for [issue #19](https://github.com/cyjin-yl/tb371fc-mainli
   - Keep `Fixes: c68cfb718c8f ("misc: fastrpc: Add support for context Invoke method")`; add `Cc: stable@vger.kernel.org`.
   - Same `misc: fastrpc` maintainers and lists as `0051`.
 
+### Newly merged kernel patches (`0085`–`0091`, audited 2026-12-26 against `next-20261221`)
+
+| Patch | Subsystem / target file | `linux-next` (`next-20261221`) | Hardware validation status | Action |
+|---|---|---|---|---|
+| [0085](../patches/tb371fc/0085-arm64-dts-qcom-sm8250-lenovo-tb371fc-configure-SD-ca.patch) | `arm64: dts: qcom` (`sm8250-lenovo-tb371fc.dts`) | **NOT APPLICABLE YET** (board DTS not upstream) | QEMU DT/pinctrl verified; awaits physical SD card discard `-84` verification | Keep in board DTS series; upstream together with `sm8250-lenovo-tb371fc.dts` after hardware verification |
+| [0086](../patches/tb371fc/0086-arm64-dts-qcom-sm8250-lenovo-tb371fc-add-DisplayPort.patch) | `arm64: dts: qcom` (`sm8250-lenovo-tb371fc.dts`) | **NOT APPLICABLE YET** (board DTS not upstream) | QEMU `snd-soc-sm8250` DT verified; awaits physical external DP monitor + `DISPLAY_PORT_RX` audio verification | Keep in board DTS series; upstream together with `sm8250-lenovo-tb371fc.dts` after hardware verification |
+| [0087](../patches/tb371fc/0087-arm64-dts-qcom-sm8250-lenovo-tb371fc-throttle-GPU-wh.patch) | `arm64: dts: qcom` (`sm8250-lenovo-tb371fc.dts`) | **NOT APPLICABLE YET** (board DTS not upstream) | QEMU thermal zone verified; awaits physical DDR thermal GPU throttling verification | Keep in board DTS series; upstream together with `sm8250-lenovo-tb371fc.dts` after hardware verification |
+| [0088](../patches/tb371fc/0088-dt-bindings-power-supply-qcom-pm8150b-charger-docume.patch), [0089](../patches/tb371fc/0089-power-supply-pm8150b-charger-add-charger-watchdog-an.patch), [0090](../patches/tb371fc/0090-arm64-dts-qcom-sm8250-lenovo-tb371fc-wire-charger-wd.patch) | `dt-bindings: power: supply` / `power: supply: pm8150b-charger` / board DTS | **NOT APPLICABLE YET** (`qcom,pm8150b-charger.yaml` & `qcom_pm8150b_charger.c` are local TB371FC patches, not in `linux-next`) | QEMU bark/bite/recovery verified (`watchdog_enable=0` default); **awaits physical hardware watchdog test** on tablet | Hold until physical hardware watchdog recovery is validated and base `qcom_pm8150b_charger` binding + driver are prepared for upstream |
+| [0091](../patches/tb371fc/0091-usb-typec-propagate-mode-changes-to-port-retimer.patch) | `usb: typec` (`drivers/usb/typec/class.c`) | **CLEAN** (bug still present in `next-20261221` `742bc5bf1c12`) | **QEMU-verified** (`qemu-tb371fc` `8fc90e42` PS5169 + QMP combo PHY + xHCI USB 3.0); optional physical USB 3 confirmation on TB371FC recommended before mailing | **Packaged** in [`upstream-patches/kernel/usb-typec/`](../upstream-patches/kernel/usb-typec/) (`Fixes: f31a8702cd36`, `Cc: stable@vger.kernel.org`, `checkpatch.pl --strict --no-signoff` 0 issues, arm64 `W=1` `class.o` 0 warnings) |
+
+#### `0091` — `usb: typec: propagate mode changes to port retimer`
+- **Status:** **CLEAN** (`git apply --check` succeeds cleanly on `next-20261221` `742bc5bf1c12`; `checkpatch.pl --strict --no-signoff` 0 errors/warnings/checks; arm64 `W=1 drivers/usb/typec/class.o` 0 warnings).
+- **Evidence:** Commit `f31a8702cd36` (*"usb: typec: Add retimer handle to port"*) added `port->retimer = typec_retimer_get(&port->dev)` to `typec_register_port()` (`drivers/usb/typec/class.c:2865`) and `typec_retimer_put(port->retimer)` to `typec_release()` (line 2192), but `typec_set_mode()` (lines 2502–2509) still only calls `typec_mux_set(port->mux, &state)` and never calls `typec_retimer_set(port->retimer, ...)`. All four mainline retimer drivers (`nb7vpq904m`, `ptn36502`, `ps883x`, `cros_typec_switch`) handle `TYPEC_STATE_SAFE` and `TYPEC_STATE_USB`; for accessory modes `>= TYPEC_STATE_MODAL`, `nb7vpq904m`/`ptn36502` return `-EINVAL` and `ps883x`/`cros_typec_switch` return `-EOPNOTSUPP`, both of which are ignored so `port->mux` (e.g., `fsa4480`) still receives accessory mode transitions.
+- **Hardware validation note:** Verified end-to-end on QEMU (`qemu-tb371fc` `8fc90e42`, `usb-reference=on,ps5169-reference=on`); optionally confirm physical USB 3 SuperSpeed enumeration on the tablet before mailing so physical test results can be included in the submission.
+- **Suggested tags & recipients:**
+  - `Fixes: f31a8702cd36 ("usb: typec: Add retimer handle to port")`, `Cc: stable@vger.kernel.org`
+  - Maintainers: Heikki Krogerus `<heikki.krogerus@linux.intel.com>`, Greg Kroah-Hartman `<gregkh@linuxfoundation.org>`
+  - Blamed-fixes Cc: Prashant Malani `<pmalani@chromium.org>`
+  - Lists: `linux-usb@vger.kernel.org`, `linux-kernel@vger.kernel.org`
+
 ## Userspace candidates
 
 ### `hexagonrpc` (`https://github.com/linux-msm/hexagonrpc`, `HEAD` `3702396`)
@@ -139,6 +161,16 @@ Our patches in [`patches/hexagonrpc/`](../patches/hexagonrpc/) target Fedora Mob
 |---|---|---|
 | [0001-sensor-use-the-error-before-giving-it-away.patch](../patches/libssc/0001-sensor-use-the-error-before-giving-it-away.patch) | **CLEAN** | Applies cleanly to `HEAD` (`61d3f46`). Upstream commits `f54187c` and `f6dfbfa` fixed `GError` propagation and `g_autoptr(GTask)` in the per-sensor subclasses, but `src/libssc-sensor.c` still reads `error->message` after `g_task_return_error(task, error); g_clear_object(&task);` in both `sensor_close_ready()` (lines 113–118) and `sensor_open_ready()` (lines 175–180). All other `g_task_return_error()` call sites in `src/` were checked and do not dereference `error` afterwards. Ready to submit upstream as-is. |
 
+### Fedora `selinux-policy` (`https://github.com/fedora-selinux/selinux-policy`, `rawhide` `1a2ab6c2c579`, Issue #15)
+
+Audited [`settings/selinux/tb371fc.cil`](../settings/selinux/tb371fc.cil) against upstream `rawhide` `HEAD` (`1a2ab6c2c579be33a0cea304109e4f882c7af00d`):
+
+| Rule in `tb371fc.cil` | Upstream status (`rawhide` `1a2ab6c2c579`) | Scope & action |
+|---|---|---|
+| `(allow systemd_oomd_t syslogd_t (unix_dgram_socket (sendto)))` | **STILL MISSING** (`policy/modules/system/systemd.te:2097-2126` only has `kernel_dgram_send(systemd_oomd_t)`; 7 other `systemd_*` domains already have `logging_dgram_send(...)`) | **General use — packaged** as [`upstream-patches/fedora-selinux/0001-Allow-systemd-oomd-sendto-to-syslogd.patch`](../upstream-patches/fedora-selinux/0001-Allow-systemd-oomd-sendto-to-syslogd.patch) (`git apply --check` CLEAN) |
+| `(allow iiosensorproxy_t syslogd_t (unix_dgram_socket (sendto)))` | **STILL MISSING** (`policy/modules/contrib/iiosensorproxy.te` has `kernel_dgram_send(iiosensorproxy_t)` from `08afef5715ac` and `logging_stream_connect_syslog(iiosensorproxy_t)` from `e7b4fd3e61ef`, but lacks `logging_dgram_send(iiosensorproxy_t)`) | **General use — packaged** as [`upstream-patches/fedora-selinux/0002-Allow-iio-sensor-proxy-sendto-to-syslogd.patch`](../upstream-patches/fedora-selinux/0002-Allow-iio-sensor-proxy-sendto-to-syslogd.patch) (`git apply --check` CLEAN) |
+| `(allow iiosensorproxy_t passwd_file_t (file (read open getattr map)))` & `(dontaudit iiosensorproxy_t self (capability (dac_read_search dac_override)))` | **NOT UPSTREAM** (note: `qipcrtr_socket` for Qualcomm ADSP / `libssc` **is already upstream** via commit `0c927127c0d3` / `fedora-selinux/selinux-policy#3514`) | **`libssc`-scoped — kept local** in `settings/selinux/tb371fc.cil` (triggered by GLib user/home lookup in Fedora Mobility's SSC-enabled build, not stock Fedora 45). Scope note and conditional refpolicy macros (`auth_read_passwd_file`, `auth_map_passwd`, `dontaudit`) are documented in [`upstream-patches/fedora-selinux/PR-TEMPLATE.md`](../upstream-patches/fedora-selinux/PR-TEMPLATE.md). |
+
 ## Recommended submission order (once signed off by the owner)
 
 1. **Immediate (no rebase needed, high value):**
@@ -147,6 +179,8 @@ Our patches in [`patches/hexagonrpc/`](../patches/hexagonrpc/) target Fedora Mob
    - Kernel `0065` (`lpass-tx-macro` active decimator mask, clean on `linux-next`).
    - Kernel `0053` (`clk` orphan reparenting, clean on `linux-next`, checkpatch clean after this PR).
    - Kernel `0057` split parts that are clean (`Bluetooth: hci_qca` and `usb: typec: qcom-pmic-typec`).
+   - Kernel `0091` (`usb: typec` port retimer mode propagation, clean on `linux-next`; optionally confirm physical USB 3 on TB371FC first).
+   - Fedora `selinux-policy` `0001`–`0002` (`systemd_oomd_t` and `iiosensorproxy_t` `logging_dgram_send`, clean on `rawhide` `1a2ab6c2c579`).
 2. **Short rebase (15–30 min each):**
    - `hexagonrpc` `0001` (`sns_reg_version` onto `3702396`).
    - Kernel `0058` (`fastrpc` DMA mask before `devm_of_reserved_mem_device_init`).
