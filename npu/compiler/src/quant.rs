@@ -125,8 +125,8 @@ impl Means {
                 (a, b) = (b, a % b);
             }
             common = common / a * u64::from(c);
-            // The largest one in a sample; far above it the format is not known.
-            if common > 2_162_160 {
+            // Above 2^27 the stock compiler overflows its own LCM and writes m = 0.
+            if common >= 1 << 27 {
                 fail!("average pooling with padding: the windows have too many different sizes");
             }
         }

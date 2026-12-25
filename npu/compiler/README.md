@@ -2,7 +2,7 @@
 
 Turns a small graph of 8 bit layers into a network for the NPU firmware: the network file, the constants and the list of addresses to patch. It can also run the network through our driver (`/dev/accel/accel0`), and compute the same graph in software.
 
-State: the files are equal to those of the stock compiler for 721 of 723 samples, the two others are refused, see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. MobileNet v1 0.25 with its real weights ran too. **Copy as an operation of its own and networks in several files have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
+State: the files are equal to those of the stock compiler for all 1,018 samples across the four sample sets (48 of them we refuse to compile for a run on the NPU for safety), see "Results". The samples go up to 224 columns. 25 networks have run on the NPU (2026-12-24, `examples/on-device.sh`), with every output byte equal to the software reference: convolution, depthwise convolution, max and average pooling, add, concat, branches, and images wider than 128 columns. MobileNet v1 0.25 with its real weights ran too. **Copy as an operation of its own and networks in several files have not run on the NPU yet.** It needs a driver that sends the load flags, see [`docs/npu.md`](../../docs/npu.md), "The open compiler on the tablet".
 
 ## Provenance: clean room
 
@@ -151,7 +151,19 @@ examples/prepare.py CORPUS OUT
 cargo run --release --example compare OUT/*
 ```
 
-**Newer samples** (292, with networks of 29 layers, zero points outside of 0 to 255, more channels): 8 were left out by an old `prepare.py`, 271 were equal, 13 different. 46 of the equal ones we refuse to compile for a run: 42 with a zero point outside of 0 to 255, 4 with padding at the bottom in two parts. Changes for 12 of the 13 are in the code, but only the three `whole` samples were compared again since. The table below is from before these changes and has to be made again.
+**2026-12-25, all four sample sets re-compared (1,018 samples total):**
+
+| Sample set | samples | equal | own choice | different | refused | we refuse for a run | strictly equal (`exact true`) |
+|---|---|---|---|---|---|---|---|
+| `hta-corpus` (first series) | 330 | **330** | 232 | 0 | 0 | 1 (`inrange-011`) | 319 |
+| `ntcompiler-samples` (random networks) | 257 | **257** | 92 | 0 | 0 | 0 | 226 |
+| `samples3` (129 to 224 columns) | 139 | **139** | 15 | 0 | 0 | 1 (`few-conv-10`) | 138 |
+| `samples4` (29-layer networks, zero points outside 0..255, global avgpool, 9x9 tables) | 292 | **292** | 45 | 0 | 0 | 46 | 235 |
+| all | **1,018** | **1,018** | 384 | 0 | 0 | 48 | 918 |
+
+The last four differences in `samples4` were fixed on 2026-12-25: `deep-074` (7x7x512 global average pooling where the stock compiler omits `again`, handled via `no_again` while keeping the normal form as our own choice; both forms verified bit-exact on the NPU) and `table-112`..`table-114` (9x9 padded average pooling with count LCM 6,350,400 < 2^27; `table-112` verified bit-exact on the NPU). The 48 files we still refuse for a device run are 43 with a zero point outside 0 to 255 together with padding (`inrange-011` and 42 in `samples4`) and 5 with bottom padding reaching into two parts (`few-conv-10` and 4 in `samples4`).
+
+Earlier per-operation breakdown (2026-12-24, before the `samples4` changes):
 
 2026-12-24, 723 different samples: 327 of the first series, 257 random networks, and 139 single layers with 129 to 224 columns.
 

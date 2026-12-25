@@ -174,16 +174,17 @@ fn plan(text: &str) -> Result<LayerPlan> {
         let few = Some(Few { xt, unit: unit == 1, raw, yt: yt2, nin: nin2, nout: nout2 });
         return Ok(LayerPlan { schedule, nx, yt, nin, nout, wide: wide == 1, few, ..ONE });
     }
-    // The parts in x came later; without them it is one.
-    let (n, nx) = match n[..] {
-        [ref n @ .., nx] if n.len() == 10 => (n, nx),
-        _ => (&n[..], 1),
+    // The parts in x and no_again came later; without them they are 1 and 0.
+    let (n, nx, no_again) = match n[..] {
+        [ref n @ .., nx, no_again @ 0..=1] if n.len() == 10 => (n, nx, no_again == 1),
+        [ref n @ .., nx] if n.len() == 10 => (n, nx, false),
+        _ => (&n[..], 1, false),
     };
     let [g, nt, yt, q, r, nin, nw, nout, wide @ 0..=1, round @ 0..=1] = *n else {
-        fail!("plan={text}: expected 10 or 11 numbers after the schedule");
+        fail!("plan={text}: expected 10 to 12 numbers after the schedule");
     };
     let (wide, round) = (wide == 1, round == 1);
-    Ok(LayerPlan { schedule, g, nt, yt, nx, q, r, nin, nw, nout, wide, round, ..ONE })
+    Ok(LayerPlan { schedule, g, nt, yt, nx, q, r, nin, nw, nout, wide, round, no_again, ..ONE })
 }
 
 /// For each layer of the graph the text of its plans, as [`parse`] reads it.
@@ -239,7 +240,8 @@ fn plan_text(p: &LayerPlan) -> String {
             f.xt, f.yt, f.nin, f.nout
         );
     }
-    format!("{s},{g},{nt},{yt},{q},{r},{nin},{nw},{nout},{wide},{round},{nx}")
+    let extra = if p.no_again { ",1" } else { "" };
+    format!("{s},{g},{nt},{yt},{q},{r},{nin},{nw},{nout},{wide},{round},{nx}{extra}")
 }
 
 fn weights(f: &mut Fields, dir: &Path) -> Result<Weights> {

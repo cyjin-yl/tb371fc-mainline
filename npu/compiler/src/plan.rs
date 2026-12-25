@@ -56,6 +56,8 @@ pub struct LayerPlan {
     pub wide: bool,
     /// one part, stride above kernel: round the input rows up to the stride
     pub round: bool,
+    /// global average pooling without the extra rows of `again`
+    pub no_again: bool,
     /// only for the form for few channels
     pub few: Option<Few>,
     pub add: Option<Add>,
@@ -211,6 +213,9 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             if p.round {
                 fail!("rounded input rows are not for convolution");
             }
+            if p.no_again {
+                fail!("`no_again` is only for one-part average pooling");
+            }
             let t = o / p.nt;
             let ws = k * d * t * 32;
             let small = matches!(p.schedule, Schedule::C | Schedule::D);
@@ -262,6 +267,9 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             }
             if p.round && !(z.ny == 1 && s.kh < s.sh && z.rows < s.h) {
                 fail!("rounded input rows need one part and a stride above the kernel");
+            }
+            if p.no_again && !(s.kind == Kind::Average && z.ny == 1 && s.oh <= s.kh) {
+                fail!("`no_again` is only for one-part average pooling");
             }
             let depthwise = s.kind == Kind::Depthwise;
             let (room, most_w, most_nx) = if depthwise { (501, 223, 197) } else { (512, 226, 193) };
@@ -371,6 +379,7 @@ pub(crate) const ONE: LayerPlan = LayerPlan {
     nout: 1,
     wide: false,
     round: false,
+    no_again: false,
     few: None,
     add: None,
 };
@@ -395,6 +404,9 @@ fn shapes(s: &Shape, exact: bool, f: &mut dyn FnMut(LayerPlan, Geometry)) {
             if s.kind != Kind::Conv {
                 one(p);
                 one(LayerPlan { round: true, ..p });
+                if s.kind == Kind::Average {
+                    one(LayerPlan { no_again: true, ..p });
+                }
                 continue;
             }
             for g in [1, 2].into_iter().filter(|g| d % g == 0) {
@@ -478,7 +490,8 @@ pub fn choose(s: &Shape, exact: bool) -> Result<LayerPlan> {
             + 200 * (u(nin < 2) + u(nw < 2 && (conv || s.kind == Kind::Depthwise)))
             + 100 * u((p.g == 2) != (s.groups_in() == 2 && conv));
         // Same number of parts: take equal ones, not a small last one.
-        let rest = u64::from(z.written - s.oh.min(z.written) + (z.ox - s.ow)) + u(p.round);
+        let rest =
+            u64::from(z.written - s.oh.min(z.written) + (z.ox - s.ow)) + u(p.round) + u(p.no_again);
         let cost = u64::from(p.q * p.r) + rest + least + if p.nx > 1 { slow * parts } else { slow };
         if best.is_none_or(|(_, c, _)| cost < c) {
             *best = Some((work, cost, p));

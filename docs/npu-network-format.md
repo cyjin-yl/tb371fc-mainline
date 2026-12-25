@@ -333,8 +333,8 @@ multiple of 256. The buffer is rounded up to 4096.
 number is rnd(b / (si*sw)). The stock compiler takes int32 biases with a range (bmin, bmax) and uses
 rnd(value * ((f32(bmax)-f32(bmin)) / 2^32 / (si*sw))).
 **Depthwise convolution with e = 1 (8 bit input): 32 times this number**, because its sums have 5 more bits (SHIFT(e1 + 5)). This comes from runs on the NPU
-(2026-12-24, 6 layers of MobileNet, then the whole network with every byte equal), not from samples: all their depthwise layers have the bias 0. For 16 bit input with
-e = 1 (SHIFT(e1 + 4)) the factor is probably 16, not tried.
+(2026-12-24, 6 layers of MobileNet, then the whole network with every byte equal), not from samples: all their depthwise layers have the bias 0. **For 16 bit input with
+e = 1 (SHIFT(e1 + 4)): 16 times this number**, confirmed on the NPU (2026-12-25, stride 2 and odd width with raw and real biases, every output byte equal).
 
 **Weights**: raw bytes without compression (the log of the compiler says that compression is off).
 Missing input and output channels are the zero point zw. Order, slowest first:
@@ -1075,7 +1075,7 @@ Send only checked files to the NPU: a wrong address in a block can write to a wr
 
 * All other operations: resize, multiply, activation functions, concat in another direction.
 * Average pooling with padding and very large windows: 7x15, 15x15 and 31x3. The least common multiple of the counts is above 2^27 there,
-  and the stock compiler writes the factor m = 0, which looks like an overflow of its own. With up to 2.2 million (15x3) all samples match.
+  and the stock compiler writes the factor m = 0, which looks like an overflow of its own. With up to 6.35 million (9x9) all samples match.
 * Add of tensors with different ranges of channels or sizes (broadcast), and an add without a range of the result.
 * Average pooling with padding that reads the 16 bit values of "Few channels" directly (3 samples of the long networks). Write layer P first; that is always correct.
 * Mirrored padding, dilation, groups, depth multiplier, batches, 16 bit network inputs and outputs, compressed weights.

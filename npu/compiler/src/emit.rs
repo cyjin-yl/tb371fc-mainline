@@ -399,6 +399,9 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
 /// Rows computed again and the count that goes with it, for depthwise and pooling.
 fn again(j: &Job, columns: u32) -> (u32, u32) {
     let (s, yt) = (&j.shape, j.plan.yt);
+    if j.plan.no_again {
+        return (yt, 0);
+    }
     let (again, late) = if j.geo.ny == 1 {
         (s.oh <= s.kh, s.kh)
     } else {
