@@ -1652,6 +1652,40 @@ fn tflite_wave3_resize_nearest_and_bilinear() {
             }
         }
     }
+    // Negative assertions: RESIZE_NEAREST_NEIGHBOR (code 97) reads align_corners at slot 0
+    // and half_pixel_centers at slot 1, so align_corners=true on upsampling and
+    // half_pixel_centers=true on downsampling must be refused.
+    for (tag, in_sz, out_sz, align, hp) in [
+        ("nn_up_align_refused", (4i32, 4i32, 3i32), (8i32, 8i32), true, false),
+        ("nn_ds_hp_refused", (4i32, 4i32, 3i32), (2i32, 2i32), false, true),
+    ] {
+        let q_in = quant(q.0, q.1);
+        let q_out = quant(q.0, q.1);
+        let sz_bytes: Vec<u8> = [out_sz.0, out_sz.1].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let opts = [(0, Byte(u8::from(align))), (1, Byte(u8::from(hp)))];
+        let mut b = vec![0; 8];
+        let root = table(
+            &mut b,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(97)), (3, Int(97))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, in_sz.0, in_sz.1, in_sz.2])), (1, Byte(3)), (4, Table(&q_in))],
+                        &[(0, ints(&[2])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[1, out_sz.0, out_sz.1, in_sz.2])), (1, Byte(3)), (4, Table(&q_out))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[2])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(&opts))]])),
+                ]])),
+                (4, Tables(vec![&[], &[(0, List(1, sz_bytes))]])),
+            ],
+        );
+        point(&mut b, 0, root);
+        b[4..8].copy_from_slice(b"TFL3");
+        assert!(import(&b).is_err(), "{tag} should be refused by RESIZE_NEAREST_NEIGHBOR");
+    }
 
     // Independent exact floating-point TFLite RESIZE_BILINEAR reference
     let bil_ref = |inp: &[u8], (h, w, d): (usize, usize, usize), (oh, ow): (usize, usize), align: bool, hp: bool| -> Vec<u8> {
@@ -1729,7 +1763,7 @@ fn tflite_wave3_transpose_conv_and_large_avgpool() {
         [
             (2, List(4, scales.iter().flat_map(|x| x.to_le_bytes()).collect())),
             (3, List(8, zeros.iter().flat_map(|x| x.to_le_bytes()).collect())),
-            (4, Int(dim)),
+            (6, Int(dim)),
         ]
     };
 
@@ -1946,7 +1980,7 @@ fn tflite_wave3_transpose_conv_and_large_avgpool() {
     {
         let q = quant(1.0, 0);
         let pool_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Int(33)), (4, Int(33))];
-        let res_opts = [(0, Byte(0)), (1, Byte(0))];
+        let res_opts = [(2, Byte(0)), (3, Byte(0))];
         let sz_b: Vec<u8> = [33i32, 33].iter().flat_map(|x| x.to_le_bytes()).collect();
         let mut buf = vec![0; 8];
         let root = table(

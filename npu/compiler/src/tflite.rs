@@ -2673,10 +2673,9 @@ impl<'a> Writer<'a> {
                 if new_sz != [oh, ow] {
                     fail!("RESIZE_NEAREST_NEIGHBOR size {new_sz:?} does not match output ({oh},{ow})");
                 }
-                // ResizeBilinearOptions: slots 0..1 are deprecated new_height/new_width;
-                // slot 2 is align_corners, slot 3 is half_pixel_centers.
-                let align_corners = options.map_or(Ok(0), |o| o.byte(2))? != 0;
-                let half_pixel = options.map_or(Ok(0), |o| o.byte(3))? != 0;
+                // ResizeNearestNeighborOptions: slot 0 is align_corners, slot 1 is half_pixel_centers.
+                let align_corners = options.map_or(Ok(0), |o| o.byte(0))? != 0;
+                let half_pixel = options.map_or(Ok(0), |o| o.byte(1))? != 0;
                 let target = made(self)?;
                 let mut cur = self.name(first)?.to_string();
                 let mut cur_dims = (h, w, d);
