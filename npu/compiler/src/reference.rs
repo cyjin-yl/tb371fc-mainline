@@ -123,6 +123,28 @@ pub fn run_tensors(
     Ok((data, bytes))
 }
 
+/// Channel-axis argmax of the bytes of a tensor in each point (first index wins ties).
+pub fn argmax(data: &[u8], channels: u32) -> Result<Vec<u32>> {
+    let c = channels as usize;
+    if c == 0 || !data.len().is_multiple_of(c) {
+        fail!("argmax: {} bytes is not a multiple of {c} channels", data.len());
+    }
+    Ok(data
+        .chunks_exact(c)
+        .map(|px| {
+            let mut best_i = 0usize;
+            let mut best_v = px[0];
+            for (i, &v) in px.iter().enumerate().skip(1) {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            best_i as u32
+        })
+        .collect())
+}
+
 /// Softmax of the bytes of a tensor in each point, as real numbers.
 pub fn softmax(data: &[u8], channels: u32, range: Range, beta: f32) -> Result<Vec<f32>> {
     let scale = f64::from(range.quant()?.scale) * f64::from(beta);
@@ -150,7 +172,21 @@ fn one(
     bytes: u32,
 ) -> Result<Vec<u16>> {
     let step = &l.steps[i];
-    let (s, data) = (step.shape, &all[step.from[0]][..]);
+    let s = step.shape;
+    let in_d = l.tensors[step.from[0]].size.2 as usize;
+    let sliced: Vec<u16>;
+    let data: &[u16] = if step.in_group != 0 || s.d as usize != in_d {
+        let first = step.in_group as usize * 32;
+        let take = s.d as usize;
+        sliced = all[step.from[0]]
+            .chunks(in_d)
+            .flat_map(|px| &px[first..first + take])
+            .copied()
+            .collect();
+        &sliced
+    } else {
+        &all[step.from[0]][..]
+    };
     let most = if raw(plan) || f.second.is_some() { 65535 } else { 255 };
     let finish = |sum: i64| {
         let first = output(sum, &f.out, r, most);

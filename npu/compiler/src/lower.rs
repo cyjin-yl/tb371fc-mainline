@@ -45,6 +45,8 @@ pub struct Step<'a> {
     pub weights: Option<Cow<'a, Weights>>,
     pub from: Vec<usize>,
     pub to: usize,
+    /// First depth group read from `from[0]` (zero-copy input slice for >1024ch ops).
+    pub in_group: u32,
     /// First depth group of the result in the tensor `to`.
     pub group: u32,
     /// Optional spatial scatter placement into `to`.
@@ -70,7 +72,7 @@ impl Lowered<'_> {
         self.tensors.push(self.tensors[from]);
         self.tensors[from].place = Place::Between;
         let shape = copy().shape(self.tensors[from].size)?;
-        self.steps.push(Step { layer, shape, weights: None, from: vec![from], to, group: 0, scatter: None });
+        self.steps.push(Step { layer, shape, weights: None, from: vec![from], to, in_group: 0, group: 0, scatter: None });
         Ok(self)
     }
 }
@@ -326,21 +328,80 @@ impl<'a> Lower<'a> {
         group: u32,
         scatter: Option<Scatter>,
     ) -> Result<()> {
-        let shape = l.shape(self.out.tensors[from[0]].size)?;
+        self.step_slice(l, from, to, 0, None, group, scatter)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_slice(
+        &mut self,
+        l: Cow<'a, Layer>,
+        from: Vec<usize>,
+        to: usize,
+        in_group: u32,
+        chunk_d: Option<u32>,
+        group: u32,
+        scatter: Option<Scatter>,
+    ) -> Result<()> {
+        let mut sz = self.out.tensors[from[0]].size;
+        if let Some(d) = chunk_d {
+            sz.2 = d;
+        }
+        let shape = l.shape(sz)?;
         let weights = match l {
             Cow::Borrowed(l) => l.op.weights().map(Cow::Borrowed),
             Cow::Owned(l) => match l.op {
-                Op::Conv { weights, .. } => Some(Cow::Owned(weights)),
+                Op::Conv { weights, .. } | Op::Depthwise { weights, .. } => Some(Cow::Owned(weights)),
                 _ => None,
             },
         };
-        self.out.steps.push(Step { layer: self.layer, shape, weights, from, to, group, scatter });
+        self.out.steps.push(Step { layer: self.layer, shape, weights, from, to, in_group, group, scatter });
         Ok(())
     }
 
     fn copy(&mut self, from: usize, to: usize, group: u32, scatter: Option<Scatter>) -> Result<()> {
         self.step(Cow::Owned(copy()), vec![from], to, group, scatter)
     }
+}
+
+/// Maximum hardware depth groups per step for channel-preserving ops that must be chunked.
+fn max_depth_groups(l: &Layer, in_size: (u32, u32, u32)) -> Result<Option<u32>> {
+    Ok(match &l.op {
+        Op::Depthwise { .. } => Some(32),
+        Op::MaxPool => Some(if l.kernel == (1, 1) { 64 } else { 32 }),
+        Op::AvgPool => {
+            let sh = l.shape(in_size)?;
+            Some(if sh.kind == Kind::Average { 64 } else { 32 })
+        }
+        Op::Copy { .. } => Some(64),
+        _ => None,
+    })
+}
+
+/// Slice a channel-preserving layer (Depthwise, MaxPool, AvgPool, Copy) to channels `[c0..c1)`.
+fn slice_layer_channels(l: &Layer, c0: usize, c1: usize, total_d: usize) -> Layer {
+    let op = match &l.op {
+        Op::Depthwise { weights, out } => {
+            let k = (l.kernel.0 * l.kernel.1) as usize;
+            let len = c1 - c0;
+            let mut data = Vec::with_capacity(k * len);
+            for p in 0..k {
+                data.extend_from_slice(&weights.data[p * total_d + c0..p * total_d + c1]);
+            }
+            let bias = match &weights.bias {
+                Bias::Real(v) => Bias::Real(v[c0..c1].to_vec()),
+                Bias::Raw(v) => Bias::Raw(v[c0..c1].to_vec()),
+                Bias::Scaled { values, range } => {
+                    Bias::Scaled { values: values[c0..c1].to_vec(), range: *range }
+                }
+            };
+            Op::Depthwise { weights: Weights { data, range: weights.range, bias }, out: *out }
+        }
+        Op::MaxPool => Op::MaxPool,
+        Op::AvgPool => Op::AvgPool,
+        Op::Copy { out } => Op::Copy { out: *out },
+        _ => unreachable!("only channel-preserving ops are chunked"),
+    };
+    Layer { op, from: vec![], kernel: l.kernel, stride: l.stride, padding: l.padding }
 }
 
 pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
@@ -507,6 +568,67 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                     let to = w.tensor(sizes[l.from[1]], false);
                     w.copy(from[1], to, 0, None)?;
                     from[1] = to;
+                }
+            }
+            let in_size = w.out.tensors[from[0]].size;
+            if let Some(limit) = max_depth_groups(l, in_size)? {
+                let d = in_size.2;
+                if up(d, 32) > limit {
+                    // Zero-copy input group slicing requires the source tensor in Intermediate memory.
+                    if matches!(w.out.tensors[from[0]].place, Place::Input(_)) {
+                        if up(d, 32) <= 64 {
+                            let mid = w.tensor(sizes[l.from[0]], false);
+                            w.copy(from[0], mid, 0, None)?;
+                            from[0] = mid;
+                        } else {
+                            let all_c: Vec<u32> = (0..d).collect();
+                            let mid = w.tensor(sizes[l.from[0]], false);
+                            let g_layer = gather(&all_c, d, sizes[l.from[0]].range);
+                            w.step(Cow::Owned(g_layer), vec![from[0]], mid, 0, None)?;
+                            from[0] = mid;
+                        }
+                    }
+                    let (target_to, base_group, scatter, need_final) = match into[first + i] {
+                        None if last => (w.tensor(sizes[first + i], false), 0, None, true),
+                        None => (w.tensor(sizes[first + i], false), 0, None, false),
+                        Some(Into::Concat(c, k)) => {
+                            let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
+                            (j.tensor(&mut w.out.tensors), j.groups[k], None, false)
+                        }
+                        Some(Into::Interleave(c, k)) => {
+                            let Some(ij): &mut Option<InterleaveJoint> = &mut ileaves[c] else { fail!("no interleave") };
+                            (ij.tensor(&mut w.out.tensors), 0, Some(ij.scatter_for(k)), false)
+                        }
+                    };
+                    let step_c = limit * 32;
+                    let mut c0 = 0u32;
+                    while c0 < d {
+                        let c1 = (c0 + step_c).min(d);
+                        let in_g = c0 / 32;
+                        let chunk = slice_layer_channels(l, c0 as usize, c1 as usize, d as usize);
+                        w.step_slice(
+                            Cow::Owned(chunk),
+                            vec![from[0]],
+                            target_to,
+                            in_g,
+                            Some(c1 - c0),
+                            base_group + in_g,
+                            scatter,
+                        )?;
+                        c0 = c1;
+                    }
+                    if need_final {
+                        let out_t = w.tensor(sizes[first + i], true);
+                        if up(d, 32) <= 64 {
+                            w.copy(target_to, out_t, 0, None)?;
+                        } else {
+                            let all_c: Vec<u32> = (0..d).collect();
+                            let g_layer = gather(&all_c, d, sizes[first + i].range);
+                            w.step(Cow::Owned(g_layer), vec![target_to], out_t, 0, None)?;
+                        }
+                        return Ok(out_t);
+                    }
+                    return Ok(target_to);
                 }
             }
             let (to, group, scatter) = match into[first + i] {

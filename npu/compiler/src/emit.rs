@@ -28,6 +28,8 @@ pub struct Job<'a> {
     pub plan: LayerPlan,
     pub geo: Geometry,
     pub f: Factors,
+    /// Depth groups of the input tensor (may exceed `shape.groups_in()` for sliced reads).
+    pub in_groups: u32,
     /// Depth groups of the tensor that the output is a part of.
     pub groups: u32,
     /// Optional spatial scatter placement into the output tensor.
@@ -864,11 +866,11 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
     }
     if z.my > 1 {
         let step = if is_conv { p.yt * s.sh } else { z.rows };
-        i[13] = step * w * d;
-        i[14] = (step - s.top) * w * d;
+        i[13] = step * w * j.in_groups;
+        i[14] = (step - s.top) * w * j.in_groups;
         i[22] = z.my - 1;
     }
-    i[15] = w * d;
+    i[15] = w * j.in_groups;
     i[17] = 1;
     i[18] = d - 1;
     i[19] = pair(z.window - 1);
