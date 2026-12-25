@@ -1,0 +1,650 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tb371fc-uefi <noreply@tb371fc.local>
+Date: Fri, 25 Dec 2026 16:44:08 +0000
+Subject: [PATCH] tb371fc-min: add pure-source SM8250 SDCC2 storage driver
+
+Add a source-only microSD (SDCC2) storage driver to tb371fc-min, without
+using any closed-source or unlicensed vendor binaries and without touching
+UFS, SCM, TrustZone, or RPMB:
+
+- Map SM8250 GCC (0x00100000, 2 MiB) in PlatformMemoryMapLib.c.
+- Add SdhciMsmDxe: brings up GCC SDCC2 clocks (gcc_sdcc2_ahb_clk and
+  gcc_sdcc2_apps_clk on XO 19.2 MHz), checks AHB CLK_OFF and controller
+  versions so environments without SDCC2 skip cleanly, configures MSM v5
+  vendor defaults, handles the MSM PWRCTL handshake and BayHub BH201
+  redriver enable GPIO 75 (100 ms post-power-on delay), exposes
+  EDKII_SD_MMC_OVERRIDE_PROTOCOL (3.3 V 4-bit DS/HS, 19 MHz XO base clock,
+  TLMM GPIO 14 card-detect fallback), registers SDCC2 (0x08804000) via
+  NonDiscoverableDeviceRegistrationLib, and quiesces SDCC2/GPIO 75 on
+  ExitBootServices.
+- Wire EDK2 upstream NonDiscoverablePciDeviceDxe, SdMmcPciHcDxe, and SdDxe
+  into tb371fc-min.dsc/.fdf.
+- Connect NonDiscoverableDevice handles in BootManagerLib and log each
+  candidate filesystem device path before verifying and starting
+  \EFI\BOOT\BOOTAA64.EFI.
+---
+ .../PlatformMemoryMapLib.c                    |   1 +
+ Platform/Lenovo/sm8250/tb371fc-min.dsc        |   7 +-
+ Platform/Lenovo/sm8250/tb371fc-min.fdf        |   4 +
+ .../BootManagerLib/BootManagerLib.c           |  22 +-
+ .../BootManagerLib/BootManagerLib.inf         |   1 +
+ .../tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.c     | 443 ++++++++++++++++++
+ .../tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.inf   |  33 ++
+ 7 files changed, 508 insertions(+), 3 deletions(-)
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.c
+ create mode 100644 Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.inf
+
+diff --git a/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c b/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+index 60ef704..039335d 100644
+--- a/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c
++++ b/Platform/Lenovo/sm8250/Library/tb371fc/PlatformMemoryMapLib/PlatformMemoryMapLib.c
+@@ -62,6 +62,7 @@ static ARM_MEMORY_REGION_DESCRIPTOR_EX gDeviceMemoryDescriptorEx[] = {
+ 	{"IMEM Cookie Base", 0x146BF000, 0x00001000, AddDev, MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
+ 
+ 	/* Register regions */
++	{"GCC",              0x00100000, 0x00200000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+ 	{"IPC_ROUTER_TOP",   0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+ 	{"SECURITY CONTROL", 0x00780000, 0x00007000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+ 	{"QUPV3_2_GSI",      0x00800000, 0x000D0000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min.dsc b/Platform/Lenovo/sm8250/tb371fc-min.dsc
+index 58943b2..4fe40de 100644
+--- a/Platform/Lenovo/sm8250/tb371fc-min.dsc
++++ b/Platform/Lenovo/sm8250/tb371fc-min.dsc
+@@ -144,6 +144,7 @@
+   HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf
+   DxeServicesLib|MdePkg/Library/DxeServicesLib/DxeServicesLib.inf
+   DxeServicesTableLib|MdePkg/Library/DxeServicesTableLib/DxeServicesTableLib.inf
++  NonDiscoverableDeviceRegistrationLib|MdeModulePkg/Library/NonDiscoverableDeviceRegistrationLib/NonDiscoverableDeviceRegistrationLib.inf
+   ExtractGuidedSectionLib|EmbeddedPkg/Library/PrePiExtractGuidedSectionLib/PrePiExtractGuidedSectionLib.inf
+   PrePiLib|EmbeddedPkg/Library/PrePiLib/PrePiLib.inf
+   PrePiHobListPointerLib|ArmPlatformPkg/Library/PrePiHobListPointerLib/PrePiHobListPointerLib.inf
+@@ -251,7 +252,11 @@
+   MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+   MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
+ 
+-  # the ramdisk of the boot image as a disk
++  # storage: SDCC2 microSD (pure source) and boot-image ramdisk
++  Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.inf
++  MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
++  MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
++  MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+   Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf
+   MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min.fdf b/Platform/Lenovo/sm8250/tb371fc-min.fdf
+index f9c1baf..15c1b85 100644
+--- a/Platform/Lenovo/sm8250/tb371fc-min.fdf
++++ b/Platform/Lenovo/sm8250/tb371fc-min.fdf
+@@ -63,6 +63,10 @@ APRIORI DXE {
+   INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+   INF MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
+   INF MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
++  INF Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.inf
++  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
++  INF MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
++  INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+   INF Platform/Lenovo/sm8250/tb371fc-min/BootLoaderDataDxe/BootLoaderDataDxe.inf
+   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c
+index 42080b5..80e5924 100644
+--- a/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c
++++ b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.c
+@@ -22,6 +22,7 @@
+ #include <Library/UefiRuntimeServicesTableLib.h>
+ #include <Protocol/BlockIo.h>
+ #include <Protocol/GraphicsOutput.h>
++#include <Protocol/NonDiscoverableDevice.h>
+ #include <Protocol/SimpleFileSystem.h>
+ #ifdef TB371FC_SECURE_BOOT
+ #include <UefiSecureBoot.h>
+@@ -147,11 +148,19 @@ TryFileSystem (
+   EFI_DEVICE_PATH_PROTOCOL  *DevicePath;
+   EFI_HANDLE                Image;
+ 
++  CHAR16  *PathText;
++
+   DevicePath = FileDevicePath (Handle, BOOT_FILE);
+   if (DevicePath == NULL) {
+     return;
+   }
+ 
++  PathText = ConvertDevicePathToText (DevicePath, TRUE, TRUE);
++  if (PathText != NULL) {
++    SAY ("Trying %s\n", PathText);
++    FreePool (PathText);
++  }
++
+   EfiSignalEventReadyToBoot ();
+ 
+   Image  = NULL;
+@@ -201,7 +210,16 @@ PlatformBootManagerAfterConsole (
+  #endif
+   SAY ("TPM: none\n");
+ 
+-  /* The RAM disk is the only block device here. */
++  /* Connect storage controllers (SDCC2 via NonDiscoverableDevice -> SDHCI -> SD -> Partition -> FAT). */
++  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiNonDiscoverableDeviceProtocolGuid, NULL, &Count, &Handles))) {
++    for (Index = 0; Index < Count; Index++) {
++      gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
++    }
++
++    FreePool (Handles);
++  }
++
++  /* Connect any directly produced block devices (such as the boot image RAM disk). */
+   if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles))) {
+     for (Index = 0; Index < Count; Index++) {
+       gBS->ConnectController (Handles[Index], NULL, NULL, TRUE);
+@@ -211,7 +229,7 @@ PlatformBootManagerAfterConsole (
+   }
+ 
+   if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles))) {
+-    SAY ("No file system in the ramdisk of the boot image.\n");
++    SAY ("No file system on SD card or in the ramdisk of the boot image.\n");
+     Restart ();
+   }
+ 
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf
+index 8c4cc86..52d737a 100644
+--- a/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf
++++ b/Platform/Lenovo/sm8250/tb371fc-min/BootManagerLib/BootManagerLib.inf
+@@ -35,6 +35,7 @@
+   gEfiGraphicsOutputProtocolGuid
+   gEfiSimpleFileSystemProtocolGuid
+   gEfiBlockIoProtocolGuid
++  gEdkiiNonDiscoverableDeviceProtocolGuid
+ 
+ [Guids]
+   gEfiEndOfDxeEventGroupGuid
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.c b/Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.c
+new file mode 100644
+index 0000000..d8e2f65
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.c
+@@ -0,0 +1,443 @@
++/** @file
++  Pure-source SM8250 SDCC2 (microSD) platform driver for the Lenovo TB371FC.
++
++  Brings up the GCC SDCC2 clocks, initializes the MCI-removed MSM SDHCI v5
++  vendor registers, handles the MSM power-control handshake and the TB371FC
++  BayHub BH201 redriver enable GPIO, and hands the standard SDHCI v3 register
++  bank to EDK2's NonDiscoverablePciDeviceDxe + SdMmcPciHcDxe + SdDxe stack.
++
++  Never touches UFS (0x01D84000), SCM, TrustZone, or RPMB.
++
++  Hardware references (public mainline Linux & SM8250/TB371FC DTS):
++  - SDCC2 MMIO: 0x08804000 (standard 0x000..0x0FF, MSM v5 vendor 0x100..0xFFF)
++  - GCC SDCC2:  0x00114000 (BCR, APPS_CBCR, AHB_CBCR, APPS_CMD_RCGR, APPS_CFG_RCGR)
++  - TLMM GPIO14 (0x0F90E000): microSD card detect, active high
++  - TLMM GPIO75 (0x0F54B000): BayHub BH201 SD redriver power enable, active high
++  - External PMIC rails (vreg_l9c_2p7, vreg_l6c_2p9) and SDC2 pad pinctrl are
++    not controlled by this driver and depend on boot-loader state on real
++    hardware (see docs/uefi.md).
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <PiDxe.h>
++#include <Guid/EventGroup.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/NonDiscoverableDeviceRegistrationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Protocol/SdMmcOverride.h>
++
++/* SM8250 GCC SDCC2 registers (base 0x00100000) */
++#define GCC_SDCC2_BCR             0x00114000ULL
++#define GCC_SDCC2_APPS_CBCR       0x00114004ULL
++#define GCC_SDCC2_AHB_CBCR        0x00114008ULL
++#define GCC_SDCC2_APPS_CMD_RCGR   0x0011400CULL
++#define GCC_SDCC2_APPS_CFG_RCGR   0x00114010ULL
++
++#define GCC_BCR_BLK_ARES          BIT0
++#define GCC_CBCR_CLK_ENABLE       BIT0
++#define GCC_CBCR_CLK_OFF          BIT31
++#define GCC_RCGR_CMD_UPDATE       BIT0
++/* SRC_SEL = 0 (bi_tcxo 19.2 MHz), SRC_DIV = 1 (bypass /1 -> 19.2 MHz) */
++#define GCC_RCGR_CFG_XO_BYPASS    0x00000001U
++
++/* SM8250 SDCC2 (sdhc_2) MMIO */
++#define SDCC2_BASE                0x08804000ULL
++#define SDCC2_SIZE                0x00001000ULL
++
++/* Standard SDHCI offsets used by platform probe/cleanup */
++#define SDHC_PRESENT_STATE        0x024U
++#define SDHC_PRESENT_CARD_INS     BIT16
++#define SDHC_POWER_CTRL           0x029U
++#define SDHC_CLOCK_CTRL           0x02CU
++#define SDHC_HOST_VERSION         0x0FEU
++
++/* MSM SDHCI v5 (MCI-removed) vendor register offsets */
++#define CORE_VENDOR_SPEC          0x20CU
++#define CORE_VENDOR_SPEC_POR_VAL  0x00000A1CU
++#define CORE_PWRCTL_STATUS        0x240U
++#define CORE_PWRCTL_MASK          0x244U
++#define CORE_PWRCTL_CLEAR         0x248U
++#define CORE_PWRCTL_CTL           0x24CU
++#define CORE_MCI_VERSION          0x318U
++
++#define CORE_PWRCTL_BUS_OFF       BIT0
++#define CORE_PWRCTL_BUS_ON        BIT1
++#define CORE_PWRCTL_IO_LOW        BIT2
++#define CORE_PWRCTL_IO_HIGH       BIT3
++#define CORE_PWRCTL_ALL           (CORE_PWRCTL_BUS_OFF | CORE_PWRCTL_BUS_ON | \
++                                   CORE_PWRCTL_IO_LOW  | CORE_PWRCTL_IO_HIGH)
++
++#define CORE_PWRCTL_BUS_SUCCESS   BIT0
++#define CORE_PWRCTL_IO_SUCCESS    BIT2
++
++/* TB371FC TLMM GPIO registers */
++#define TLMM_GPIO14_IN_OUT        0x0F90E004ULL
++#define TLMM_GPIO75_CFG           0x0F54B000ULL
++#define TLMM_GPIO75_IN_OUT        0x0F54B004ULL
++#define TLMM_CFG_OE               BIT9
++#define TLMM_IN_BIT               BIT0
++#define TLMM_OUT_BIT              BIT1
++
++/* SDHCI Capabilities bit positions (64-bit) */
++#define SDHCI_CAP_BUS_WIDTH8      BIT18
++#define SDHCI_CAP_VOLTAGE_18      BIT26
++#define SDHCI_CAP_SLOT_TYPE_SHIFT 30
++#define SDHCI_CAP_SLOT_TYPE_MASK  (3ULL << SDHCI_CAP_SLOT_TYPE_SHIFT)
++#define SDHCI_CAP_SLOT_EMBEDDED   (1ULL << SDHCI_CAP_SLOT_TYPE_SHIFT)
++#define SDHCI_CAP_SDR50           BIT32
++#define SDHCI_CAP_SDR104          BIT33
++#define SDHCI_CAP_DDR50           BIT34
++#define SDHCI_CAP_DRV_TYPES       (BIT36 | BIT37 | BIT38)
++
++#define POLL_TIMEOUT_US           5000U
++#define REDRIVER_POWER_DELAY_US   (100U * 1000U)
++
++STATIC EFI_HANDLE  mSdhciHandle    = NULL;
++STATIC BOOLEAN     mRedriverPower  = FALSE;
++STATIC EFI_EVENT   mExitBootEvent  = NULL;
++
++STATIC
++EFI_STATUS
++PollRegisterClear (
++  IN UINT64  Address,
++  IN UINT32  Mask,
++  IN UINT32  TimeoutUs
++  )
++{
++  UINT32  Elapsed;
++
++  for (Elapsed = 0; Elapsed < TimeoutUs; Elapsed += 10) {
++    if ((MmioRead32 (Address) & Mask) == 0) {
++      return EFI_SUCCESS;
++    }
++
++    gBS->Stall (10);
++  }
++
++  return ((MmioRead32 (Address) & Mask) == 0) ? EFI_SUCCESS : EFI_TIMEOUT;
++}
++
++STATIC
++VOID
++SetRedriverPower (
++  IN BOOLEAN  Enable
++  )
++{
++  /*
++   * Configure TLMM GPIO 75 as GPIO output, 2 mA drive strength, no pull
++   * (matches sd_redriver_default in sm8250-lenovo-tb371fc.dts).
++   */
++  MmioWrite32 (TLMM_GPIO75_CFG, TLMM_CFG_OE);
++  MmioWrite32 (TLMM_GPIO75_IN_OUT, Enable ? TLMM_OUT_BIT : 0U);
++
++  if (Enable && !mRedriverPower) {
++    /* BayHub BH201 requires 100 ms after power-on (post-power-on-delay-ms). */
++    gBS->Stall (REDRIVER_POWER_DELAY_US);
++  }
++
++  mRedriverPower = Enable;
++}
++
++STATIC
++VOID
++SdhciMsmHandlePowerIrq (
++  VOID
++  )
++{
++  UINT32  Status;
++  UINT32  Ack;
++
++  Status = MmioRead32 (SDCC2_BASE + CORE_PWRCTL_STATUS) & CORE_PWRCTL_ALL;
++  if (Status == 0) {
++    return;
++  }
++
++  MmioWrite32 (SDCC2_BASE + CORE_PWRCTL_CLEAR, Status);
++
++  Ack = 0;
++  if ((Status & CORE_PWRCTL_BUS_ON) != 0) {
++    SetRedriverPower (TRUE);
++    Ack |= CORE_PWRCTL_BUS_SUCCESS;
++  } else if ((Status & CORE_PWRCTL_BUS_OFF) != 0) {
++    SetRedriverPower (FALSE);
++    Ack |= CORE_PWRCTL_BUS_SUCCESS;
++  }
++
++  if ((Status & (CORE_PWRCTL_IO_LOW | CORE_PWRCTL_IO_HIGH)) != 0) {
++    Ack |= CORE_PWRCTL_IO_SUCCESS;
++  }
++
++  if (Ack != 0) {
++    MmioWrite32 (SDCC2_BASE + CORE_PWRCTL_CTL, Ack);
++  }
++
++  DEBUG ((DEBUG_INFO, "SdhciMsm: PWRCTL status=0x%x ack=0x%x\n", Status, Ack));
++}
++
++STATIC
++VOID
++SdhciMsmProgramVendorDefaults (
++  VOID
++  )
++{
++  MmioWrite32 (SDCC2_BASE + CORE_VENDOR_SPEC, CORE_VENDOR_SPEC_POR_VAL);
++  MmioWrite32 (SDCC2_BASE + CORE_PWRCTL_MASK, CORE_PWRCTL_ALL);
++}
++
++STATIC
++EFI_STATUS
++SdhciMsmEnableClocks (
++  VOID
++  )
++{
++  EFI_STATUS  Status;
++  UINT32      Val;
++
++  /* Deassert GCC SDCC2 block reset if asserted. */
++  Val = MmioRead32 (GCC_SDCC2_BCR);
++  if ((Val & GCC_BCR_BLK_ARES) != 0) {
++    MmioWrite32 (GCC_SDCC2_BCR, Val & ~GCC_BCR_BLK_ARES);
++    gBS->Stall (10);
++  }
++
++  /* Select XO (19.2 MHz, bypass divider) for gcc_sdcc2_apps_clk_src. */
++  MmioWrite32 (GCC_SDCC2_APPS_CFG_RCGR, GCC_RCGR_CFG_XO_BYPASS);
++  MmioOr32 (GCC_SDCC2_APPS_CMD_RCGR, GCC_RCGR_CMD_UPDATE);
++  Status = PollRegisterClear (GCC_SDCC2_APPS_CMD_RCGR, GCC_RCGR_CMD_UPDATE, POLL_TIMEOUT_US);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_WARN, "SdhciMsm: GCC_SDCC2_APPS_CMD_RCGR update timed out\n"));
++    return Status;
++  }
++
++  /*
++   * Enable the AHB interface clock first and verify CLK_OFF clears.
++   * On QEMU without sdcc2-reference=on, CLK_OFF remains set so we skip
++   * cleanly without touching the unmapped 0x08804000 window.
++   */
++  MmioOr32 (GCC_SDCC2_AHB_CBCR, GCC_CBCR_CLK_ENABLE);
++  Status = PollRegisterClear (GCC_SDCC2_AHB_CBCR, GCC_CBCR_CLK_OFF, POLL_TIMEOUT_US);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_INFO, "SdhciMsm: gcc_sdcc2_ahb_clk did not come up; SDCC2 absent or gated\n"));
++    return Status;
++  }
++
++  /* Enable the SDCC2 core clock. */
++  MmioOr32 (GCC_SDCC2_APPS_CBCR, GCC_CBCR_CLK_ENABLE);
++  Status = PollRegisterClear (GCC_SDCC2_APPS_CBCR, GCC_CBCR_CLK_OFF, POLL_TIMEOUT_US);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_WARN, "SdhciMsm: gcc_sdcc2_apps_clk did not come up\n"));
++    return Status;
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SdhciMsmCapability (
++  IN      EFI_HANDLE  ControllerHandle,
++  IN      UINT8       Slot,
++  IN OUT  VOID        *SdMmcHcSlotCapability,
++  IN OUT  UINT32      *BaseClkFreq
++  )
++{
++  UINT64   Cap;
++  BOOLEAN  GpioCardPresent;
++  BOOLEAN  HcCardPresent;
++
++  if ((ControllerHandle != mSdhciHandle) || (Slot != 0)) {
++    return EFI_SUCCESS;
++  }
++
++  if ((SdMmcHcSlotCapability == NULL) || (BaseClkFreq == NULL)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  CopyMem (&Cap, SdMmcHcSlotCapability, sizeof (Cap));
++
++  /*
++   * Stay strictly in 3.3 V 4-bit DS/HS mode using the 19.2 MHz XO source:
++   * - No 1.8 V signaling switch (requires PMIC RPMh control of vreg_l6c and
++   *   keeps the BayHub BH201 redriver out of 1.8 V SDR104 state).
++   * - No SDR50/SDR104/DDR50 analog DLL tuning.
++   */
++  Cap &= ~(SDHCI_CAP_BUS_WIDTH8 |
++           SDHCI_CAP_VOLTAGE_18 |
++           SDHCI_CAP_SDR50      |
++           SDHCI_CAP_SDR104     |
++           SDHCI_CAP_DDR50      |
++           SDHCI_CAP_DRV_TYPES);
++
++  /*
++   * Card detect on TB371FC is wired to TLMM GPIO 14 (active high).
++   * In QEMU both PRESENT_STATE[16] and GPIO 14 track card insertion.
++   * On real hardware, if GPIO 14 reports a card present while internal
++   * PRESENT_STATE[16] is unwired (0), treat the slot as present so
++   * SdMmcPciHcDxe probes the card.
++   */
++  GpioCardPresent = (MmioRead32 (TLMM_GPIO14_IN_OUT) & TLMM_IN_BIT) != 0;
++  HcCardPresent   = (MmioRead32 (SDCC2_BASE + SDHC_PRESENT_STATE) & SDHC_PRESENT_CARD_INS) != 0;
++  DEBUG ((
++    DEBUG_INFO,
++    "SdhciMsm: card detect GPIO14=%d PRESENT_STATE=%d\n",
++    GpioCardPresent ? 1 : 0,
++    HcCardPresent ? 1 : 0
++    ));
++  if (GpioCardPresent && !HcCardPresent) {
++    Cap = (Cap & ~SDHCI_CAP_SLOT_TYPE_MASK) | SDHCI_CAP_SLOT_EMBEDDED;
++  }
++
++  CopyMem (SdMmcHcSlotCapability, &Cap, sizeof (Cap));
++  *BaseClkFreq = 19;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++SdhciMsmNotifyPhase (
++  IN      EFI_HANDLE               ControllerHandle,
++  IN      UINT8                    Slot,
++  IN      EDKII_SD_MMC_PHASE_TYPE  PhaseType,
++  IN OUT  VOID                     *PhaseData
++  )
++{
++  EDKII_SD_MMC_OPERATING_PARAMETERS  *Param;
++
++  if ((ControllerHandle != mSdhciHandle) || (Slot != 0)) {
++    return EFI_SUCCESS;
++  }
++
++  switch (PhaseType) {
++    case EdkiiSdMmcResetPre:
++      break;
++
++    case EdkiiSdMmcResetPost:
++      SdhciMsmHandlePowerIrq ();
++      SdhciMsmProgramVendorDefaults ();
++      break;
++
++    case EdkiiSdMmcInitHostPre:
++      SdhciMsmHandlePowerIrq ();
++      SdhciMsmProgramVendorDefaults ();
++      break;
++
++    case EdkiiSdMmcInitHostPost:
++      SdhciMsmHandlePowerIrq ();
++      break;
++
++    case EdkiiSdMmcUhsSignaling:
++      SdhciMsmHandlePowerIrq ();
++      break;
++
++    case EdkiiSdMmcSwitchClockFreqPost:
++      break;
++
++    case EdkiiSdMmcGetOperatingParam:
++      if (PhaseData != NULL) {
++        Param                    = (EDKII_SD_MMC_OPERATING_PARAMETERS *)PhaseData;
++        Param->BusWidth          = 4;
++        Param->ClockFreq         = EDKII_SD_MMC_CLOCK_FREQ_IGNORE;
++        Param->DriverStrength.Sd = SdDriverStrengthIgnore;
++      }
++      break;
++
++    default:
++      break;
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC EDKII_SD_MMC_OVERRIDE  mSdMmcOverride = {
++  EDKII_SD_MMC_OVERRIDE_PROTOCOL_VERSION,
++  SdhciMsmCapability,
++  SdhciMsmNotifyPhase
++};
++
++STATIC
++VOID
++EFIAPI
++SdhciMsmExitBootServices (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  /* Leave SDCC2 and the BayHub redriver quiescent for the OS kernel. */
++  MmioWrite16 (SDCC2_BASE + SDHC_CLOCK_CTRL, 0);
++  MmioWrite8 (SDCC2_BASE + SDHC_POWER_CTRL, 0);
++  SdhciMsmHandlePowerIrq ();
++}
++
++EFI_STATUS
++EFIAPI
++SdhciMsmEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++  UINT16      HostVer;
++  UINT32      MciVer;
++
++  Status = SdhciMsmEnableClocks ();
++  if (EFI_ERROR (Status)) {
++    return EFI_SUCCESS;
++  }
++
++  HostVer = MmioRead16 (SDCC2_BASE + SDHC_HOST_VERSION);
++  MciVer  = MmioRead32 (SDCC2_BASE + CORE_MCI_VERSION);
++  if ((HostVer == 0) || (HostVer == 0xFFFFU) || ((HostVer & 0xFFU) < 2U) ||
++      (MciVer == 0) || (MciVer == 0xFFFFFFFFU))
++  {
++    DEBUG ((DEBUG_WARN, "SdhciMsm: unexpected version host=0x%04x mci=0x%08x\n", HostVer, MciVer));
++    return EFI_SUCCESS;
++  }
++
++  DEBUG ((DEBUG_INFO, "SdhciMsm: SM8250 SDCC2 detected (host=0x%04x mci=0x%08x)\n", HostVer, MciVer));
++
++  SdhciMsmProgramVendorDefaults ();
++  SdhciMsmHandlePowerIrq ();
++
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &ImageHandle,
++                  &gEdkiiSdMmcOverrideProtocolGuid,
++                  &mSdMmcOverride,
++                  NULL
++                  );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "SdhciMsm: failed to install SdMmcOverride: %r\n", Status));
++    return Status;
++  }
++
++  Status = RegisterNonDiscoverableMmioDevice (
++             NonDiscoverableDeviceTypeSdhci,
++             NonDiscoverableDeviceDmaTypeNonCoherent,
++             NULL,
++             &mSdhciHandle,
++             1,
++             SDCC2_BASE,
++             SDCC2_SIZE
++             );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "SdhciMsm: failed to register SDCC2 device: %r\n", Status));
++    return Status;
++  }
++
++  gBS->CreateEventEx (
++         EVT_NOTIFY_SIGNAL,
++         TPL_NOTIFY,
++         SdhciMsmExitBootServices,
++         NULL,
++         &gEfiEventExitBootServicesGuid,
++         &mExitBootEvent
++         );
++
++  DEBUG ((DEBUG_INFO, "SdhciMsm: registered SDCC2 at 0x%lx (handle=%p)\n", SDCC2_BASE, mSdhciHandle));
++  return EFI_SUCCESS;
++}
+diff --git a/Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.inf b/Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.inf
+new file mode 100644
+index 0000000..16a66f2
+--- /dev/null
++++ b/Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/SdhciMsmDxe.inf
+@@ -0,0 +1,33 @@
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++[Defines]
++  INF_VERSION                    = 0x00010019
++  BASE_NAME                      = SdhciMsmDxe
++  FILE_GUID                      = 7c4b9e21-8f34-4a12-9b6d-3e5f1a2c8d07
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = SdhciMsmEntry
++
++[Sources]
++  SdhciMsmDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  IoLib
++  NonDiscoverableDeviceRegistrationLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++
++[Protocols]
++  gEdkiiSdMmcOverrideProtocolGuid
++
++[Guids]
++  gEfiEventExitBootServicesGuid
++
++[Depex]
++  TRUE
+-- 
+2.43.0
+

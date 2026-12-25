@@ -1,6 +1,6 @@
 # UEFI, Secure Boot and a TPM
 
-Idea of the user, 2026-12-24. **State (2026-12-25): the tablet's own kernel starts through it on QEMU with Secure Boot on. Nothing has been started on the tablet.** What a first start needs is [below](#a-first-start-on-the-tablet).
+Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). Nothing has been started on the tablet.** What a first start needs is [below](#a-first-start-on-the-tablet).
 
 ## What exists
 
@@ -13,13 +13,16 @@ The [Renegade Project](https://github.com/edk2-porting/edk2-msm) (EDK2 for Snapd
 | `0001-*.patch` | The memory map of the 8 GB tablet |
 | `0002-*.patch` | `tb371fc-min`, a small image for a first start, from source only |
 | `0003-*.patch` | A library without which no target builds with Secure Boot |
-| `build.sh` | Gets the sources, builds the small image, makes test keys and the disk |
+| `0004-*.patch` | Source-only SM8250 SDCC2 (microSD) storage driver (`SdhciMsmDxe` + EDK2 `SdMmcPciHcDxe`/`SdDxe`) and GCC MMIO map |
+| `edk2-patches/0001-*.patch` | Upstream EDK2 fix: preserve OCR across inquiry/init `ACMD41` in `SdCardIdentification` |
+| `build.sh` | Gets the sources, builds the small image, makes test keys, ramdisk FAT images and GPT SD card images |
 | `check-map.py` | Checks the map against the memory of the tablet. `build.sh` stops if it fails |
 
 ```sh
-uefi/build.sh keys KEYS                     # test keys; keep them out of git
-uefi/build.sh build --keys KEYS             # uefi-work/out/uefi.kernel.gz; without --keys: no Secure Boot
-uefi/build.sh disk LINUX.efi uefi.disk KEYS # the "ramdisk", with the signed kernel
+uefi/build.sh keys KEYS                        # test keys; keep them out of git
+uefi/build.sh build --keys KEYS                # uefi-work/out/uefi.kernel.gz; without --keys: no Secure Boot
+uefi/build.sh disk LINUX.efi uefi.disk KEYS    # the "ramdisk", with the signed kernel
+uefi/build.sh sdcard LINUX.efi sd.img KEYS     # GPT SD card image (FAT32 ESP) with the signed kernel
 tools/pack.py pack --kernel uefi-work/out/uefi.kernel.gz --ramdisk uefi.disk --dtb BOARD.dtb --output uefi.img
 ```
 
@@ -27,7 +30,7 @@ tools/pack.py pack --kernel uefi-work/out/uefi.kernel.gz --ramdisk uefi.disk --d
 
 | Use | Value |
 |---|---|
-| Boot menu, and any system with a standard EFI loader | Real, but not with the small image: it has no driver for storage, keys or USB |
+| Boot menu, and any system with a standard EFI loader | microSD (SDCC2) storage works from source on QEMU; still no driver for UFS, keys, touch or USB, so no interactive menu yet |
 | Secure Boot | Real check of the kernel's signature with our own keys. **Weak root:** the boot loader is unlocked, so the UEFI image itself, with the keys in it, can be replaced |
 | TPM 2.0 | [For virtual machines only](#a-software-tpm). No protection for the tablet |
 | UniXNU | Perhaps the EFI environment for the loader. macOS does not use a TPM |
@@ -76,12 +79,39 @@ So the full target can not be called safe for UFS and RPMB, and a first start sh
 
 ## The small image
 
-Only source code. No driver for UFS, SD card, USB, keys, PMIC, SCM or TrustZone; one kind of call into the secure world, PSCI for the restart. **It has no code that could write to UFS or RPMB.** It starts `EFI/BOOT/BOOTAA64.EFI` from the ramdisk of the boot image, which it can only read.
+Only source code. Includes a source-only SM8250 SDCC2 (microSD) driver, and still no driver for UFS, USB, keys, PMIC, SCM or TrustZone; one kind of call into the secure world, PSCI for the restart. **It has no code that could touch UFS or RPMB.** It connects SDCC2 (when present) and the boot-image ramdisk, then starts `EFI/BOOT/BOOTAA64.EFI` from any discovered FAT file system (GPT/MBR ESP on microSD, or the read-only boot-image ramdisk).
 
 - Variables live in memory. With `--keys`, PK, KEK and db are therefore enrolled at every start. If that fails, nothing is started.
 - With Secure Boot the command line of the boot image is dropped, since it is not signed. The kernel needs a built-in one. The device tree is not signed either.
 - If nothing can be started, it restarts after 20 s.
 - There is no ACPI, so it is for Linux with our device tree, not for Windows.
+
+## Storage driver from source (SDCC2 / microSD)
+
+Issue #20 requires storage support built strictly from source, without the unlicensed binary drivers from `edk2-msm-binary` and without touching RPMB. Because Fedora's root file system and kernel live on the microSD card and SDHCI is an open specification with no RPMB partition, `tb371fc-min` implements **SM8250 SDCC2 (`sdhc_2`, `0x08804000`)** first and intentionally leaves UFS (`0x01d84000`) untouched.
+
+### Architecture (BSD-2-Clause-Patent, pure source)
+
+- **`SdhciMsmDxe`** (`Platform/Lenovo/sm8250/tb371fc-min/SdhciMsmDxe/`, original source):
+  - Maps SM8250 GCC (`0x00100000`, 2 MiB) in `PlatformMemoryMapLib.c` (no change to RAM ranges; `check-map.py` stays at 29 ranges, 0 faults).
+  - Enables `gcc_sdcc2_ahb_clk` (`0x00114008`) and `gcc_sdcc2_apps_clk` (`0x00114004`) using XO 19.2 MHz (`0x00114010` = `0x1`, `0x0011400c` update). If `gcc_sdcc2_ahb_clk` `CLK_OFF` does not clear (e.g. QEMU without `sdcc2-reference=on`), the driver skips registration cleanly without touching `0x08804000`.
+  - Verifies `SDHC_HOST_VERSION` (`0x0fe`) and `CORE_MCI_VERSION` (`0x318`), programs MSM v5 `CORE_VENDOR_SPEC` (`0x20c` = `0xa1c`) and `CORE_PWRCTL_MASK` (`0x244` = `0xf`), and handles the MSM `PWRCTL` handshake (`0x240`/`0x248`/`0x24c`) on reset, power-on, and `ExitBootServices`.
+  - Switches TLMM GPIO 75 (`0x0f54b000`, BayHub BH201 microSD redriver power enable, active high) on `BUS_ON`/`BUS_OFF` with the 100 ms post-power-on delay (`post-power-on-delay-ms`), and reads TLMM GPIO 14 (`0x0f90e004`, card detect, active high) as fallback when internal `PRESENT_STATE[16]` is unwired.
+  - Installs `EDKII_SD_MMC_OVERRIDE_PROTOCOL` to keep the bus strictly in 3.3 V 4-bit DS/HS mode at the 19.2 MHz XO clock (no 1.8 V signaling switch and no analog DLL tuning) and registers `0x08804000` (`0x1000` bytes) via `NonDiscoverableDeviceRegistrationLib`.
+  - On `ExitBootServices`, stops SD clock/bus power, acknowledges `BUS_OFF`, and lowers GPIO 75 so Linux takes over from a clean 3.3 V quiescent state.
+- **EDK2 upstream drivers**: `NonDiscoverablePciDeviceDxe`, `SdMmcPciHcDxe`, and `SdDxe`, feeding the existing `DiskIoDxe`, `PartitionDxe`, and `FatDxe`.
+- **EDK2 `SdDevice.c` fix** (`uefi/edk2-patches/0001-*.patch`): removes a redundant `Ocr = 0` before the `ACMD41` initialization loop in pinned EDK2 `e7aac7fc` so step 5 sends the voltage window returned by step 4 (required by SD Physical Layer Spec 3.01 and QEMU's `sd-card`).
+
+### Hardware initialization boundary (real tablet vs. QEMU)
+
+| Resource | Handled by `SdhciMsmDxe` | Notes for real tablet first start |
+|---|---|---|
+| GCC SDCC2 clocks (`0x00114000`–`0x00114010`) | Yes (XO 19.2 MHz, bypass /1) | Matches `gcc-sm8250.c`; no PLL reprogramming needed for 3.3 V DS/HS |
+| SDCC2 standard + MSM v5 registers (`0x08804000`) | Yes (`PWRCTL`, `VENDOR_SPEC`, SDHCI v3) | Stays at 3.3 V 4-bit DS/HS; no 1.8 V switch or DLL tuning |
+| TLMM GPIO 14 (CD, `0x0f90e000`) & GPIO 75 (BH201 power, `0x0f54b000`) | Yes | Active high per `sm8250-lenovo-tb371fc.dts` |
+| PMIC rails `vreg_l9c_2p7` (`vmmc`) & `vreg_l6c_2p9` (`vqmmc`) | **No** (no RPMh/SPMI driver) | Depends on ABL leaving the rails on, or a future source-only RPMh/VRM driver. Not yet tested on physical hardware |
+| `sdc2` pad pinctrl (`SDC2_CTL` at `0x0f9b7000`) | **No** (left as ABL configured) | Drive strength / pull-ups on clk/cmd/data depend on ABL state until verified on hardware |
+| UFS (`0x01d84000`) & RPMB | **Never touched** | Zero UFS, SCM, or TrustZone calls in `tb371fc-min` |
 
 ## Tested in QEMU (2026-12-24)
 
@@ -116,6 +146,24 @@ The kernel, modules and ramdisk of image `sel2`, with the ramdisk and `configs/c
 The kernel is 66 MB, the FAT disk 68 MB, the UEFI 0.5 MB: a boot image of these stays under the 99 MiB of `recovery_a`. How to build it: [`uefi/kernel.sh`](../uefi/kernel.sh). (Run as it is on 2026-12-25; the kernel that it built, signed with `uefi/build.sh disk`, started under Secure Boot on QEMU and reached `/init`.)
 
 If the kernel prints nothing: `console=tty0` is the panel. Add `console=ttyMSM0,115200 earlycon` for QEMU, or read the log from the memory: the monitor's `memsave` on the address in `log_buf` (from `System.map`) also works after a panic.
+
+
+### SDCC2 microSD storage driver in QEMU (2026-12-26)
+
+Tested on `cyjin-yl/qemu-tb371fc@8fc90e42` (CI run `51803503709`) with `-M tb371fc,sdcc2-reference=on` (8 GB RAM, `-d guest_errors`, zero `qcom-sm8250-sdhci` guest errors), using a minimal arm64 Linux 6.12.10 EFI kernel with built-in `/init` reading `efivarfs`:
+
+| Test | Command / Setup | Result |
+|---|---|---|
+| Signed kernel on GPT FAT32 SD card (EL2) | `uefi/build.sh sdcard ... KEYS`, no `-initrd`, `-device sd-card,drive=sd0` | SDCC2 detected (`host=0x2402 mci=0x10000071`), GPT ESP mounted (`SD(0x0)/HD(1,GPT,...)`), Secure Boot verified, `ExitBootServices` quiesced SDCC2, `/init` reached (`USERSPACE UP`, `SecureBoot efivar=1`) |
+| Signed kernel on GPT FAT32 SD card (EL1) | Same with `boot-el=1` (matching ABL handoff) | Verified and started; `/init` reached (`USERSPACE UP`, `SecureBoot efivar=1`) |
+| Unsigned kernel on GPT SD card | `uefi/build.sh sdcard` without keys | Refused (`Access Denied`), restart after 20 s; kernel not started |
+| Tampered kernel on GPT SD card | Signed image with 1 byte flipped | Refused (`Access Denied`), restart after 20 s; kernel not started |
+| Wrong-key signed kernel on GPT SD card | Signed with a separate test key not in `db` | Refused (`Access Denied`), restart after 20 s; kernel not started |
+| Regression: ramdisk without `sdcc2-reference` | `-M tb371fc -initrd uefi.disk` | `SdhciMsmDxe` skips cleanly on gated `gcc_sdcc2_ahb_clk`; ramdisk kernel verified and reached `/init` (`SecureBoot efivar=1`) |
+| Regression: empty SD slot + ramdisk | `-M tb371fc,sdcc2-reference=on -initrd uefi.disk` | `GPIO14=0 PRESENT_STATE=0`, falls back to ramdisk; reached `/init` (`SecureBoot efivar=1`) |
+| Regression: `uefi/kernel.sh` + `sdcard` | Kernel built via `uefi/kernel.sh`, signed into GPT SD card | Verified and reached `/init` (`SecureBoot efivar=1`) |
+
+**Not yet verified on the physical tablet:** whether ABL leaves `vreg_l9c_2p7`/`vreg_l6c_2p9` powered and `sdc2` pins configured at 3.3 V before handing over to UEFI, how the physical BayHub BH201 redriver behaves on cold boot vs. kexec, and real-silicon SDCC2 timing/card-detect electrical behavior.
 
 **QEMU can not show:** whether a range is really locked by the hypervisor or the secure world, how the real boot loader leaves caches, watchdog and panel, reading ahead by the CPU, and anything the binary drivers do.
 

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tb371fc-uefi <noreply@tb371fc.local>
+Date: Fri, 25 Dec 2026 16:44:25 +0000
+Subject: [PATCH] MdeModulePkg/SdMmcPciHcDxe: preserve OCR across ACMD41 in
+ SdCardIdentification
+
+Step 4 of SdCardIdentification sends an inquiry ACMD41 (VoltageWindow=0)
+and stores the card's supported OCR in Ocr. Step 5 then erroneously reset
+Ocr = 0 before entering the initialization loop, causing a second inquiry
+ACMD41 with VoltageWindow=0; if the card already reports CARD_POWER_UP
+(BIT31) set, the loop exits without ever sending a valid voltage window and
+CMD2 fails with the card still in idle state.
+
+Drop the redundant Ocr = 0 so step 5 sends the OCR voltage window returned
+by step 4 (matching upstream EDK2 and SD Physical Layer Spec 3.01).
+---
+ MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdDevice.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdDevice.c b/MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdDevice.c
+index 8bf452e..40007ff 100644
+--- a/MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdDevice.c
++++ b/MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdDevice.c
+@@ -1325,7 +1325,6 @@ Voltage33Retry:
+   //    Note here we only support the cards complied with SD physical
+   //    layer simplified spec version 2.0 and version 3.0 and above.
+   //
+-  Ocr   = 0;
+   Retry = 0;
+   do {
+     Status = SdCardSendOpCond (PassThru, Slot, 0, Ocr, S18r, Xpc, TRUE, &Ocr);
+-- 
+2.43.0
+
