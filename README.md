@@ -66,6 +66,7 @@ BUSYBOX=busybox BOOTMENU=tools/tb-bootmenu/target/aarch64-unknown-linux-musl/rel
 tools/mkimage.sh out ramdisk.cpio.gz tb371fc-recovery.img # under 99 MiB, for recovery_a
 ```
 
+- **Without a kernel build:** the [releases](https://github.com/cyjin-yl/tb371fc-mainline/releases) have the kernel with its modules, the boot menu and the changed Fedora packages. Unpack the kernel to `out` and go on with `extract-firmware.sh`. A complete boot image cannot be offered, because it holds the firmware of a tablet.
 - **Flashing** goes only to `recovery_a`, following [device-testing](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/device-testing.md). That means a backup first, then a read-back with sha256.
 - **The boot menu** then starts a system from the microSD card. That system gets this build's modules and firmware read-only.
 
