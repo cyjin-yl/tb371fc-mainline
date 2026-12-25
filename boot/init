@@ -235,6 +235,9 @@ rootboot() {
 	if [ -d /newroot/mnt/sd ]; then mount --move /sd /newroot/mnt/sd; else umount /sd; fi
 	kill -9 -1
 	sleep 1
+	# An initrd of a distribution has this directory. Without it LVM's service makes
+	# it, with LVM's SELinux label, and ALSA may not lock there
+	mkdir -p /run/lock
 	mkdir -p /newroot/run && mount --move /run /newroot/run
 	exec switch_root /newroot /sbin/init
 }
