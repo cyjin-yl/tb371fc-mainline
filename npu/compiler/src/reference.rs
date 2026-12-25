@@ -98,11 +98,26 @@ pub fn run_tensors(
             bytes[step.to] = 2;
         }
         let result = one(l, i, &f, plan, rounding, &data, bytes[step.from[0]]).map_err(|e| at_step(l, i, e))?;
-        // A part of a concat is only some of the channels.
+        // A part of a concat is only some of the channels; scatter places pixels on a strided grid.
         let (o, all) = (step.shape.o as usize, l.tensors[step.to].size.2 as usize);
         let first = step.group as usize * 32;
-        for (to, from) in data[step.to].chunks_mut(all).zip(result.chunks(o)) {
-            to[first..first + o].copy_from_slice(from);
+        if let Some(sc) = step.scatter {
+            let (sh, sw) = (step.shape.oh as usize, step.shape.ow as usize);
+            let tw = sc.target_w as usize;
+            let dst = &mut data[step.to];
+            for y in 0..sh {
+                let oy = y * sc.sy as usize + sc.py as usize;
+                for x in 0..sw {
+                    let ox = x * sc.sx as usize + sc.px as usize;
+                    let src_at = (y * sw + x) * o;
+                    let dst_at = (oy * tw + ox) * all + first;
+                    dst[dst_at..dst_at + o].copy_from_slice(&result[src_at..src_at + o]);
+                }
+            }
+        } else {
+            for (to, from) in data[step.to].chunks_mut(all).zip(result.chunks(o)) {
+                to[first..first + o].copy_from_slice(from);
+            }
         }
     }
     Ok((data, bytes))

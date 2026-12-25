@@ -25,6 +25,17 @@ pub struct Tensor {
     pub place: Place,
 }
 
+/// Spatial scatter placement into a joint output tensor:
+/// step pixel `(y, x)` lands at `(y * sy + py, x * sx + px)` in a tensor of width `target_w`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scatter {
+    pub sy: u32,
+    pub sx: u32,
+    pub py: u32,
+    pub px: u32,
+    pub target_w: u32,
+}
+
 /// One operation of the file. The form for few channels makes two layers of it.
 #[derive(Debug, Clone)]
 pub struct Step<'a> {
@@ -36,6 +47,8 @@ pub struct Step<'a> {
     pub to: usize,
     /// First depth group of the result in the tensor `to`.
     pub group: u32,
+    /// Optional spatial scatter placement into `to`.
+    pub scatter: Option<Scatter>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +70,7 @@ impl Lowered<'_> {
         self.tensors.push(self.tensors[from]);
         self.tensors[from].place = Place::Between;
         let shape = copy().shape(self.tensors[from].size)?;
-        self.steps.push(Step { layer, shape, weights: None, from: vec![from], to, group: 0 });
+        self.steps.push(Step { layer, shape, weights: None, from: vec![from], to, group: 0, scatter: None });
         Ok(self)
     }
 }
@@ -99,7 +112,7 @@ impl Joint {
                     Op::Conv { .. } | Op::Depthwise { .. } | Op::Select { .. } => true,
                     Op::MaxPool | Op::AvgPool | Op::Copy { .. } => sizes[t].range == range,
                     // They do not write rows.
-                    Op::Add { .. } | Op::Concat => false,
+                    Op::Add { .. } | Op::Concat | Op::Interleave { .. } => false,
                 }
         });
         let direct = direct.collect();
@@ -113,6 +126,84 @@ impl Joint {
             tensors.push(Tensor { size, range: self.range, place: Place::Between });
             tensors.len() - 1
         })
+    }
+}
+
+/// Spatial interleave: which phase tensors write directly into the joint tensor.
+struct InterleaveJoint {
+    range: Range,
+    sy: u32,
+    sx: u32,
+    size: (u32, u32, u32),
+    direct: Vec<bool>,
+    tensor: Option<usize>,
+}
+
+impl InterleaveJoint {
+    fn new(
+        graph: &Graph,
+        l: &Layer,
+        sy: u32,
+        sx: u32,
+        oh: u32,
+        ow: u32,
+        sizes: &[Input],
+        readers: &[usize],
+    ) -> Result<InterleaveJoint> {
+        let mut range = sizes[l.from[0]].range;
+        let d = sizes[l.from[0]].size.2;
+        for &t in &l.from {
+            let s = &sizes[t];
+            range = Range { min: range.min.min(s.range.min), max: range.max.max(s.range.max) };
+        }
+        let direct = l
+            .from
+            .iter()
+            .map(|&t| {
+                let Some(from) = t.checked_sub(graph.inputs.len()) else { return false };
+                if readers[t] != 1 {
+                    return false;
+                }
+                let src_layer = &graph.layers[from];
+                let w_sub = sizes[t].size.1;
+                match src_layer.op {
+                    Op::Conv { .. } => {
+                        if sx > 1 {
+                            let in_d = up(sizes[src_layer.from[0]].size.2, 32);
+                            let k_area = src_layer.kernel.0 * src_layer.kernel.1;
+                            let small_only = k_area == 1 && in_d <= 2;
+                            if (small_only && w_sub > 53) || w_sub > 151 {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    Op::Depthwise { .. } => sx == 1 || w_sub <= 197,
+                    Op::Select { .. } => {
+                        let in_d = up(sizes[src_layer.from[0]].size.2, 32);
+                        sx == 1 || (w_sub <= 53 || (in_d > 2 && w_sub <= 151))
+                    }
+                    Op::MaxPool | Op::AvgPool | Op::Copy { .. } => {
+                        sizes[t].range == range && (sx == 1 || w_sub <= 193)
+                    }
+                    Op::Add { .. } | Op::Concat | Op::Interleave { .. } => false,
+                }
+            })
+            .collect();
+        Ok(InterleaveJoint { range, sy, sx, size: (oh, ow, d), direct, tensor: None })
+    }
+
+    fn tensor(&mut self, tensors: &mut Vec<Tensor>) -> usize {
+        *self.tensor.get_or_insert_with(|| {
+            tensors.push(Tensor { size: self.size, range: self.range, place: Place::Between });
+            tensors.len() - 1
+        })
+    }
+
+    fn scatter_for(&self, k: usize) -> Scatter {
+        let py = (k as u32) / self.sx;
+        let px = (k as u32) % self.sx;
+        Scatter { sy: self.sy, sx: self.sx, py, px, target_w: self.size.1 }
     }
 }
 
@@ -142,6 +233,10 @@ pub fn sizes(graph: &Graph) -> Result<Vec<Input>> {
             let count = match l.op {
                 Op::Add { .. } => 2..=2,
                 Op::Concat => 2..=usize::MAX,
+                Op::Interleave { sy, sx, .. } => {
+                    let n = (sy as usize).saturating_mul(sx as usize);
+                    n..=n
+                }
                 _ => 1..=1,
             };
             if !count.contains(&l.from.len()) {
@@ -176,6 +271,29 @@ pub fn sizes(graph: &Graph) -> Result<Vec<Input>> {
                     }
                     return Ok(Input { size: (h, w, channels.len() as u32), range });
                 }
+                Op::Interleave { sy, sx, oh, ow } => {
+                    let (sy, sx, oh, ow) = (*sy, *sx, *oh, *ow);
+                    if sy == 0 || sx == 0 || oh < sy || ow < sx || oh > MAX_SIDE || ow > MAX_SIDE {
+                        fail!("interleave bad stride {sy},{sx} or size {oh},{ow}");
+                    }
+                    for py in 0..sy {
+                        for px in 0..sx {
+                            let idx = (py * sx + px) as usize;
+                            let t = all[l.from[idx]];
+                            let exp_h = up(oh - py, sy);
+                            let exp_w = up(ow - px, sx);
+                            if t.size != (exp_h, exp_w, d) {
+                                fail!(
+                                    "interleave phase ({py},{px}) has size {:?}, expected ({exp_h},{exp_w},{d})",
+                                    t.size
+                                );
+                            }
+                            range.min = range.min.min(t.range.min);
+                            range.max = range.max.max(t.range.max);
+                        }
+                    }
+                    return Ok(Input { size: (oh, ow, d), range });
+                }
                 Op::MaxPool | Op::AvgPool => {}
             }
             let s = l.shape(first.size)?;
@@ -200,7 +318,14 @@ impl<'a> Lower<'a> {
         self.out.tensors.len() - 1
     }
 
-    fn step(&mut self, l: Cow<'a, Layer>, from: Vec<usize>, to: usize, group: u32) -> Result<()> {
+    fn step(
+        &mut self,
+        l: Cow<'a, Layer>,
+        from: Vec<usize>,
+        to: usize,
+        group: u32,
+        scatter: Option<Scatter>,
+    ) -> Result<()> {
         let shape = l.shape(self.out.tensors[from[0]].size)?;
         let weights = match l {
             Cow::Borrowed(l) => l.op.weights().map(Cow::Borrowed),
@@ -209,12 +334,12 @@ impl<'a> Lower<'a> {
                 _ => None,
             },
         };
-        self.out.steps.push(Step { layer: self.layer, shape, weights, from, to, group });
+        self.out.steps.push(Step { layer: self.layer, shape, weights, from, to, group, scatter });
         Ok(())
     }
 
-    fn copy(&mut self, from: usize, to: usize, group: u32) -> Result<()> {
-        self.step(Cow::Owned(copy()), vec![from], to, group)
+    fn copy(&mut self, from: usize, to: usize, group: u32, scatter: Option<Scatter>) -> Result<()> {
+        self.step(Cow::Owned(copy()), vec![from], to, group, scatter)
     }
 }
 
@@ -232,17 +357,30 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
         }
     }
     let mut joints: Vec<Option<Joint>> = Vec::new();
-    // For each tensor: the concat that it is written into, and its place in the list there.
-    let mut into = vec![None; sizes.len()];
+    let mut ileaves: Vec<Option<InterleaveJoint>> = Vec::new();
+    #[derive(Clone, Copy)]
+    enum Into {
+        Concat(usize, usize),
+        Interleave(usize, usize),
+    }
+    let mut into: Vec<Option<Into>> = vec![None; sizes.len()];
     for (i, l) in graph.layers.iter().enumerate() {
         joints.push(None);
+        ileaves.push(None);
         if l.op == Op::Concat {
             let j = Joint::new(graph, l, &sizes, &readers)
                 .map_err(|e| Error(format!("layer {i}: {e}")))?;
             for (k, &t) in l.from.iter().enumerate().filter(|(k, _)| j.direct[*k]) {
-                into[t] = Some((i, k));
+                into[t] = Some(Into::Concat(i, k));
             }
             joints[i] = Some(j);
+        } else if let Op::Interleave { sy, sx, oh, ow } = l.op {
+            let ij = InterleaveJoint::new(graph, l, sy, sx, oh, ow, &sizes, &readers)
+                .map_err(|e| Error(format!("layer {i}: {e}")))?;
+            for (k, &t) in l.from.iter().enumerate().filter(|(k, _)| ij.direct[*k]) {
+                into[t] = Some(Into::Interleave(i, k));
+            }
+            ileaves[i] = Some(ij);
         }
     }
 
@@ -277,7 +415,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 let joint = j.tensor(&mut w.out.tensors);
                 for (k, &t) in l.from.iter().enumerate() {
                     if !j.direct[k] {
-                        w.copy(now[t], joint, j.groups[k])?;
+                        w.copy(now[t], joint, j.groups[k], None)?;
                     }
                 }
                 let depths = l.from.iter().map(|&t| sizes[t].size.2);
@@ -297,7 +435,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                         .collect();
                     let to = w.tensor(sizes[first + i], last);
                     let close = gather(&from, j.all * 32, j.range);
-                    w.step(Cow::Owned(close), vec![joint], to, 0)?;
+                    w.step(Cow::Owned(close), vec![joint], to, 0, None)?;
                     return Ok(to);
                 }
                 w.out.tensors[joint].size.2 = sizes[first + i].size.2;
@@ -305,15 +443,33 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                     return Ok(joint);
                 }
                 let to = w.tensor(sizes[first + i], true);
-                w.copy(joint, to, 0)?;
+                w.copy(joint, to, 0, None)?;
+                return Ok(to);
+            }
+            if let Some(ij) = &mut ileaves[i] {
+                let joint = ij.tensor(&mut w.out.tensors);
+                for (k, &t) in l.from.iter().enumerate() {
+                    if !ij.direct[k] {
+                        w.copy(now[t], joint, 0, Some(ij.scatter_for(k)))?;
+                    }
+                }
+                if !last {
+                    return Ok(joint);
+                }
+                let to = w.tensor(sizes[first + i], true);
+                w.copy(joint, to, 0, None)?;
                 return Ok(to);
             }
             if let Op::Select { channels } = &l.op {
-                let (to, group) = match into[first + i] {
-                    None => (w.tensor(sizes[first + i], last), 0),
-                    Some((c, k)) => {
+                let (to, group, scatter) = match into[first + i] {
+                    None => (w.tensor(sizes[first + i], last), 0, None),
+                    Some(Into::Concat(c, k)) => {
                         let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
-                        (j.tensor(&mut w.out.tensors), j.groups[k])
+                        (j.tensor(&mut w.out.tensors), j.groups[k], None)
+                    }
+                    Some(Into::Interleave(c, k)) => {
+                        let Some(ij): &mut Option<InterleaveJoint> = &mut ileaves[c] else { fail!("no interleave") };
+                        (ij.tensor(&mut w.out.tensors), 0, Some(ij.scatter_for(k)))
                     }
                 };
                 let (src_tensor, src_inputs, range, mapped) = if let Some((joint, all_c, jrange, slot_map)) =
@@ -326,14 +482,15 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                     (src, w.out.tensors[src].size.2, sizes[l.from[0]].range, channels.clone())
                 };
                 let out_range = match into[first + i] {
-                    Some((c, _)) => joints[c].as_ref().map_or(range, |j| j.range),
+                    Some(Into::Concat(c, _)) => joints[c].as_ref().map_or(range, |j| j.range),
+                    Some(Into::Interleave(c, _)) => ileaves[c].as_ref().map_or(range, |j| j.range),
                     None => range,
                 };
                 let mut g_layer = gather(&mapped, src_inputs, out_range);
                 if let Op::Conv { out, .. } = &mut g_layer.op {
                     *out = out_range;
                 }
-                w.step(Cow::Owned(g_layer), vec![src_tensor], to, group)?;
+                w.step(Cow::Owned(g_layer), vec![src_tensor], to, group, scatter)?;
                 return Ok(to);
             }
             let mut from: Vec<usize> = l.from.iter().map(|&t| now[t]).collect();
@@ -342,24 +499,28 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 for (t, &g) in from.iter_mut().zip(&l.from) {
                     if matches!(w.out.tensors[*t].place, Place::Input(_)) {
                         let to = w.tensor(sizes[g], false);
-                        w.copy(*t, to, 0)?;
+                        w.copy(*t, to, 0, None)?;
                         *t = to;
                     }
                 }
                 if from[0] == from[1] {
                     let to = w.tensor(sizes[l.from[1]], false);
-                    w.copy(from[1], to, 0)?;
+                    w.copy(from[1], to, 0, None)?;
                     from[1] = to;
                 }
             }
-            let (to, group) = match into[first + i] {
-                None => (w.tensor(sizes[first + i], last), 0),
-                Some((c, k)) => {
+            let (to, group, scatter) = match into[first + i] {
+                None => (w.tensor(sizes[first + i], last), 0, None),
+                Some(Into::Concat(c, k)) => {
                     let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
-                    (j.tensor(&mut w.out.tensors), j.groups[k])
+                    (j.tensor(&mut w.out.tensors), j.groups[k], None)
+                }
+                Some(Into::Interleave(c, k)) => {
+                    let Some(ij): &mut Option<InterleaveJoint> = &mut ileaves[c] else { fail!("no interleave") };
+                    (ij.tensor(&mut w.out.tensors), 0, Some(ij.scatter_for(k)))
                 }
             };
-            w.step(Cow::Borrowed(l), from, to, group)?;
+            w.step(Cow::Borrowed(l), from, to, group, scatter)?;
             Ok(to)
         };
         now.push(one().map_err(|e| Error(format!("layer {i}: {e}")))?);

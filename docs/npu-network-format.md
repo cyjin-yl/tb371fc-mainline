@@ -415,6 +415,14 @@ in one part:
 First slot: ow*yt*T + O in A and B, O in C and D (B and D also set 0x10000000). The slots before it hold the
 bias (4 slots of 32 bytes for each group, but counted as one row: O rows) and, in A and B, the sums.
 
+**Strided spatial scatter (hardware-verified, 2026-12-26).** An output transfer block can write a sub-grid
+`(h_sub, w_sub)` directly into a larger joint tensor of width `target_w` at spatial stride `(sy, sx)` and
+phase `(py, px)` with no extra instruction or copy: set `u[4] = base + ((py * G + g0) * target_w + px) * 32`
+(for output group `g0`), `u[6] = target_w * T` (conv) or `target_w` (other), `u[7] = sx` (forcing `ow = 1`,
+`nx = w_sub` whenever `sx > 1`), `u[8] = target_w * yt * sy * G`, `u[9] = target_w * sy * G`, and
+`u[11] = target_w`. Verified bit-exact on `/dev/accel/accel0` for `copy`, `depthwise`, `avgpool`, and `conv`
+(schedules A, B, and C).
+
 ## Instructions: loops
 
 Four units step through local memory: 0 = input, 1 = weights, 2 = reader of sums (bias first),
@@ -622,7 +630,11 @@ one stream of parts of Y rows, and the ring keeps the old rows.
 * bottom = max(my*Y - top - h, 0). If my > 1, input block: [13] = Y*w*D, [14] = (Y-top)*w*D, [22] = my-1.
 
 P = my*Y*W*e, y2 = ny*yt, nin = min(16, 2048/(Y*W*e)), nw = min(8, 1024/(K*e)), nout = a divisor
-of D*ny*nx with nout*ow*yt <= 1024 (a power of two up to 8 in most samples).
+of D*ny*nx with nout*ow*yt + 4*D <= 1024 (a power of two up to 8 in most samples; hardware testing on
+`16x16x256` with `D = 8, nout = 4` confirmed that the `4*D` bias slots at the base of output SRAM collide
+with the ring if `nout*ow*yt` reaches 1024). Additionally, for `D > 1` or `nx > 1`, `my*Y` must be at least
+`(y2 - 1)*sh + kh` (otherwise multi-group strided depthwise such as `64x64x96 -> 32x32x96` 3x3 stride-2
+underflows its input stream and stalls firmware with status `0x2712`).
 
 If ny = 1: again = (oh <= kh), late = kh. If ny > 1: again = (sh < kh), late = (kh-1)/sh rounded down.
 rows = yt + late if again, else yt.

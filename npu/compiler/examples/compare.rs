@@ -368,6 +368,7 @@ fn kind(g: &Graph) -> usize {
             Op::Add { .. } => 6,
             Op::Concat => 7,
             Op::Select { .. } => 1,
+            Op::Interleave { .. } => 7,
         },
         all if g.inputs.len() == 1 && all.iter().enumerate().all(|(i, l)| l.from == [i]) => 8,
         _ => 9,

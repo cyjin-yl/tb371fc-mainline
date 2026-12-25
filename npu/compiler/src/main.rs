@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Command line of the compiler and runner. See README.md.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -70,7 +71,7 @@ fn best(data: &[u8]) -> String {
 }
 
 /// `given`: inputs for a network with one input. Works for both single-file and multi-file networks.
-fn check_parts(parts: Vec<(Part, String)>, given: &[&str]) -> Result<()> {
+fn check_parts(graph_inputs: &[(u32, u32, u32)], parts: Vec<(Part, String)>, given: &[&str]) -> Result<()> {
     let mut compiled = Vec::with_capacity(parts.len());
     for (p, hash) in &parts {
         let c = p.parsed.compile()?;
@@ -79,7 +80,7 @@ fn check_parts(parts: Vec<(Part, String)>, given: &[&str]) -> Result<()> {
         }
         compiled.push(c);
     }
-    // Five times the data for all inputs of part 0.
+    // Five times the data for all inputs of the graph.
     let own = if given.is_empty() { 5 } else { 0 };
     let mut inputs: Vec<Vec<Vec<u8>>> = (0..own as u32)
         .map(|kind| {
@@ -91,31 +92,43 @@ fn check_parts(parts: Vec<(Part, String)>, given: &[&str]) -> Result<()> {
                     _ => noise(n, 1 + kind + 10 * at),
                 }
             };
-            (0..).zip(&compiled[0].inputs).map(one).collect()
+            (0..).zip(graph_inputs).map(one).collect()
         })
         .collect();
     for path in given {
         inputs.push(vec![read(path)?]);
     }
+    let last_out = parts.last().map_or(0, |(p, _)| p.output);
     let run_soft = |input: &[Vec<u8>], rounding: Rounding| -> Result<Vec<u8>> {
-        let mut cur = input.to_vec();
+        let mut tensors: HashMap<usize, Vec<u8>> = input.iter().cloned().enumerate().collect();
         for ((p, _), c) in parts.iter().zip(&compiled) {
             let (l, _) = p.parsed.steps()?;
-            cur = vec![run_plans(&l, &c.plans, &cur, rounding)?];
+            let p_in: Vec<Vec<u8>> = p.inputs.iter().map(|id| tensors[id].clone()).collect();
+            let out = run_plans(&l, &c.plans, &p_in, rounding)?;
+            tensors.insert(p.output, out);
         }
-        Ok(cur.pop().unwrap_or_default())
+        Ok(tensors.remove(&last_out).unwrap_or_default())
     };
-    let mut cur = inputs.clone();
+    let mut states: Vec<HashMap<usize, Vec<u8>>> =
+        inputs.iter().map(|inp| inp.iter().cloned().enumerate().collect()).collect();
     let mut total_ms = 0.0;
     for (idx, ((p, hash), c)) in parts.iter().zip(&compiled).enumerate() {
         let (l, _) = p.parsed.steps()?;
         let mut npu = device(c, hash)?;
-        let mut next = Vec::with_capacity(cur.len());
-        for input in &cur {
+        for state in &mut states {
+            let p_in: Vec<Vec<u8>> = p.inputs.iter().map(|id| state[id].clone()).collect();
             // Filled with other bytes, to notice places that are not written.
-            let expected = run_plans(&l, &c.plans, input, Rounding::default())?;
+            let expected = run_plans(&l, &c.plans, &p_in, Rounding::default())?;
             npu.fill_output(!expected[0]);
-            next.push(vec![npu.run(input)?]);
+            let out = npu.run(&p_in)?;
+            if parts.len() > 1 {
+                let diff = out.iter().zip(&expected).filter(|(a, b)| a != b).count();
+                let worst = out.iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+                if diff > 0 {
+                    eprintln!("  part {idx} mismatch: {diff} of {} differ, worst {worst}", out.len());
+                }
+            }
+            state.insert(p.output, out);
         }
         let start = Instant::now();
         for _ in 0..20 {
@@ -126,9 +139,9 @@ fn check_parts(parts: Vec<(Part, String)>, given: &[&str]) -> Result<()> {
             println!("part {idx} (from layer {}): {ms:.3} ms for one run", p.first);
         }
         total_ms += ms;
-        cur = next;
     }
-    let results: Vec<Vec<u8>> = cur.into_iter().map(|mut v| v.pop().unwrap_or_default()).collect();
+    let results: Vec<Vec<u8>> =
+        states.into_iter().map(|mut s| s.remove(&last_out).unwrap_or_default()).collect();
     for (i, (input, got)) in inputs.iter().zip(&results).enumerate() {
         if let Some(path) = given.get(i) {
             let expected = run_soft(input, Rounding::default())?;
@@ -280,30 +293,40 @@ fn main_() -> Result<()> {
         ["reference", graph, input, output, ref layers @ ..] if layers.len() < 2 => {
             let parsed = load(graph)?;
             let softmax = softmax(&parsed)?;
-            let mut data = read_all(input)?;
+            let mut tensors: HashMap<usize, Vec<u8>> = read_all(input)?.into_iter().enumerate().collect();
+            let mut last_out = 0;
             for p in parsed.parts()? {
                 let (l, plans) = p.parsed.steps()?;
-                let all = run_layers(&l, &plans, &data, Rounding::default())?;
+                let p_in: Vec<Vec<u8>> = p.inputs.iter().map(|id| tensors[id].clone()).collect();
+                let all = run_layers(&l, &plans, &p_in, Rounding::default())?;
                 if let [dir] = layers {
                     for (i, x) in all.iter().enumerate() {
                         write(Path::new(dir).join(format!("layer{}", p.first + i)), x)?;
                     }
                 }
-                data = all.into_iter().next_back().into_iter().collect();
+                let out = all.into_iter().next_back().unwrap_or_default();
+                tensors.insert(p.output, out);
+                last_out = p.output;
             }
-            finish(softmax, output, &data[0])?;
+            finish(softmax, output, &tensors[&last_out])?;
         }
         ["run", graph, input, output, hashes] => {
             let parsed = load(graph)?;
             let softmax = softmax(&parsed)?;
-            let mut data = read_all(input)?;
+            let mut tensors: HashMap<usize, Vec<u8>> = read_all(input)?.into_iter().enumerate().collect();
+            let mut last_out = 0;
             for (p, hash) in with_hashes(parsed, hashes)? {
-                data = vec![device(&p.parsed.compile()?, &hash)?.run(&data)?];
+                let p_in: Vec<Vec<u8>> = p.inputs.iter().map(|id| tensors[id].clone()).collect();
+                let out = device(&p.parsed.compile()?, &hash)?.run(&p_in)?;
+                tensors.insert(p.output, out);
+                last_out = p.output;
             }
-            finish(softmax, output, &data[0])?;
+            finish(softmax, output, &tensors[&last_out])?;
         }
         ["check", graph, hashes, ref inputs @ ..] => {
-            check_parts(with_hashes(load(graph)?, hashes)?, inputs)?;
+            let parsed = load(graph)?;
+            let graph_inputs: Vec<(u32, u32, u32)> = parsed.graph.inputs.iter().map(|i| i.size).collect();
+            check_parts(&graph_inputs, with_hashes(parsed, hashes)?, inputs)?;
         }
         ["trace", graph, hash, input] => {
             for (p, hash) in with_hashes(load(graph)?, hash)?.into_iter().take(1) {

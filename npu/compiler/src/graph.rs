@@ -68,6 +68,9 @@ pub enum Op {
     Concat,
     /// Select or permute channels of a tensor: output channel `i` is input `channels[i]`.
     Select { channels: Vec<u32> },
+    /// Spatial interleave of `sy * sx` phase tensors into `(oh, ow, C)`.
+    /// Input `py * sx + px` supplies output coordinates `(y * sy + py, x * sx + px)`.
+    Interleave { sy: u32, sx: u32, oh: u32, ow: u32 },
 }
 
 /// Kernel, stride and padding have no meaning for copy, add and concat.
@@ -179,23 +182,40 @@ impl Graph {
         Graph { inputs: vec![Input { size, range }], layers }
     }
 
-    /// Whether the layers from `at` on need nothing but the result of the layer before.
-    pub(crate) fn can_cut(&self, at: usize) -> bool {
-        let last = self.inputs.len() + at - 1;
-        self.layers[at..].iter().flat_map(|l| &l.from).all(|&t| t >= last)
+    /// Whether cutting a part `[from..end)` exports at most its final tensor `end - 1`
+    /// to later layers `end..`. Older tensors (`< inputs.len() + from`) are already
+    /// available in host memory as earlier part outputs or original graph inputs.
+    pub(crate) fn can_cut_from(&self, from: usize, end: usize) -> bool {
+        let start_t = self.inputs.len() + from;
+        let last_t = self.inputs.len() + end - 1;
+        self.layers[end..].iter().flat_map(|l| &l.from).all(|&t| t < start_t || t >= last_t)
     }
 
-    /// Layers `from` to `to` (not included) as a graph of its own. `input` is the
-    /// tensor that the first of them reads, if it is not the first layer of all.
-    pub(crate) fn part(&self, from: usize, to: usize, input: Input) -> Graph {
-        let mut layers = self.layers[from..to].to_vec();
-        let mut inputs = self.inputs.clone();
-        if from > 0 {
-            let before = self.inputs.len() + from - 1;
-            layers.iter_mut().flat_map(|l| &mut l.from).for_each(|t| *t -= before);
-            inputs = vec![input];
+    /// Layers `from..to` as a standalone graph, plus the original tensor indices that feed it.
+    pub(crate) fn part_with(&self, from: usize, to: usize, sizes: &[Input]) -> (Graph, Vec<usize>) {
+        let start_t = self.inputs.len() + from;
+        let mut ext: Vec<usize> = self.layers[from..to]
+            .iter()
+            .flat_map(|l| l.from.iter().copied())
+            .filter(|&t| t < start_t)
+            .collect();
+        ext.sort_unstable();
+        ext.dedup();
+        if from == 0 && ext.len() == self.inputs.len() {
+            ext = (0..self.inputs.len()).collect();
         }
-        Graph { inputs, layers }
+        let inputs: Vec<Input> = ext.iter().map(|&t| sizes[t]).collect();
+        let mut layers = self.layers[from..to].to_vec();
+        for l in &mut layers {
+            for t in &mut l.from {
+                if *t < start_t {
+                    *t = ext.iter().position(|&x| x == *t).expect("external input present");
+                } else {
+                    *t = ext.len() + (*t - start_t);
+                }
+            }
+        }
+        (Graph { inputs, layers }, ext)
     }
 }
 
@@ -248,6 +268,7 @@ impl Layer {
             Op::Add { .. } => Kind::Add,
             Op::Concat => fail!("concat is not a layer of the file"),
             Op::Select { .. } => fail!("select is not a layer of the file"),
+            Op::Interleave { .. } => fail!("interleave is not a layer of the file"),
         };
         let s = Shape { kind, h, w, d, oh, ow, o, kh, kw, sh, sw, top, left, stride: w, bytes: 1 };
         let Some(weights) = self.op.weights() else { return Ok(s) };

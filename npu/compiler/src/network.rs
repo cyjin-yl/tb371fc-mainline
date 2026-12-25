@@ -219,7 +219,19 @@ impl Memory {
         if bytes == 2 && up(tensor.size.2, 32) != s.shape.groups_out() {
             fail!("16 bit values cannot be a part of a concat");
         }
-        if self.0[s.to].replace((z.ox, bytes)).is_some_and(|x| x != (z.ox, bytes)) {
+        let mem_w = match s.scatter {
+            Some(sc) => {
+                if sc.sx > 1 && z.ow != 1 {
+                    fail!("spatial x-scatter requires ow = 1, got {}", z.ow);
+                }
+                if sc.sx == 1 && z.ox != sc.target_w {
+                    fail!("spatial y-scatter output width {} differs from target {}", z.ox, sc.target_w);
+                }
+                sc.target_w
+            }
+            None => z.ox,
+        };
+        if self.0[s.to].replace((mem_w, bytes)).is_some_and(|x| x != (mem_w, bytes)) {
             fail!("the parts of a concat have rows of different length in memory");
         }
         Ok(())
@@ -232,6 +244,9 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
     let shape = memory.shape(l, i)?;
     let geo = plan::check(&shape, &plan)?;
     if plan.schedule == Schedule::Few {
+        if step.scatter.is_some() {
+            fail!("the form for few channels cannot write a scattered output");
+        }
         let t = step.from[0];
         if !matches!(l.tensors[t].place, Place::Input(_)) || l.readers(t).count() > 1 {
             fail!("the form for few channels must be the only one that reads an input of the network");
@@ -240,12 +255,16 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
     memory.write(l, i, &plan, &geo)?;
     let f = factors(l, i, Some(&plan), shape.bytes)?;
     let groups = up(l.tensors[step.to].size.2, 32);
-    for (h, w, g) in [(shape.h, shape.stride, shape.groups_in()), (geo.written, geo.ox, groups)] {
+    let (out_h, out_w) = match step.scatter {
+        Some(sc) => ((geo.written - 1) * sc.sy + sc.py + 1, sc.target_w),
+        None => (geo.written, geo.ox),
+    };
+    for (h, w, g) in [(shape.h, shape.stride, shape.groups_in()), (out_h, out_w, groups)] {
         if u64::from(h) * u64::from(w) * u64::from(g) * 32 > MAX_TENSOR {
             fail!("a tensor is larger than {} MiB", MAX_TENSOR >> 20);
         }
     }
-    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, groups })
+    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, groups, scatter: step.scatter })
 }
 
 /// Code and transfer blocks of a layer.
@@ -428,10 +447,13 @@ pub fn choose(l: &Lowered, memory: &Memory, i: usize) -> Result<LayerPlan> {
     }
     // Only the operations that read rows know what to do with extra columns.
     let to = l.steps[i].to;
-    let exact = l.tensors[to].place == Place::Output
+    let scatter = l.steps[i].scatter;
+    let exact = scatter.is_some()
+        || l.tensors[to].place == Place::Output
         || l.steps.iter().filter(|s| s.to == to).count() > 1
         || l.readers(to).any(|s| s.shape.kind == Kind::Add);
-    plan::choose(&shape, exact)
+    let single_col = scatter.is_some_and(|sc| sc.sx > 1);
+    plan::choose_with(&shape, exact, single_col)
 }
 
 /// Compile with the choices of [`choose`].
@@ -591,6 +613,9 @@ pub fn compile_order(
                 }
                 let real = if k + 1 < count || j.shape.kind == Kind::Add {
                     piece.written
+                } else if let Some(sc) = step.scatter {
+                    let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { 1 };
+                    (l.tensors[step.to].size.0 * sc.target_w * j.groups * 32 * b) as usize
                 } else {
                     let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { 1 };
                     (j.shape.oh * j.geo.ox * j.groups * 32 * b) as usize
@@ -731,7 +756,10 @@ pub fn compile_order(
             let (step, piece) = &pieces[i];
             let s = &l.steps[*step];
             // Only a whole step writes a part of a tensor.
-            let slice = s.group * jobs[*step].geo.ox * 32;
+            let slice = match s.scatter {
+                Some(sc) => ((sc.py * jobs[*step].groups + s.group) * sc.target_w + sc.px) * 32,
+                None => s.group * jobs[*step].geo.ox * 32,
+            };
             let mut offsets = Vec::new();
             for b in &piece.blocks {
                 let offset = block_words.len() as u32 * 4;

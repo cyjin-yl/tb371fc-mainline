@@ -356,6 +356,13 @@ On 2026-12-26, Wave 2 extended `npuc` with per-channel weight quantisation lower
 | TF2 MobileNetV2 1.0 PTQ (`5d313724`) | **4 files** (`59+70+65+16`) / 210 layers / 833 blocks | **0 of 1,001** bytes differ (3/3 inputs) | **15.19–16.20 ms** | Egyptian cat (class 286) |
 | TFHub TF2 ResNet-50 PTQ (`26e94334`) | **4 files** (`62+66+64+25`) / 217 layers / 857 blocks | **0 of 4,004** bytes (`1,001 f32`) differ (3/3 inputs) | **33.27–34.01 ms** | Egyptian cat (0-idx class 285, p=0.549) |
 
+On 2026-12-26, Wave 3 added native strided spatial scatter (`interleave` via output transfer block strides), DAG multi-file partitioning across skip connections, range-changing `PAD`/`PADV2`, `RESIZE_NEAREST_NEIGHBOR`, `RESIZE_BILINEAR` (`align_corners=false/true`, `half_pixel_centers=true`, 1x1 broadcast), `TRANSPOSE_CONV` (per-tensor and per-channel via `sh*sw` phase convolutions), and factored large-kernel global `AVERAGE_POOL_2D` (`kh*kw > 168`). Hardware bring-up of Keras U-Net 128 uncovered two NPU230 Depthwise constraints now enforced in `plan.rs` and documented in `docs/npu-network-format.md`: output SRAM bias reservation (`nout * ow * yt + 4 * D <= 1024`) and multi-group strided row coverage (`my * Y >= (ny * yt - 1) * sh + kh`). All 10 targeted Wave-3 micro-tests (`w3_pad_range`, `w3_resize_nn`, 5 `w3_resize_bil_*` modes, `w3_tconv_pt`, `w3_tconv_pc`, `w3_deeplab_aspp`; 0.21–1.49 ms each) and unmodified Keras MobileNetV2 U-Net 128x128 segmentation ran **100% bit-exact** on `/dev/accel/accel0` (level 4, `debug_map_at=0`, SELinux Enforcing, 0 kernel errors, 0 SMMU faults, 0 SELinux denials):
+
+| Wave-3 network (segmentation / upsampling) | Files / layers / blocks | NPU vs software | Mean latency (20 runs) | Output sanity |
+|---|---|---|---|---|
+| Keras MobileNetV2 U-Net 128x128 (`keras_post_training_unet_mv2_128_quant.tflite`) | **7 DAG files** (4 skip connections) / 294 layers | **0 of 49,152** bytes differ (`dog128.bin`, `in0.bin`) | **16.10–16.71 ms** | **91.39% pixel acc / 77.17% mIoU** on Coral `dog_segmentation.bmp` vs GT mask |
+| DeepLabv3 ASPP head pattern (`w3_deeplab_aspp`) | 1 file / 39 layers / 89 blocks (33x33 global pool + 1x1→33x33 + 33→66 bilinear) | **0 of 457,380** bytes differ (5 inputs) | **1.494 ms** | Exact bit-for-bit match |
+
 ## One interface for Linux and Android
 
 Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody who ports Android to this kernel can use the same driver.
