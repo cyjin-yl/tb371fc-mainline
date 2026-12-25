@@ -1,0 +1,33 @@
+From cd2d219443e38b3ad0bae50e7695df4bce38ca82 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 25 Dec 2026 16:05:45 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: wire charger
+ wdog-bark IRQ
+
+Wire PM8150B MISC bark interrupt (<0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>)
+as wdog-bark on charger@1000 so qcom_pm8150b_charger can service bark
+interrupts when the charger watchdog is enabled.
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index 04414b498..cac350e37 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1730,8 +1730,10 @@ charger: charger@1000 {
+ 			compatible = "qcom,pm8150b-charger";
+ 			reg = <0x1000>;
+ 			interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+-				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>;
+-			interrupt-names = "usbin-plugin", "usbin-src-change";
++				     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
++				     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>;
++			interrupt-names = "usbin-plugin", "usbin-src-change",
++					  "wdog-bark";
+ 			monitored-battery = <&battery>;
+ 			qcom,fuel-gauge = <&fuel_gauge>;
+ 			power-supplies = <&pm8150b_typec>;
+-- 
+2.43.0
+

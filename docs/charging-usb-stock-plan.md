@@ -27,11 +27,25 @@ When the watchdog is armed with `WATCHDOG_TRIGGER_AFP_EN_BIT = 0` and `BITE_WDOG
    - Write `BARK_BITE_WDOG_PET` (`0x1643`) = `0x01` to reset the snarl/bark/bite stage counter.
    - Re-assert `CHARGING_ENABLE_CMD_BIT` (`0x1042` = `0x01`, toggling `0 -> 1` if hardware latches the edge) and verify `CHGR_STATUS_1` leaves `DISABLE_CHARGE`.
 
-### Safe enablement preconditions (not armed in this PR)
-1. **Never set `WATCHDOG_TRIGGER_AFP_EN_BIT` (bit 7 of `0x1651`)**: mask-write only bits 7, 6, 1 and assert bit 7 is `0`.
-2. **Disarm on suspend/remove/shutdown (`pm8150b_stop`)**: our driver already disables charging during suspend (`pm8150b_suspend()` -> `pm8150b_stop()`). Leaving `MISC_WD_CFG` armed across suspend or reboot would either wake the tablet every 64 s via `wdog-bark` or leave an armed watchdog for Android/bootmenu. Restore `MISC_WD_CFG` to its boot value (`0x00`) in `pm8150b_stop()` and re-arm on `probe`/`resume`.
-3. **Wire `wdog-bark` IRQ (`<0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>`)** in DT and `qcom_pm8150b_charger.c`, and also pet in `pm8150b_monitor()` (10 s poll < 64 s bark).
-4. **Pre-test in `qemu-tb371fc` first**: `hw/misc/qcom-pm8150-usb.c` already models `P_MISC[0x43/0x51/0x53]` and `P_CHGR[0x42]` virtual-time snarl/bark/bite expiry. Then run one controlled hardware test with 16 s bark + 1 s bite (skip petting once, verify `CHGR_STATUS_1 == 7`, then verify `PET` + `CHARGING_ENABLE_CMD` restores charging without replugging the cable).
+### Implemented watchdog & recovery path (patches `0088`–`0090`, opt-in default-off)
+- **[patch 0088](../patches/tb371fc/0088-dt-bindings-power-supply-qcom-pm8150b-charger-docume.patch):** Documents optional `usbin-plugin`, `usbin-src-change`, and `wdog-bark` interrupts in `qcom,pm8150b-charger.yaml`.
+- **[patch 0089](../patches/tb371fc/0089-power-supply-pm8150b-charger-add-charger-watchdog-an.patch):** Implements charger watchdog arming and post-bite recovery in `qcom_pm8150b_charger.c`, gated behind `watchdog_enable=1` (default `false` until hardware verification completes):
+  1. Forces `CHGR_CFG2` (`0x1051`) bit 7 `CHG_EN_SRC_BIT = 0` on probe, resume, arm, and recovery.
+  2. Strictly masks `MISC_WD_CFG` (`0x1651`) bit 7 `WATCHDOG_TRIGGER_AFP_EN_BIT = 0`, clears it at probe if left set, and verifies bit 7 is `0` by readback after arming (disarming immediately on mismatch).
+  3. Wires `wdog-bark` IRQ (`pm8150b_wdog_bark_irq`) and pets `MISC_BARK_BITE_WDOG_PET` (`0x1643 = 0x01`) in both the IRQ handler and the 10 s `pm8150b_monitor()` loop. Configurable via `watchdog_bark_s` (16/32/64/128, default 64) and `watchdog_bite_s` (1/2/4/8, default 8), plus a runtime `watchdog_hold_pet` knob (`0644`, default `false`) for controlled fault-injection testing.
+  4. Disarms `MISC_WD_CFG` and restores `MISC_SNARL_BARK_BITE_WD_CFG` in `pm8150b_stop()` across suspend, remove, and shutdown, re-arming on resume when `watchdog_enable=1`.
+  5. Detects post-bite hardware disable (`online && (CHGR_STATUS_1 == 0x07 || !(CHARGING_ENABLE_CMD & BIT(0)))`) in `pm8150b_update()` and recovers via `CHG_EN_SRC_BIT = 0`, `PET = 0x01`, a `0 -> 1` toggle of `CHARGING_ENABLE_CMD`, and readback verification.
+- **[patch 0090](../patches/tb371fc/0090-arm64-dts-qcom-sm8250-lenovo-tb371fc-wire-charger-wd.patch):** Wires `<0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>` (`"wdog-bark"`) on `&charger` (`charger@1000`).
+
+### QEMU end-to-end verification (`qemu-tb371fc` `8fc90e42`, `7.3.10-tb371fc+`)
+Tested live under `qemu-system-aarch64` (`8fc90e42`, `spmi-profile=reference`, `qcom-pm8150-usb.test-pins=on`, `mm8013-reference` at 25.1 °C / 3.55 V):
+1. **Default-off (`watchdog_enable=0`):** `cfg2 (0x1051) = 0x00`, `wd-cfg (0x1651) = 0x00`, `wd-timeout (0x1653) = 0x00`, `wdog-bark` IRQ registered cleanly.
+2. **Armed + normal petting (`watchdog_enable=1 watchdog_bark_s=16 watchdog_bite_s=1`):** logged `charger watchdog armed (bark 16 s, bite 1 s, wd-cfg 0x42, timeout 0x80)` (`AFP` bit 7 = `0`); held for 21 s with 0 bark IRQs and 0 bites (10 s monitor pet kept the timer reset).
+3. **Fault-injected bark -> bite -> recovery (`watchdog_hold_pet=1` for 19 s, then `0`):**
+   - Virtual-time bark fired `wdog-bark` IRQ (`charger watchdog bark ignored (watchdog_hold_pet=1)`), followed by bite clearing `0x1042 = 0x00` and setting `0x1006 = 0x07` (`DISABLE_CHARGE`).
+   - Re-enabling petting triggered recovery on the next monitor tick: `charger disabled in hardware (status1=0x07 enable=0x00), running watchdog recovery` -> `charger watchdog recovery succeeded (enable=0x01 status1=0x00)`.
+4. **Unbind/stop disarm (`rmmod` + re-probe with `watchdog_enable=0`):** confirmed `pm8150b_stop()` restored `enable (0x1042) = 0x00`, `wd-cfg (0x1651) = 0x00`, `wd-timeout (0x1653) = 0x00`.
+5. **Next hardware step:** Run one controlled tablet test with `qcom_pm8150b_charger.watchdog_enable=1 watchdog_bark_s=16 watchdog_bite_s=1`, toggle `watchdog_hold_pet=1` briefly to confirm `CHGR_STATUS_1 == 7` -> automatic recovery without replugging, then decide whether to flip `watchdog_enable` default to `true`.
 
 ## 2. Issue #16 — 9 V USB PD enablement plan
 
@@ -78,6 +92,32 @@ Checked against `cyjin-yl/qemu-tb371fc` `HEAD` (`8fc90e42`).
 | **DisplayPort audio** | Not modeled (no ADSP Q6AFE DP audio endpoint) | DTB compilation, `snd-sm8250` parsing of `displayport-rx-dai-link`, confirming `MultiMedia1`/`MultiMedia2` PCM indices stay unchanged | Actual DP audio playback over `DISPLAY_PORT_RX` |
 
 **Implemented in this PR ([patch 0086](../patches/tb371fc/0086-arm64-dts-qcom-sm8250-lenovo-tb371fc-add-DisplayPort.patch)):** Adds `displayport-rx-dai-link` (`&q6afedai DISPLAY_PORT_RX` <-> `&q6routing` <-> `&mdss_dp`) at the end of `&sound` in `sm8250-lenovo-tb371fc.dts`. `sm8250.dtsi` already sets `#sound-dai-cells = <0>` on `mdss_dp`, and `sound/soc/qcom/sm8250.c` already calls `qcom_snd_dp_jack_setup()` for `DISPLAY_PORT_RX`. Adding a `DisplayPort` UCM section in `settings/audio/ucm2/Lenovo/tb371fc/HiFi.conf` can follow once an external display is tested.
+
+### QEMU runtime verification results (`qemu-tb371fc` `8fc90e42`, `7.3.10-tb371fc+`)
+Booted `7.3.10-tb371fc+` with `usb-reference=on,spmi-profile=reference,ps5169-reference=on,dp-host-reference=on` (QEMU-only DTB copy enabling `uart12` for serial console; production `sm8250-lenovo-tb371fc.dtb` untouched):
+
+1. **Type-C retimer bug discovered & fixed ([patch 0091](../patches/tb371fc/0091-usb-typec-propagate-mode-changes-to-port-retimer.patch)):**
+   - During the initial QEMU host-attach run, `ps5169` (`9-0028`) remained stuck at `0x40 = 0x80` (`BASE` only; USB 3 disabled, reverse bit `0`, LFPS `0x8d`/`0x90` = `0x00`) on both CC1 and CC2 attach.
+   - Root cause: `drivers/usb/typec/class.c` `typec_set_mode()` only called `typec_mux_set(port->mux, &state)` (`fsa4480` on TB371FC) and never called `typec_retimer_set(port->retimer, &retimer_state)`. Because `ps5169` is wired as `retimer-switch` (and cascades its downstream `mode-switch` to `usb_1_qmpphy`), `TYPEC_STATE_USB` never reached `ps5169_retimer_set()` or `usb_1_qmpphy`. This directly explains why physical USB 3 on TB371FC fell back to USB 2.0 High-Speed.
+   - Patch `0091` calls `typec_retimer_set(port->retimer, &retimer_state)` in `typec_set_mode()` before `typec_mux_set()` (ignoring `-EOPNOTSUPP`, and `-EINVAL` for accessory modes `>= TYPEC_STATE_MODAL`, so `TYPEC_MODE_AUDIO` still reaches `fsa4480`).
+   - Re-verified live in QEMU:
+     - Disconnected: `0x40 = 0x80`, `0x8d = 0x00`, `0x90 = 0x00` (`register-writes: 8`).
+     - CC1 Sink peer attach (`typec` = `[host]`/`[source]`/`normal`, `usb_vbus` = `enabled`, `dwc3_role` = `host`, `xhci-hcd` registered USB bus 1 USB 2.0 + bus 2 `Host supports USB 3.0 SuperSpeed`): **`0x40 = 0xc0`** (`BASE | USB3_ENABLE`), **`0x8d = 0x01`**, **`0x90 = 0x01`** (`register-writes: 12`).
+     - CC2 flip (`orientation = reverse`, xHCI torn down and re-registered cleanly): **`0x40 = 0xd0`** (`BASE | USB3_ENABLE | REVERSE`), **`0x8d = 0x01`**, **`0x90 = 0x01`** (`register-writes: 20`).
+     - Detach (`usb_vbus` = `disabled`, `dwc3_role` = `device`, both xHCI buses deregistered): **`0x40 = 0x80`**, **`0x8d = 0x00`**, **`0x90 = 0x00`** (`register-writes: 24`).
+2. **QMP combo PHY (`88e8000.phy`) & TX tuning evaluation:**
+   - `qcom-qmp-combo-phy` probed cleanly; QTest readback of all 6 primary TX tuning words (`0x1214/0x1308/0x120c`, `0x1614/0x1708/0x160c`) stayed `0x00000000`. Mainline `phy-qcom-qmp-combo.c` has no SM8250 USB 3 TX override DT properties and writes none in USB 3 mode, and stock Lenovo GPL carries no board-specific USB 3 TX overrides. Re-test physical USB 3 with patch `0091` before considering any QMP USB 3 TX tuning patch.
+3. **DisplayPort host & Patch `0086` (`displayport-rx-dai-link`):**
+   - `qemu-tb371fc` `tb371fc/tests/test_dp_host_reference.py` passed 21/21 checks against `8fc90e42` (verifying `qcom-sm8250-dp-host` reset, IRQ-mask, HPD/AUX control, and runtime-PM power gating).
+   - Full Linux `msm.ko` probe under `8fc90e42` stops at an explicit QEMU model boundary: `qcom-sm8250-mdss-ubwc.c` maps only `0x010`/`0x144`/`0x150`/`0x154` and intentionally omits `0x0ae00000` (`REG_MDSS_HW_VERSION`), so `mdss_runtime_resume() -> msm_mdss_enable()` triggers a synchronous external abort before `of_platform_populate()` can bind `mdss_dp` (`0x0ae90000`). Full `msm`/`mdss_dp` + `ps5169` DP AltMode (`0xa0`/`0xa1`) runtime testing therefore remains a hardware check (or requires adding `REG_MDSS_HW_VERSION` to `qemu-tb371fc`).
+   - Patch `0086` verified in guest + DTB: `/proc/device-tree/sound/displayport-rx-dai-link/link-name = "DisplayPort Playback"`, `snd-soc-sm8250` loads with zero DT parsing errors and defers cleanly only on `MultiMedia1: error getting cpu dai name` (no ADSP/Q6ASM in QEMU); `mm1-dai-link` and `mm2-dai-link` remain links 0 and 1 ahead of `displayport-rx-dai-link`.
+4. **Regression checks for Patches `0085` & `0087`:**
+   - `0085` (`&sdhc_2` 16 mA + sleep pinctrl): `pinctrl-names = "default", "sleep"` present and `sdhci_msm 8804000.mmc: Got CD GPIO` with zero pinctrl/DT warnings (`-110` afterwards is only the unmodeled `gpll9` in QEMU).
+   - `0087` (`mem-thermal` hot DDR GPU throttle): `thermal_zone19` (`mem-thermal`) exposes `trip0` `hot` `90000` (hyst `2000`) and `trip1` `passive` `100000` (hyst `5000`) with zero thermal/DT warnings.
+5. **Non-fatal `qemu-tb371fc` `8fc90e42` model gaps observed:**
+   - `qcom-pm8150-usb.c` omits read-only `TYPEC_SM_STATUS_REG` (`0x150a`), causing a non-fatal SPMI `transaction failed (0x3)` WARN + `vbus vsafe5v/0v fail` in `qcom_pmic_typec_port_set_vbus()` (returns `0`; VBUS and xHCI toggle normally).
+   - `arm-smmu` logs a non-fatal `Unhandled context fault: fsr=0x402, iova=0xf00000000, SID=0x0` during xHCI bring-up.
+   - `qcom-sm8250-mdss-ubwc.c` omits `0x0ae00000` (`REG_MDSS_HW_VERSION`), preventing full Linux `msm.ko` probe from reaching `mdss_dp`.
 
 ## 4. Issue #17 — Remaining stock differences and `sel2` `mmc_erase -84`
 

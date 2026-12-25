@@ -1,0 +1,37 @@
+From 28e364c7d5d93d49536ea37298956acea9427b48 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 25 Dec 2026 16:05:44 +0000
+Subject: [PATCH] dt-bindings: power: supply: qcom,pm8150b-charger: document
+ interrupts
+
+Document the optional usbin-plugin, usbin-src-change and wdog-bark
+SPMI interrupts on the PM8150B charger node.
+---
+ .../bindings/power/supply/qcom,pm8150b-charger.yaml   | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
+index c0add145c..79ae5375f 100644
+--- a/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
++++ b/Documentation/devicetree/bindings/power/supply/qcom,pm8150b-charger.yaml
+@@ -25,6 +25,17 @@ properties:
+   reg:
+     maxItems: 1
+ 
++  interrupts:
++    minItems: 1
++    maxItems: 3
++
++  interrupt-names:
++    items:
++      - const: usbin-plugin
++      - const: usbin-src-change
++      - const: wdog-bark
++    minItems: 1
++
+   monitored-battery:
+     description:
+       phandle to the simple-battery node. constant-charge-current-max-microamp
+-- 
+2.43.0
+
