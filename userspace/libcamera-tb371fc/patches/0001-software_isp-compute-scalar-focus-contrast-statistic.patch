@@ -1,0 +1,405 @@
+From d2053b0137efc022d374f0ee8014e91eacf7a740 Mon Sep 17 00:00:00 2001
+From: cyjin-yl <cyjin-yl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:05:33 +0000
+Subject: [PATCH] software_isp: compute scalar focus contrast statistics in
+ SwStatsCpu
+
+Extend SwIspStats with pure-scalar focus contrast fields (focusContrast,
+focusLumaSum, focusSamples) accumulated on the fly over the central 50%
+region of the statistics window while scanning Bayer rows in SwStatsCpu.
+
+No pixel data is retained or exported; only the three scalar sums are
+passed to the simple IPA for contrast-based autofocus.
+
+Signed-off-by: cyjin-yl <cyjin-yl@users.noreply.github.com>
+---
+ .../internal/software_isp/swisp_stats.h       |  12 ++
+ .../internal/software_isp/swstats_cpu.h       |  24 ++--
+ src/libcamera/software_isp/swstats_cpu.cpp    | 112 ++++++++++++++----
+ 3 files changed, 113 insertions(+), 35 deletions(-)
+
+diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
+index d9d0d9b..8188cac 100644
+--- a/include/libcamera/internal/software_isp/swisp_stats.h
++++ b/include/libcamera/internal/software_isp/swisp_stats.h
+@@ -43,6 +43,18 @@ struct SwIspStats {
+ 	 * \brief A histogram of luminance values of all the sampled pixels
+ 	 */
+ 	Histogram yHistogram;
++	/**
++	 * \brief Sum of squared local contrast gradients in the centre AF window
++	 */
++	uint64_t focusContrast;
++	/**
++	 * \brief Sum of sampled luminance values in the centre AF window
++	 */
++	uint64_t focusLumaSum;
++	/**
++	 * \brief Number of gradient samples accumulated in the centre AF window
++	 */
++	uint32_t focusSamples;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/internal/software_isp/swstats_cpu.h b/include/libcamera/internal/software_isp/swstats_cpu.h
+index 5518709..3d866fa 100644
+--- a/include/libcamera/internal/software_isp/swstats_cpu.h
++++ b/include/libcamera/internal/software_isp/swstats_cpu.h
+@@ -67,7 +67,8 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
+-		(this->*stats0_)(src, stats_[statsBufferIndex]);
++		const bool inFocusY = (y >= focusYStart_ && y < focusYEnd_);
++		(this->*stats0_)(src, stats_[statsBufferIndex], inFocusY);
+ 	}
+ 
+ 	void processLine2(uint32_t frame, unsigned int y, const uint8_t *src[], unsigned int statsBufferIndex = 0)
+@@ -79,28 +80,29 @@ public:
+ 		    y >= (window_.y + window_.height))
+ 			return;
+ 
+-		(this->*stats2_)(src, stats_[statsBufferIndex]);
++		const bool inFocusY = (y >= focusYStart_ && y < focusYEnd_);
++		(this->*stats2_)(src, stats_[statsBufferIndex], inFocusY);
+ 	}
+ 
+ 	Signal<uint32_t, uint32_t> statsReady;
+ 
+ private:
+-	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[], SwIspStats &stats);
++	using statsProcessFn = void (SwStatsCpu::*)(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
+ 	using processFrameFn = void (SwStatsCpu::*)(MappedFrameBuffer &in);
+ 
+ 	int setupStandardBayerOrder(BayerFormat::Order order);
+ 	/* Bayer 8 bpp unpacked */
+-	void statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
+ 	/* Bayer 10 bpp unpacked */
+-	void statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
+ 	/* Bayer 12 bpp unpacked */
+-	void statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
+ 	/* Bayer 10 bpp packed */
+-	void statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats);
+-	void statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
++	void statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
+ 	/* Bayer 12 bpp packed */
+-	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats);
+-	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats);
++	void statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
++	void statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY);
+ 
+ 	void processBayerFrame2(MappedFrameBuffer &in);
+ 
+@@ -114,6 +116,8 @@ private:
+ 	unsigned int ySkipMask_;
+ 
+ 	Rectangle window_;
++	unsigned int focusYStart_ = 0;
++	unsigned int focusYEnd_ = 0;
+ 
+ 	Size patternSize_;
+ 
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+index 7fb77ce..3e815cf 100644
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -173,28 +173,48 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 
+ #define SWSTATS_START_LINE_STATS(pixel_t) \
+ 	pixel_t r, g, g2, b;              \
++	int32_t gDiff;                    \
+ 	uint64_t yVal;                    \
+                                           \
+ 	uint64_t sumR = 0;                \
+ 	uint64_t sumG = 0;                \
+-	uint64_t sumB = 0;
+-
+-#define SWSTATS_ACCUMULATE_LINE_STATS(div) \
+-	sumR += r;                         \
+-	sumG += g;                         \
+-	sumB += b;                         \
+-                                           \
+-	yVal = r * kRedYMul;               \
+-	yVal += g * kGreenYMul;            \
+-	yVal += b * kBlueYMul;             \
+-	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;
+-
+-#define SWSTATS_FINISH_LINE_STATS() \
+-	stats.sum_.r() += sumR;     \
+-	stats.sum_.g() += sumG;     \
+-	stats.sum_.b() += sumB;
+-
+-void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
++	uint64_t sumB = 0;                \
++	uint64_t focusContrast = 0;       \
++	uint64_t focusLumaSum = 0;        \
++	uint32_t focusSamples = 0;        \
++	int32_t prevFocusY = -1;
++
++#define SWSTATS_ACCUMULATE_LINE_STATS(div)                                                     \
++	sumR += r;                                                                             \
++	sumG += g;                                                                             \
++	sumB += b;                                                                             \
++                                                                                               \
++	yVal = r * kRedYMul;                                                                   \
++	yVal += g * kGreenYMul;                                                                \
++	yVal += b * kBlueYMul;                                                                 \
++	stats.yHistogram[yVal * SwIspStats::kYHistogramSize / (256 * 256 * (div))]++;          \
++                                                                                               \
++	if (inFocusY && x >= focusXStart && x < focusXEnd) {                                   \
++		int32_t y8 = static_cast<int32_t>(yVal / (256 * (div)));                       \
++		int32_t dg8 = static_cast<int32_t>(gDiff / (div));                             \
++		if (prevFocusY >= 0) {                                                         \
++			int32_t dh8 = y8 - prevFocusY;                                         \
++			focusContrast += static_cast<uint64_t>(dh8 * dh8 + dg8 * dg8);         \
++			focusLumaSum += static_cast<uint64_t>(y8);                             \
++			focusSamples++;                                                        \
++		}                                                                              \
++		prevFocusY = y8;                                                               \
++	}
++
++#define SWSTATS_FINISH_LINE_STATS()            \
++	stats.sum_.r() += sumR;                \
++	stats.sum_.g() += sumG;                \
++	stats.sum_.b() += sumB;                \
++	stats.focusContrast += focusContrast;  \
++	stats.focusLumaSum += focusLumaSum;    \
++	stats.focusSamples += focusSamples;
++
++void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats, bool inFocusY)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x;
+ 	const uint8_t *src1 = src[2] + window_.x;
+@@ -204,6 +224,9 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ 	if (swapLines_)
+ 		std::swap(src0, src1);
+ 
++	const unsigned int focusXStart = window_.width / 4;
++	const unsigned int focusXEnd = window_.width - focusXStart;
++
+ 	/* x += 4 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < window_.width; x += 4) {
+ 		b = src0[x];
+@@ -211,6 +234,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
++		gDiff = (g > g2) ? static_cast<int32_t>(g - g2) : static_cast<int32_t>(g2 - g);
+ 		g = (g + g2) / 2;
+ 
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -219,7 +243,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats, bool inFocusY)
+ {
+ 	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
+ 	const uint16_t *src1 = (const uint16_t *)src[2] + window_.x;
+@@ -229,6 +253,9 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 	if (swapLines_)
+ 		std::swap(src0, src1);
+ 
++	const unsigned int focusXStart = window_.width / 4;
++	const unsigned int focusXEnd = window_.width - focusXStart;
++
+ 	/* x += 4 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < window_.width; x += 4) {
+ 		b = src0[x];
+@@ -236,6 +263,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
++		gDiff = (g > g2) ? static_cast<int32_t>(g - g2) : static_cast<int32_t>(g2 - g);
+ 		g = (g + g2) / 2;
+ 
+ 		/* divide Y by 4 for 10 -> 8 bpp value */
+@@ -245,7 +273,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats, bool inFocusY)
+ {
+ 	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
+ 	const uint16_t *src1 = (const uint16_t *)src[2] + window_.x;
+@@ -255,6 +283,9 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ 	if (swapLines_)
+ 		std::swap(src0, src1);
+ 
++	const unsigned int focusXStart = window_.width / 4;
++	const unsigned int focusXEnd = window_.width - focusXStart;
++
+ 	/* x += 4 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < window_.width; x += 4) {
+ 		b = src0[x];
+@@ -262,6 +293,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
++		gDiff = (g > g2) ? static_cast<int32_t>(g - g2) : static_cast<int32_t>(g2 - g);
+ 		g = (g + g2) / 2;
+ 
+ 		/* divide Y by 16 for 12 -> 8 bpp value */
+@@ -271,7 +303,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
+ 	const uint8_t *src1 = src[2] + window_.x * 5 / 4;
+@@ -282,6 +314,9 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 
+ 	SWSTATS_START_LINE_STATS(uint8_t)
+ 
++	const unsigned int focusXStart = widthInBytes / 4;
++	const unsigned int focusXEnd = widthInBytes - focusXStart;
++
+ 	/* x += 5 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < widthInBytes; x += 5) {
+ 		/* BGGR */
+@@ -289,6 +324,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		g = src0[x + 1];
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
++		gDiff = (g > g2) ? static_cast<int32_t>(g - g2) : static_cast<int32_t>(g2 - g);
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -297,7 +333,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
+ 	const uint8_t *src1 = src[2] + window_.x * 5 / 4;
+@@ -308,6 +344,9 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 
+ 	SWSTATS_START_LINE_STATS(uint8_t)
+ 
++	const unsigned int focusXStart = widthInBytes / 4;
++	const unsigned int focusXEnd = widthInBytes - focusXStart;
++
+ 	/* x += 5 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < widthInBytes; x += 5) {
+ 		/* GBRG */
+@@ -315,6 +354,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		b = src0[x + 1];
+ 		r = src1[x];
+ 		g2 = src1[x + 1];
++		gDiff = (g > g2) ? static_cast<int32_t>(g - g2) : static_cast<int32_t>(g2 - g);
+ 		g = (g + g2) / 2;
+ 		/* Data is already 8 bits, divide by 1 */
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -323,7 +363,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
+ 	const uint8_t *src1 = src[2] + window_.x * 3 / 2;
+@@ -334,6 +374,9 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	if (swapLines_)
+ 		std::swap(src0, src1);
+ 
++	const unsigned int focusXStart = widthInBytes / 4;
++	const unsigned int focusXEnd = widthInBytes - focusXStart;
++
+ 	/* x += 6 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < widthInBytes; x += 6) {
+ 		b = src0[x];
+@@ -341,6 +384,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		g2 = src1[x];
+ 		r = src1[x + 1];
+ 
++		gDiff = (g > g2) ? static_cast<int32_t>(g - g2) : static_cast<int32_t>(g2 - g);
+ 		g = (g + g2) / 2;
+ 
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -349,7 +393,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	SWSTATS_FINISH_LINE_STATS()
+ }
+ 
+-void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
++void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats, bool inFocusY)
+ {
+ 	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
+ 	const uint8_t *src1 = src[2] + window_.x * 3 / 2;
+@@ -360,6 +404,9 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 	if (swapLines_)
+ 		std::swap(src0, src1);
+ 
++	const unsigned int focusXStart = widthInBytes / 4;
++	const unsigned int focusXEnd = widthInBytes - focusXStart;
++
+ 	/* x += 6 sample every other 2x2 block */
+ 	for (unsigned int x = 0; x < widthInBytes; x += 6) {
+ 		g = src0[x];
+@@ -367,6 +414,7 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+ 		r = src1[x];
+ 		g2 = src1[x + 1];
+ 
++		gDiff = (g > g2) ? static_cast<int32_t>(g - g2) : static_cast<int32_t>(g2 - g);
+ 		g = (g + g2) / 2;
+ 
+ 		SWSTATS_ACCUMULATE_LINE_STATS(1)
+@@ -392,6 +440,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
+ 	for (auto &s : stats_) {
+ 		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.yHistogram.fill(0);
++		s.focusContrast = 0;
++		s.focusLumaSum = 0;
++		s.focusSamples = 0;
+ 	}
+ }
+ 
+@@ -409,8 +460,14 @@ void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
+ 	if (valid) {
+ 		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->yHistogram.fill(0);
++		sharedStats_->focusContrast = 0;
++		sharedStats_->focusLumaSum = 0;
++		sharedStats_->focusSamples = 0;
+ 		for (const auto &s : stats_) {
+ 			sharedStats_->sum_ += s.sum_;
++			sharedStats_->focusContrast += s.focusContrast;
++			sharedStats_->focusLumaSum += s.focusLumaSum;
++			sharedStats_->focusSamples += s.focusSamples;
+ 			for (unsigned int j = 0; j < SwIspStats::kYHistogramSize; j++)
+ 				sharedStats_->yHistogram[j] += s.yHistogram[j];
+ 		}
+@@ -570,6 +627,9 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+ 	window_.width = (window_.width > xShift_ ? window_.width - xShift_ : 0);
+ 	window_.width &= ~(patternSize_.width - 1);
+ 	window_.height &= ~(patternSize_.height - 1);
++
++	focusYStart_ = window_.y + window_.height / 4;
++	focusYEnd_ = window_.y + window_.height - window_.height / 4;
+ }
+ 
+ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -589,7 +649,9 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+ 		/* linePointers[0] is not used by any stats0_ functions */
+ 		linePointers[1] = src;
+ 		linePointers[2] = src + stride_;
+-		(this->*stats0_)(linePointers, stats_[0]);
++		const unsigned int absY = window_.y + y;
++		const bool inFocusY = (absY >= focusYStart_ && absY < focusYEnd_);
++		(this->*stats0_)(linePointers, stats_[0], inFocusY);
+ 		src += stride_ * 2;
+ 	}
+ }
+-- 
+2.43.0
+

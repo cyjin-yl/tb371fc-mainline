@@ -1,0 +1,555 @@
+From 14700302da1d457502592e75bfc0eb7801082601 Mon Sep 17 00:00:00 2001
+From: cyjin-yl <cyjin-yl@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 17:07:50 +0000
+Subject: [PATCH] ipa: simple: add pure-statistics contrast autofocus algorithm
+
+Add an Af algorithm to the simple software ISP IPA driven solely by
+scalar focus contrast statistics (focusContrast, focusLumaSum,
+focusSamples) from SwIspStats.
+
+Features:
+- Activates only when an ancillary CameraLens is present (no-op on
+  fixed-focus sensors).
+- Exposes standard libcamera controls (AfMode, AfTrigger, LensPosition)
+  and metadata (AfMode, AfState, LensPosition, FocusFoM).
+- Brightness-normalized contrast score for AGC gain/exposure invariance.
+- Global coarse sweep + fine refinement + 3-point parabolic peak fit to
+  avoid local maxima while achieving sub-step accuracy.
+- Flat/dark scene detection that parks safely at the default focus
+  position instead of hunting or slamming to endpoints.
+- Continuous mode hysteresis re-triggering and VCM range clamping.
+
+Signed-off-by: cyjin-yl <cyjin-yl@users.noreply.github.com>
+---
+ src/ipa/simple/algorithms/af.cpp      | 405 ++++++++++++++++++++++++++
+ src/ipa/simple/algorithms/af.h        |  82 ++++++
+ src/ipa/simple/algorithms/meson.build |   1 +
+ src/ipa/simple/data/uncalibrated.yaml |   1 +
+ 4 files changed, 489 insertions(+)
+ create mode 100644 src/ipa/simple/algorithms/af.cpp
+ create mode 100644 src/ipa/simple/algorithms/af.h
+
+diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+new file mode 100644
+index 0000000..7adcdb8
+--- /dev/null
++++ b/src/ipa/simple/algorithms/af.cpp
+@@ -0,0 +1,405 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Copyright (C) 2026, cyjin-yl
++ *
++ * Contrast-based autofocus algorithm for the simple software ISP IPA
++ */
++
++#include "af.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <stdint.h>
++
++#include <libcamera/base/log.h>
++
++#include "control_ids.h"
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(IPASoftAf)
++
++namespace ipa::soft::algorithms {
++
++namespace {
++
++constexpr float kMaxLensDioptres = 10.0f;
++constexpr double kLumaFloor = 8.0;
++constexpr double kScoreEps = 1e-9;
++
++} /* namespace */
++
++int Af::init(IPAContext &context, const ValueNode &tuningData)
++{
++	coarseStep_ = std::max<int32_t>(4, tuningData["coarseStep"].get<int32_t>(80));
++	fineStep_ = std::max<int32_t>(1, tuningData["fineStep"].get<int32_t>(16));
++	largeJumpThreshold_ = std::max<int32_t>(
++		coarseStep_, tuningData["largeJumpThreshold"].get<int32_t>(256));
++	minLuma_ = std::max(0.0, tuningData["minLuma"].get<double>(6.0));
++	minScore_ = std::max(0.0, tuningData["minScore"].get<double>(0.0005));
++	flatContrastRatio_ = std::clamp(
++		tuningData["flatContrastRatio"].get<double>(0.08), 0.0, 1.0);
++	retriggerDelta_ = std::clamp(
++		tuningData["retriggerDelta"].get<double>(0.25), 0.02, 1.0);
++	retriggerFrames_ = std::max<uint32_t>(
++		1, tuningData["retriggerFrames"].get<uint32_t>(3));
++
++	if (!context.configuration.lens.present) {
++		LOG(IPASoftAf, Debug) << "No lens attached, AF algorithm inactive";
++		return 0;
++	}
++
++	float defaultLensPos = dacToLensPosition(context, context.configuration.lens.defaultFocus);
++	context.ctrlMap[&controls::AfMode] =
++		ControlInfo(controls::AfModeValues, controls::AfModeContinuous);
++	context.ctrlMap[&controls::AfTrigger] =
++		ControlInfo(controls::AfTriggerValues);
++	context.ctrlMap[&controls::LensPosition] =
++		ControlInfo(0.0f, kMaxLensDioptres, defaultLensPos);
++
++	LOG(IPASoftAf, Info)
++		<< "AF enabled (DAC " << context.configuration.lens.minFocus
++		<< ".." << context.configuration.lens.maxFocus
++		<< ", default " << context.configuration.lens.defaultFocus
++		<< ", coarseStep=" << coarseStep_ << ", fineStep=" << fineStep_ << ")";
++
++	return 0;
++}
++
++int Af::configure(IPAContext &context,
++		  [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	phase_ = ScanPhase::Idle;
++	scanPositions_.clear();
++	scanScores_.clear();
++	scanLumas_.clear();
++	scanIndex_ = 0;
++	awaitingMeasurement_ = false;
++	settleSkip_ = 0;
++	lockedScore_ = 0.0;
++	retriggerCount_ = 0;
++	lastFoM_ = 0;
++
++	if (!context.configuration.lens.present) {
++		mode_ = controls::AfModeManual;
++		state_ = controls::AfStateIdle;
++		return 0;
++	}
++
++	currentFocus_ = std::clamp(context.configuration.lens.defaultFocus,
++				   context.configuration.lens.minFocus,
++				   context.configuration.lens.maxFocus);
++	context.activeState.af.focusPosition = currentFocus_;
++	context.activeState.af.lensChanged = true;
++
++	mode_ = controls::AfModeContinuous;
++	state_ = controls::AfStateIdle;
++	startScan(context);
++
++	return 0;
++}
++
++void Af::queueRequest(typename Module::Context &context,
++		      [[maybe_unused]] const uint32_t frame,
++		      [[maybe_unused]] typename Module::FrameContext &frameContext,
++		      const ControlList &controls)
++{
++	if (!context.configuration.lens.present)
++		return;
++
++	const auto &afMode = controls.get(controls::AfMode);
++	if (afMode && *afMode != mode_) {
++		mode_ = *afMode;
++		if (mode_ == controls::AfModeManual) {
++			phase_ = ScanPhase::Idle;
++			awaitingMeasurement_ = false;
++			state_ = controls::AfStateIdle;
++			retriggerCount_ = 0;
++		} else if (mode_ == controls::AfModeAuto) {
++			phase_ = ScanPhase::Idle;
++			awaitingMeasurement_ = false;
++			state_ = controls::AfStateIdle;
++			retriggerCount_ = 0;
++		} else if (mode_ == controls::AfModeContinuous) {
++			startScan(context);
++		}
++	}
++
++	if (mode_ == controls::AfModeManual) {
++		const auto &lensPos = controls.get(controls::LensPosition);
++		if (lensPos)
++			moveLens(context, lensPositionToDac(context, *lensPos));
++		return;
++	}
++
++	if (mode_ == controls::AfModeAuto) {
++		const auto &trigger = controls.get(controls::AfTrigger);
++		if (trigger) {
++			if (*trigger == controls::AfTriggerStart) {
++				if (phase_ == ScanPhase::Idle)
++					startScan(context);
++			} else if (*trigger == controls::AfTriggerCancel) {
++				phase_ = ScanPhase::Idle;
++				awaitingMeasurement_ = false;
++				state_ = controls::AfStateIdle;
++			}
++		}
++	}
++}
++
++void Af::startScan(IPAContext &context)
++{
++	const int32_t minPos = context.configuration.lens.minFocus;
++	const int32_t maxPos = context.configuration.lens.maxFocus;
++
++	scanPositions_.clear();
++	scanScores_.clear();
++	scanLumas_.clear();
++
++	if (maxPos <= minPos) {
++		phase_ = ScanPhase::Idle;
++		state_ = controls::AfStateFailed;
++		return;
++	}
++
++	for (int32_t pos = minPos; pos < maxPos; pos += coarseStep_)
++		scanPositions_.push_back(pos);
++	if (scanPositions_.empty() || scanPositions_.back() != maxPos)
++		scanPositions_.push_back(maxPos);
++
++	scanIndex_ = 0;
++	phase_ = ScanPhase::Coarse;
++	state_ = controls::AfStateScanning;
++	awaitingMeasurement_ = false;
++	settleSkip_ = 0;
++	retriggerCount_ = 0;
++}
++
++void Af::moveLens(IPAContext &context, int32_t position)
++{
++	const int32_t clamped = std::clamp(position,
++					   context.configuration.lens.minFocus,
++					   context.configuration.lens.maxFocus);
++	const int32_t delta = std::abs(clamped - currentFocus_);
++	if (delta > largeJumpThreshold_)
++		settleSkip_ = 1;
++	currentFocus_ = clamped;
++	context.activeState.af.focusPosition = clamped;
++	context.activeState.af.lensChanged = true;
++}
++
++float Af::dacToLensPosition(const IPAContext &context, int32_t dac) const
++{
++	const int32_t span = context.configuration.lens.maxFocus -
++			     context.configuration.lens.minFocus;
++	if (span <= 0)
++		return 0.0f;
++
++	float norm = static_cast<float>(dac - context.configuration.lens.minFocus) /
++		     static_cast<float>(span);
++	return std::clamp(norm, 0.0f, 1.0f) * kMaxLensDioptres;
++}
++
++int32_t Af::lensPositionToDac(const IPAContext &context, float lensPos) const
++{
++	const int32_t minPos = context.configuration.lens.minFocus;
++	const int32_t maxPos = context.configuration.lens.maxFocus;
++	if (maxPos <= minPos)
++		return minPos;
++
++	float norm = std::clamp(lensPos / kMaxLensDioptres, 0.0f, 1.0f);
++	int32_t dac = minPos + static_cast<int32_t>(std::lround(norm * (maxPos - minPos)));
++	return std::clamp(dac, minPos, maxPos);
++}
++
++double Af::computeScore(const SwIspStats *stats, double &meanLuma) const
++{
++	if (!stats || stats->focusSamples == 0) {
++		meanLuma = 0.0;
++		return 0.0;
++	}
++
++	meanLuma = static_cast<double>(stats->focusLumaSum) /
++		   static_cast<double>(stats->focusSamples);
++	const double meanContrast = static_cast<double>(stats->focusContrast) /
++				    static_cast<double>(stats->focusSamples);
++	const double denom = std::max(meanLuma, kLumaFloor);
++	return meanContrast / (denom * denom);
++}
++
++void Af::finishCoarseScan(IPAContext &context)
++{
++	size_t bestIdx = 0;
++	double maxScore = -1.0;
++	double minScore = std::numeric_limits<double>::max();
++	double maxLuma = 0.0;
++
++	for (size_t i = 0; i < scanScores_.size(); i++) {
++		if (scanScores_[i] > maxScore) {
++			maxScore = scanScores_[i];
++			bestIdx = i;
++		}
++		if (scanScores_[i] < minScore)
++			minScore = scanScores_[i];
++		if (scanLumas_[i] > maxLuma)
++			maxLuma = scanLumas_[i];
++	}
++
++	const double prominence = (maxScore > kScoreEps)
++					  ? (maxScore - minScore) / maxScore
++					  : 0.0;
++
++	if (maxLuma < minLuma_ || maxScore < minScore_ || prominence < flatContrastRatio_) {
++		LOG(IPASoftAf, Debug)
++			<< "Flat or dark scene (maxLuma=" << maxLuma
++			<< ", maxScore=" << maxScore
++			<< ", prominence=" << prominence << "); parking at default";
++		moveLens(context, context.configuration.lens.defaultFocus);
++		phase_ = ScanPhase::Idle;
++		state_ = controls::AfStateFailed;
++		awaitingMeasurement_ = false;
++		lockedScore_ = std::max(maxScore, 0.0);
++		settleSkip_ = 1;
++		return;
++	}
++
++	const int32_t bestCoarse = scanPositions_[bestIdx];
++	const int32_t minPos = context.configuration.lens.minFocus;
++	const int32_t maxPos = context.configuration.lens.maxFocus;
++	const int32_t fineStart = std::max(minPos, bestCoarse - coarseStep_);
++	const int32_t fineEnd = std::min(maxPos, bestCoarse + coarseStep_);
++
++	scanPositions_.clear();
++	scanScores_.clear();
++	scanLumas_.clear();
++
++	for (int32_t pos = fineStart; pos < fineEnd; pos += fineStep_)
++		scanPositions_.push_back(pos);
++	if (scanPositions_.empty() || scanPositions_.back() != fineEnd)
++		scanPositions_.push_back(fineEnd);
++
++	scanIndex_ = 0;
++	phase_ = ScanPhase::Fine;
++	moveLens(context, scanPositions_[0]);
++	awaitingMeasurement_ = true;
++}
++
++void Af::finishFineScan(IPAContext &context)
++{
++	size_t bestIdx = 0;
++	double maxScore = -1.0;
++
++	for (size_t i = 0; i < scanScores_.size(); i++) {
++		if (scanScores_[i] > maxScore) {
++			maxScore = scanScores_[i];
++			bestIdx = i;
++		}
++	}
++
++	int32_t finalPos = scanPositions_[bestIdx];
++
++	/* Sub-step parabolic peak refinement when bracketed by uniform neighbours. */
++	if (bestIdx > 0 && bestIdx + 1 < scanScores_.size()) {
++		const int32_t hLeft = scanPositions_[bestIdx] - scanPositions_[bestIdx - 1];
++		const int32_t hRight = scanPositions_[bestIdx + 1] - scanPositions_[bestIdx];
++		if (hLeft > 0 && hLeft == hRight) {
++			const double sL = scanScores_[bestIdx - 1];
++			const double sM = scanScores_[bestIdx];
++			const double sR = scanScores_[bestIdx + 1];
++			const double denom = sL - 2.0 * sM + sR;
++			if (denom < -1e-12) {
++				double offset = 0.5 * (sL - sR) / denom;
++				offset = std::clamp(offset, -0.5, 0.5);
++				finalPos = scanPositions_[bestIdx] +
++					   static_cast<int32_t>(std::lround(offset * hLeft));
++			}
++		}
++	}
++
++	moveLens(context, finalPos);
++	phase_ = ScanPhase::Idle;
++	state_ = controls::AfStateFocused;
++	awaitingMeasurement_ = false;
++	lockedScore_ = maxScore;
++	retriggerCount_ = 0;
++	settleSkip_ = 1;
++
++	LOG(IPASoftAf, Debug)
++		<< "AF locked at focus_pos=" << currentFocus_
++		<< " score=" << lockedScore_;
++}
++
++void Af::process(IPAContext &context,
++		 [[maybe_unused]] const uint32_t frame,
++		 [[maybe_unused]] IPAFrameContext &frameContext,
++		 const SwIspStats *stats,
++		 ControlList &metadata)
++{
++	if (!context.configuration.lens.present)
++		return;
++
++	if (stats && stats->valid) {
++		double meanLuma = 0.0;
++		const double score = computeScore(stats, meanLuma);
++		lastFoM_ = static_cast<int32_t>(
++			std::clamp(std::lround(score * 100000.0), 0L,
++				   static_cast<long>(std::numeric_limits<int32_t>::max())));
++
++		if (phase_ != ScanPhase::Idle) {
++			if (!awaitingMeasurement_) {
++				/* Issue the first command of the scan before sampling. */
++				moveLens(context, scanPositions_[scanIndex_]);
++				awaitingMeasurement_ = true;
++			} else if (settleSkip_ > 0) {
++				settleSkip_--;
++			} else {
++				scanScores_.push_back(score);
++				scanLumas_.push_back(meanLuma);
++				scanIndex_++;
++
++				if (scanIndex_ < scanPositions_.size()) {
++					moveLens(context, scanPositions_[scanIndex_]);
++				} else if (phase_ == ScanPhase::Coarse) {
++					finishCoarseScan(context);
++				} else {
++					finishFineScan(context);
++				}
++			}
++		} else if (mode_ == controls::AfModeContinuous) {
++			if (settleSkip_ > 0) {
++				settleSkip_--;
++			} else if (state_ == controls::AfStateFocused) {
++				const double relDiff =
++					std::abs(score - lockedScore_) /
++					std::max(lockedScore_, kScoreEps);
++				if (relDiff > retriggerDelta_) {
++					retriggerCount_++;
++					if (retriggerCount_ >= retriggerFrames_)
++						startScan(context);
++				} else {
++					retriggerCount_ = 0;
++				}
++			} else if (state_ == controls::AfStateFailed) {
++				if (meanLuma >= minLuma_ && score > minScore_ * 1.5) {
++					retriggerCount_++;
++					if (retriggerCount_ >= retriggerFrames_)
++						startScan(context);
++				} else {
++					retriggerCount_ = 0;
++				}
++			}
++		}
++	}
++
++	metadata.set(controls::AfMode, mode_);
++	metadata.set(controls::AfState, state_);
++	metadata.set(controls::LensPosition, dacToLensPosition(context, currentFocus_));
++	metadata.set(controls::FocusFoM, lastFoM_);
++}
++
++REGISTER_IPA_ALGORITHM(Af, "Af")
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+new file mode 100644
+index 0000000..13af3fc
+--- /dev/null
++++ b/src/ipa/simple/algorithms/af.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Copyright (C) 2026, cyjin-yl
++ *
++ * Contrast-based autofocus algorithm for the simple software ISP IPA
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <vector>
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::soft::algorithms {
++
++class Af : public Algorithm
++{
++public:
++	Af() = default;
++	~Af() = default;
++
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	int configure(IPAContext &context,
++		      const IPAConfigInfo &configInfo) override;
++	void queueRequest(typename Module::Context &context,
++			  const uint32_t frame,
++			  typename Module::FrameContext &frameContext,
++			  const ControlList &controls) override;
++	void process(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext,
++		     const SwIspStats *stats,
++		     ControlList &metadata) override;
++
++private:
++	enum class ScanPhase {
++		Idle,
++		Coarse,
++		Fine,
++	};
++
++	void startScan(IPAContext &context);
++	void finishCoarseScan(IPAContext &context);
++	void finishFineScan(IPAContext &context);
++	void moveLens(IPAContext &context, int32_t position);
++	float dacToLensPosition(const IPAContext &context, int32_t dac) const;
++	int32_t lensPositionToDac(const IPAContext &context, float lensPos) const;
++	double computeScore(const SwIspStats *stats, double &meanLuma) const;
++
++	/* Tuning parameters */
++	int32_t coarseStep_ = 80;
++	int32_t fineStep_ = 16;
++	int32_t largeJumpThreshold_ = 256;
++	double minLuma_ = 6.0;
++	double minScore_ = 0.0005;
++	double flatContrastRatio_ = 0.08;
++	double retriggerDelta_ = 0.25;
++	uint32_t retriggerFrames_ = 3;
++
++	/* Runtime state */
++	int32_t mode_ = 0;
++	int32_t state_ = 0;
++	ScanPhase phase_ = ScanPhase::Idle;
++	int32_t currentFocus_ = 0;
++	int32_t lastFoM_ = 0;
++	bool awaitingMeasurement_ = false;
++	uint32_t settleSkip_ = 0;
++
++	std::vector<int32_t> scanPositions_;
++	std::vector<double> scanScores_;
++	std::vector<double> scanLumas_;
++	size_t scanIndex_ = 0;
++
++	double lockedScore_ = 0.0;
++	uint32_t retriggerCount_ = 0;
++};
++
++} /* namespace ipa::soft::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/meson.build
+index 73c6372..1cd58d5 100644
+--- a/src/ipa/simple/algorithms/meson.build
++++ b/src/ipa/simple/algorithms/meson.build
+@@ -2,6 +2,7 @@
+ 
+ soft_simple_ipa_algorithms = files([
+     'adjust.cpp',
++    'af.cpp',
+     'awb.cpp',
+     'agc.cpp',
+     'blc.cpp',
+diff --git a/src/ipa/simple/data/uncalibrated.yaml b/src/ipa/simple/data/uncalibrated.yaml
+index fc90ca5..ede277d 100644
+--- a/src/ipa/simple/data/uncalibrated.yaml
++++ b/src/ipa/simple/data/uncalibrated.yaml
+@@ -16,4 +16,5 @@ algorithms:
+   #                0, 0, 1]
+   - Adjust:
+   - Agc:
++  - Af:
+ ...
+-- 
+2.43.0
+
