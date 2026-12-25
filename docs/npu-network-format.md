@@ -632,9 +632,17 @@ one stream of parts of Y rows, and the ring keeps the old rows.
 P = my*Y*W*e, y2 = ny*yt, nin = min(16, 2048/(Y*W*e)), nw = min(8, 1024/(K*e)), nout = a divisor
 of D*ny*nx with nout*ow*yt + 4*D <= 1024 (a power of two up to 8 in most samples; hardware testing on
 `16x16x256` with `D = 8, nout = 4` confirmed that the `4*D` bias slots at the base of output SRAM collide
-with the ring if `nout*ow*yt` reaches 1024). Additionally, for `D > 1` or `nx > 1`, `my*Y` must be at least
-`(y2 - 1)*sh + kh` (otherwise multi-group strided depthwise such as `64x64x96 -> 32x32x96` 3x3 stride-2
-underflows its input stream and stalls firmware with status `0x2712`).
+with the ring if `nout*ow*yt` reaches 1024). Additionally, for `D > 1`, `nx > 1`, or stride-1 multi-part (`ny > 1` and `sh = 1`), `my*Y` must be at least
+`(y2 - 1)*sh + kh` (otherwise depthwise layers such as `64x64x96 -> 32x32x96` 3x3 stride-2, `128x128x32` 3x3
+stride-1, or `257x87x16` 3x3 stride-1 underflow their input stream and stall firmware with status `0x2712`).
+
+**Input depth-group slicing (for `D > 32` / `> 1,024` channels).** For a chunk reading `d <= 32` depth groups
+starting at `in_group` out of an intermediate tensor with `in_groups` total depth groups, setting the input
+transfer block address offset to `in_group * w * 32` bytes, `u[15] = w * in_groups` (and `u[13] = step * w * in_groups`,
+`u[14] = (step - top) * w * in_groups` when `my > 1`), while keeping `u[9] = u[10] = w` and `u[18] = d - 1`, reads
+that contiguous group slice in place with zero extra copies. Paired with standard output group slicing (`Concat`
+output offset `group * ox * 32` and `u[8]/u[9]` strided by `groups`), this handles `> 1,024`-channel depthwise
+and pooling layers bit-exact on `/dev/accel/accel0` (hardware-verified for `e = 1` and `e = 2`, 1,088–1,536 channels).
 
 If ny = 1: again = (oh <= kh), late = kh. If ny > 1: again = (sh < kh), late = (kh-1)/sh rounded down.
 rows = yt + late if again, else yt.

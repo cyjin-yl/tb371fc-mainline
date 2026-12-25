@@ -136,7 +136,9 @@ pub fn geometry(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
         my = up(full, rows);
         ny = ny.max(((my * rows - s.kh) / s.sh + 1) / p.yt);
         read = my * rows;
-        if (s.groups_in() > 1 || p.nx > 1) && read < (ny * p.yt - 1) * s.sh + s.kh {
+        if (s.groups_in() > 1 || p.nx > 1 || (ny > 1 && s.sh == 1))
+            && read < (ny * p.yt - 1) * s.sh + s.kh
+        {
             fail!("{read} input rows do not cover {} output rows", ny * p.yt);
         }
         // 16 bit values take the room of the second column anyway.

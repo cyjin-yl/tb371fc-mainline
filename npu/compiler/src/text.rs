@@ -21,6 +21,14 @@ enum Choice {
     Plans(Vec<LayerPlan>),
 }
 
+/// Output element type of a trailing CPU argmax over the channel axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgMaxType {
+    I32,
+    I64,
+    U8,
+}
+
 /// A graph, and what the text says about the plans of its layers.
 pub struct Parsed {
     pub graph: Graph,
@@ -29,9 +37,11 @@ pub struct Parsed {
     places: Option<Vec<usize>>,
     /// Factor of a softmax after the network. It runs on the CPU.
     pub softmax: Option<f32>,
+    /// Output type of a channel-axis argmax after the network. It runs on the CPU.
+    pub argmax: Option<ArgMaxType>,
 }
 
-/// One file for the NPU: some layers of the graph.
+/// One file (or vertical X-strip set for wide layers) for the NPU: some layers of the graph.
 pub struct Part {
     /// number of the first layer in the whole graph
     pub first: usize,
@@ -40,27 +50,47 @@ pub struct Part {
     pub inputs: Vec<usize>,
     /// whole-graph tensor index produced by this part
     pub output: usize,
+    /// full NHWC size `(h, w, d)` of this part's output tensor
+    pub out_size: (u32, u32, u32),
     pub parsed: Parsed,
+    /// When present, this wide part (`width > 224`) executes as disjoint vertical X-strips.
+    pub strips: Option<Vec<crate::tile::Strip>>,
+}
+
+impl Part {
+    /// Number of compiled NPU binaries (and hashes) in this part.
+    pub fn unit_count(&self) -> usize {
+        self.strips.as_ref().map_or(1, Vec::len)
+    }
 }
 
 impl Parsed {
-    /// Cut a network that is too long for one file. Supports skip connections across parts
-    /// by passing previously produced tensors as additional inputs to later parts.
+    /// Wrap a graph with default compiler plan choices.
+    pub fn from_graph(graph: Graph) -> Self {
+        let choices = vec![Choice::Own; graph.layers.len()];
+        Parsed { graph, choices, places: None, softmax: None, argmax: None }
+    }
+
+    /// Cut a network that is too long or too wide (`width > 224`) for one file. Supports
+    /// skip connections across parts and vertical X-strip tiling for wide sub-graphs.
     pub fn parts(self) -> Result<Vec<Part>> {
         let n_in = self.graph.inputs.len();
         let count = self.graph.layers.len();
+        let sizes = crate::lower::sizes(&self.graph)?;
         let whole = match self.compile() {
             Ok(_) => {
+                let out_size = sizes[n_in + count - 1].size;
                 return Ok(vec![Part {
                     first: 0,
                     inputs: (0..n_in).collect(),
                     output: n_in + count - 1,
+                    out_size,
                     parsed: self,
+                    strips: None,
                 }]);
             }
             Err(e) => e,
         };
-        let sizes = crate::lower::sizes(&self.graph)?;
         let mut parts: Vec<Part> = Vec::new();
         let mut first = 0;
         while first < count {
@@ -73,12 +103,57 @@ impl Parsed {
                     choices: self.choices[first..end].to_vec(),
                     places: None,
                     softmax: None,
+                    argmax: None,
                 };
                 (parsed, ext)
             };
-            // Check shortest cut first; if even that fails, report the error cleanly.
+            // Check shortest cut first; if it fails due to width > 224, use vertical strip tiling.
             let (first_p, first_ext) = make_part(cands[0]);
             if let Err(e) = first_p.compile() {
+                let sub_sizes = crate::lower::sizes(&first_p.graph)?;
+                if crate::tile::has_wide_tensor(&sub_sizes) {
+                    if let Ok(first_strips) = crate::tile::tile_part(&first_p.graph) {
+                        let mut best = (cands[0], first_p, first_ext, first_strips);
+                        // Fuse consecutive wide layers (e.g. 513->257->...->129 stem, or
+                        // multi-bucket per-channel wide stem convs + concat + select) into one tiled part.
+                        for &cand_end in &cands[1..] {
+                            let out_wide = sizes[n_in + best.0 - 1].size.1 > crate::tile::MAX_WIDTH;
+                            let next_reads_wide = self.graph.layers[best.0..cand_end]
+                                .iter()
+                                .flat_map(|l| &l.from)
+                                .any(|&t| sizes[t].size.1 > crate::tile::MAX_WIDTH);
+                            let next_is_recombine = self.graph.layers[best.0..cand_end]
+                                .iter()
+                                .all(|l| matches!(l.op, crate::graph::Op::Concat | crate::graph::Op::Select { .. }));
+                            if !out_wide && !next_reads_wide && !next_is_recombine {
+                                break;
+                            }
+                            if cand_end - first > 40 {
+                                break;
+                            }
+                            let (p, ext) = make_part(cand_end);
+                            if let Ok(st) = crate::tile::tile_part(&p.graph) {
+                                if st.len() <= best.3.len() + 2 {
+                                    best = (cand_end, p, ext, st);
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        let (end, parsed, ext, strips) = best;
+                        let out_size = sizes[n_in + end - 1].size;
+                        parts.push(Part {
+                            first,
+                            inputs: ext,
+                            output: n_in + end - 1,
+                            out_size,
+                            parsed,
+                            strips: Some(strips),
+                        });
+                        first = end;
+                        continue;
+                    }
+                }
                 if first == 0 && cands.len() == 1 {
                     return Err(whole);
                 }
@@ -98,7 +173,8 @@ impl Parsed {
                 }
             }
             let (end, parsed, ext) = best;
-            parts.push(Part { first, inputs: ext, output: n_in + end - 1, parsed });
+            let out_size = sizes[n_in + end - 1].size;
+            parts.push(Part { first, inputs: ext, output: n_in + end - 1, out_size, parsed, strips: None });
             first = end;
         }
         Ok(parts)
@@ -340,6 +416,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
     let mut graph = Graph { inputs: vec![], layers: vec![] };
     let mut choices = Vec::new();
     let mut softmax = None;
+    let mut argmax = None;
     let mut places = None;
     // Names of the inputs and of the results of the layers.
     let mut names: Vec<Option<&str>> = Vec::new();
@@ -357,8 +434,8 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
                 }
                 return f.done();
             }
-            if softmax.is_some() {
-                fail!("softmax must be the last line");
+            if softmax.is_some() || argmax.is_some() {
+                fail!("softmax/argmax must be the last line");
             }
             if kind == "softmax" {
                 let beta = f.list::<f32>("beta", 1)?[0];
@@ -366,6 +443,19 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
                     fail!("softmax needs a layer before it and a factor above 0");
                 }
                 softmax = Some(beta);
+                return f.done();
+            }
+            if kind == "argmax" {
+                if graph.layers.is_empty() {
+                    fail!("argmax needs a layer before it");
+                }
+                let ty = match f.take("type")? {
+                    "i32" => ArgMaxType::I32,
+                    "i64" => ArgMaxType::I64,
+                    "u8" => ArgMaxType::U8,
+                    t => fail!("argmax type={t}: expected i32, i64 or u8"),
+                };
+                argmax = Some(ty);
                 return f.done();
             }
             let name = f.0.remove("name");
@@ -405,5 +495,5 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
         };
         one().map_err(|e| Error(format!("line {}: {e}", n + 1)))?;
     }
-    Ok(Parsed { graph, choices, places, softmax })
+    Ok(Parsed { graph, choices, places, softmax, argmax })
 }

@@ -254,17 +254,18 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
     }
     memory.write(l, i, &plan, &geo)?;
     let f = factors(l, i, Some(&plan), shape.bytes)?;
+    let in_groups = up(l.tensors[step.from[0]].size.2, 32);
     let groups = up(l.tensors[step.to].size.2, 32);
     let (out_h, out_w) = match step.scatter {
         Some(sc) => ((geo.written - 1) * sc.sy + sc.py + 1, sc.target_w),
         None => (geo.written, geo.ox),
     };
-    for (h, w, g) in [(shape.h, shape.stride, shape.groups_in()), (out_h, out_w, groups)] {
+    for (h, w, g) in [(shape.h, shape.stride, in_groups), (out_h, out_w, groups)] {
         if u64::from(h) * u64::from(w) * u64::from(g) * 32 > MAX_TENSOR {
             fail!("a tensor is larger than {} MiB", MAX_TENSOR >> 20);
         }
     }
-    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, groups, scatter: step.scatter })
+    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, in_groups, groups, scatter: step.scatter })
 }
 
 /// Code and transfer blocks of a layer.
@@ -766,7 +767,14 @@ pub fn compile_order(
                 offsets.push((b.channel, offset));
                 let mut writes = None;
                 let (buffer, value) = match (b.role, uses[i]) {
-                    (Role::Input, (Some(n), _)) => (Buffer::Intermediate, places[n] as u32),
+                    (Role::Input, (Some(n), _)) => {
+                        let in_slice = if number[s.from[0]] == Some(n) {
+                            s.in_group * jobs[*step].shape.stride * 32
+                        } else {
+                            0
+                        };
+                        (Buffer::Intermediate, places[n] as u32 + in_slice)
+                    }
                     (Role::Input, _) => match l.tensors[s.from[0]].place {
                         Place::Input(n) => (Buffer::Input(n), 0),
                         _ => fail!("a tensor is read too early"),
@@ -789,7 +797,7 @@ pub fn compile_order(
                             let room = s.from.iter().filter_map(|&t| number[t]).map(|k| between[k].room as u32).min().unwrap_or(between[n].room as u32);
                             (Use::Read, value, room)
                         }
-                        Some(n) => (Use::Read, value, between[n].written as u32),
+                        Some(n) => (Use::Read, places[n] as u32, between[n].written as u32),
                         None => {
                             let (h, w, d) = l.tensors[s.from[0]].size;
                             (Use::Read, 0, input_forms[s.from[0]].size(h, w, d) as u32)

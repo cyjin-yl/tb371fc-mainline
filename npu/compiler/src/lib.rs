@@ -19,6 +19,7 @@ pub mod reference;
 pub mod tensor;
 pub mod text;
 pub mod tflite;
+pub mod tile;
 mod uapi;
 
 pub use graph::{Bias, Graph, Input, Layer, Op, Padding, Range};

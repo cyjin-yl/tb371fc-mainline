@@ -118,7 +118,16 @@ fn refuses_what_is_not_covered() {
     refused((8, 225, 32), vec![layer(conv(32, 32, 9), (3, 3), (1, 1), same)], "width of the input");
     refused((8, 8, 32), vec![layer(conv(16, 32, 9), (3, 3), (1, 1), same)], "weights, expected");
     refused((8, 8, 32), vec![layer(Op::MaxPool, (2, 2), (0, 1), same)], "is not in 1 to");
-    refused((8, 8, 1056), vec![layer(Op::MaxPool, (2, 2), (2, 2), same)], "depth groups");
+    // Single-step hardware MaxPool still caps at 32 depth groups (1024ch); lower() chunks >1024ch.
+    {
+        let s = npuc::graph::Shape {
+            kind: npuc::graph::Kind::Max,
+            h: 8, w: 8, d: 1056, oh: 4, ow: 4, o: 1056,
+            kh: 2, kw: 2, sh: 2, sw: 2, top: 0, left: 0, stride: 8, bytes: 1,
+        };
+        let e = npuc::plan::choose(&s, true).unwrap_err().0;
+        assert!(e.contains("depth groups"), "{e}");
+    }
     refused((1, 1, 32), vec![layer(Op::MaxPool, (2, 2), (1, 1), Padding::Valid)], "larger than the");
     // Without 0 in the range the zero point does not fit into the byte for the padding.
     let g = Graph::chain((8, 8, 32), Range { min: 1.0, max: 2.0 }, vec![layer(conv(32, 32, 1), (1, 1), (1, 1), same)]);
@@ -1432,6 +1441,30 @@ fn depthwise_output_sram_bias_and_multigroup_rows() {
     );
     let c2 = compile(&g2).unwrap();
     check(&c2).unwrap();
+
+    // 3) Single-group (D = 1) stride-1 Depthwise with ny > 1 (128x128x32 from UNet 256,
+    //    257x87x16 from DeepLabv3 513) must also cover all ny*yt output rows (prevents 0x2712).
+    for (h, w, d) in [(128u32, 128u32, 32u32), (257, 87, 16)] {
+        let dw3 = layer(
+            Op::Depthwise {
+                weights: Weights {
+                    data: vec![129; (9 * d) as usize],
+                    range: Range { min: -1.0, max: 1.0 },
+                    bias: Bias::Raw(vec![0; d as usize]),
+                },
+                out: Range { min: 0.0, max: 6.0 },
+            },
+            (3, 3),
+            (1, 1),
+            Padding::Same,
+        );
+        let g3 = Graph::chain((h, w, d), Range { min: 0.0, max: 6.0 }, vec![dw3]);
+        let c3 = compile(&g3).unwrap();
+        check(&c3).unwrap();
+        let sh = npuc::lower::lower(&g3).unwrap().steps[0].shape;
+        let geo = npuc::plan::check(&sh, &c3.plans[0]).unwrap();
+        assert!(geo.my * geo.rows >= (geo.ny * c3.plans[0].yt - 1) * sh.sh + sh.kh);
+    }
     let (l2, _) = (npuc::lower(&g2).unwrap(), ());
     let geo2 = npuc::plan::geometry(&l2.steps[0].shape, &c2.plans[0]).unwrap();
     assert!(
@@ -2023,5 +2056,397 @@ fn tflite_wave3_transpose_conv_and_large_avgpool() {
                 assert!(got[p * 8 + ch].abs_diff(exp) <= 1, "ch {ch} p {p}: got {}, exp {exp}", got[p * 8 + ch]);
             }
         }
+    }
+}
+
+/// Wave 4: >1024-channel Depthwise, MaxPool, and padded AvgPool via zero-copy input/output group chunking.
+#[test]
+fn wave4_high_channel_depthwise_and_pool() {
+    // 1. Standalone 1152-channel (36 groups) 3x3 stride-1 Depthwise with bias
+    let (h, w, d) = (6u32, 6u32, 1152u32);
+    let w_data: Vec<u8> = (0..(9 * d) as usize).map(|i| (100 + (i * 13) % 55) as u8).collect();
+    let b_raw: Vec<i32> = (0..d as usize).map(|c| ((c as i32 % 17) - 8) * 12).collect();
+    let dw = layer(
+        Op::Depthwise {
+            weights: Weights {
+                data: w_data.clone(),
+                range: Range { min: -2.0, max: 2.0 },
+                bias: Bias::Raw(b_raw.clone()),
+            },
+            out: Range { min: -8.0, max: 8.0 },
+        },
+        (3, 3),
+        (1, 1),
+        Padding::Same,
+    );
+    let g = Graph::chain((h, w, d), Range { min: -2.0, max: 2.0 }, vec![dw]);
+    let c = compile(&g).unwrap();
+    check(&c).unwrap();
+    let inp: Vec<u8> = (0..(h * w * d) as usize).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+    let got = run(&g, std::slice::from_ref(&inp), Rounding::default()).unwrap();
+    // Compare against two explicit 1024ch + 128ch sub-graphs run independently.
+    for (c0, c1) in [(0usize, 1024usize), (1024usize, 1152usize)] {
+        let len = c1 - c0;
+        let sub_in: Vec<u8> = inp.chunks(d as usize).flat_map(|px| &px[c0..c1]).copied().collect();
+        let mut sub_w = Vec::with_capacity(9 * len);
+        for k in 0..9 {
+            sub_w.extend_from_slice(&w_data[k * d as usize + c0..k * d as usize + c1]);
+        }
+        let sub_dw = layer(
+            Op::Depthwise {
+                weights: Weights {
+                    data: sub_w,
+                    range: Range { min: -2.0, max: 2.0 },
+                    bias: Bias::Raw(b_raw[c0..c1].to_vec()),
+                },
+                out: Range { min: -8.0, max: 8.0 },
+            },
+            (3, 3),
+            (1, 1),
+            Padding::Same,
+        );
+        let sub_g = Graph::chain((h, w, len as u32), Range { min: -2.0, max: 2.0 }, vec![sub_dw]);
+        let exp = run(&sub_g, &[sub_in], Rounding::default()).unwrap();
+        let slice_got: Vec<u8> = got.chunks(d as usize).flat_map(|px| &px[c0..c1]).copied().collect();
+        assert_eq!(slice_got, exp, "chunk {c0}..{c1} mismatch");
+    }
+
+    // 2. Interior 1280-channel (40 groups) 5x5 stride-2 Depthwise + 1x1 Conv projection
+    let c1 = layer(
+        Op::Conv {
+            channels: 1280,
+            weights: weights(1280 * 32, 1280, 1),
+            out: UNIT,
+        },
+        (1, 1),
+        (1, 1),
+        Padding::Valid,
+    );
+    let dw2 = layer(
+        Op::Depthwise {
+            weights: Weights {
+                data: (0..25 * 1280).map(|i| (120 + (i * 7) % 16) as u8).collect(),
+                range: Range { min: -1.0, max: 1.0 },
+                bias: Bias::Raw(vec![0; 1280]),
+            },
+            out: UNIT,
+        },
+        (5, 5),
+        (2, 2),
+        Padding::Same,
+    );
+    let c2 = layer(
+        Op::Conv {
+            channels: 32,
+            weights: weights(1280 * 32, 32, 1),
+            out: UNIT,
+        },
+        (1, 1),
+        (1, 1),
+        Padding::Valid,
+    );
+    let g2 = Graph::chain((8, 8, 32), UNIT, vec![c1, dw2, c2]);
+    let comp2 = compile(&g2).unwrap();
+    check(&comp2).unwrap();
+
+    // 3. >1024-channel MaxPool (1088ch = 34 groups) and padded AvgPool (1056ch = 33 groups)
+    let g_mp = Graph::chain((6, 6, 1088), UNIT, vec![layer(Op::MaxPool, (2, 2), (2, 2), Padding::Same)]);
+    check(&compile(&g_mp).unwrap()).unwrap();
+    let g_ap = Graph::chain((5, 5, 1056), UNIT, vec![layer(Op::AvgPool, (3, 3), (2, 2), Padding::Same)]);
+    check(&compile(&g_ap).unwrap()).unwrap();
+
+    // 4. Malformed Read with t.from < region.start must return Err without unsigned underflow panic.
+    let mut bad = compile(&g_mp).unwrap();
+    let reg = bad
+        .regions
+        .iter_mut()
+        .find(|reg| reg.what == npuc::check::Use::Read && reg.second.is_none())
+        .expect("read region present");
+    reg.start += 32;
+    let err = check(&bad).unwrap_err().0;
+    assert!(err.contains("reads"), "expected bounds error from check::one, got: {err}");
+}
+
+/// Wave 4: Trailing TFLite ARG_MAX (op 56) on CPU (i64, i32, u8, negative axis, tie-breaking).
+#[test]
+fn wave4_tflite_argmax() {
+    use Value::*;
+    use npuc::reference::argmax;
+    use npuc::text::ArgMaxType;
+    use npuc::tflite::import;
+    let quant = |s: f32, z: i64| [(2, List(4, s.to_le_bytes().to_vec())), (3, List(8, z.to_le_bytes().to_vec()))];
+
+    // Tie-breaking: first winning index wins.
+    let data = vec![10u8, 50, 50, 20, 100, 99, 100, 100, 0, 0, 1, 255];
+    assert_eq!(argmax(&data, 4).unwrap(), vec![1, 0, 3]);
+
+    let dir = std::env::temp_dir().join("npuc-w4-argmax-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (tag, axis_val, out_dtype, exp_ty) in [
+        ("i64_ax3", 3i32, 4u8, ArgMaxType::I64),
+        ("i32_neg1", -1i32, 2u8, ArgMaxType::I32),
+        ("u8_ax3", 3i32, 3u8, ArgMaxType::U8),
+    ] {
+        let q = quant(1.0, 0);
+        let pool_opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Int(1)), (4, Int(1))];
+        let am_opts = [(0, Byte(out_dtype))];
+        let ax_b = axis_val.to_le_bytes().to_vec();
+        let mut buf = vec![0; 8];
+        let root = table(
+            &mut buf,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(17)), (3, Int(17))], &[(0, Byte(56)), (3, Int(56))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, 4, 4, 5])), (1, Byte(3)), (4, Table(&q))],
+                        &[(0, ints(&[1, 4, 4, 5])), (1, Byte(3)), (4, Table(&q))],
+                        &[(0, ints(&[])), (1, Byte(2)), (2, Int(1))],
+                        &[(0, ints(&[1, 4, 4])), (1, Byte(out_dtype))][..],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[3])),
+                    (3, Tables(vec![
+                        &[(0, Int(0)), (1, ints(&[0])), (2, ints(&[1])), (4, Table(&pool_opts))],
+                        &[(0, Int(1)), (1, ints(&[1, 2])), (2, ints(&[3])), (4, Table(&am_opts))],
+                    ])),
+                ]])),
+                (4, Tables(vec![&[], &[(0, List(1, ax_b))]])),
+            ],
+        );
+        point(&mut buf, 0, root);
+        buf[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join(tag);
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&buf).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        assert_eq!(parsed.argmax, Some(exp_ty));
+        assert_eq!(parsed.softmax, None);
+        check(&parsed.compile().unwrap()).unwrap();
+    }
+}
+
+/// Wave 4: Vertical X-strip tiling for wide graphs (`width > 224`), bit-exact vs untiled reference.
+#[test]
+fn wave4_wide_strip_tiling_exact() {
+    use npuc::tile::{crop_x, paste_x};
+
+    // 1. 4-layer wide stem (300 -> 150 -> 150 -> 75, mimicking DeepLabv3 front stem)
+    let l0 = layer(
+        Op::Conv { channels: 16, weights: weights(9 * 3 * 16, 16, 1), out: UNIT },
+        (3, 3),
+        (2, 2),
+        Padding::Same,
+    );
+    let l1 = layer(
+        Op::Depthwise {
+            weights: Weights {
+                data: (0..9 * 16).map(|i| (120 + (i * 5) % 16) as u8).collect(),
+                range: Range { min: -1.0, max: 1.0 },
+                bias: Bias::Raw(vec![0; 16]),
+            },
+            out: UNIT,
+        },
+        (3, 3),
+        (1, 1),
+        Padding::Same,
+    );
+    let l2 = layer(
+        Op::Conv { channels: 32, weights: weights(16 * 32, 32, 1), out: UNIT },
+        (1, 1),
+        (1, 1),
+        Padding::Valid,
+    );
+    let l3 = layer(
+        Op::Depthwise {
+            weights: Weights {
+                data: (0..9 * 32).map(|i| (122 + (i * 3) % 12) as u8).collect(),
+                range: Range { min: -1.0, max: 1.0 },
+                bias: Bias::Raw(vec![0; 32]),
+            },
+            out: UNIT,
+        },
+        (3, 3),
+        (2, 2),
+        Padding::Same,
+    );
+    let g_stem = Graph::chain((16, 513, 3), UNIT, vec![l0, l1, l2, l3]);
+    let inp_stem: Vec<u8> = (0..16 * 513 * 3).map(|i| ((i * 19 + 5) % 251) as u8).collect();
+    let expected_stem = run(&g_stem, std::slice::from_ref(&inp_stem), Rounding::default()).unwrap();
+    let parsed_stem = npuc::text::Parsed::from_graph(g_stem.clone());
+    let parts_stem = parsed_stem.parts().unwrap();
+    assert_eq!(parts_stem.len(), 1, "513->257->257->129 stem should fuse into 1 tiled part");
+    let strips = parts_stem[0].strips.as_ref().expect("expected strip tiling");
+    assert!(strips.len() >= 3);
+    let mut got_stem = vec![0u8; (4 * 129 * 32) as usize];
+    for st in strips {
+        let c = st.parsed.compile().unwrap();
+        check(&c).unwrap();
+        let s_in: Vec<Vec<u8>> = st
+            .in_slices
+            .iter()
+            .map(|&(_, x0, x1)| crop_x(&inp_stem, (16, 513, 3), x0, x1).unwrap())
+            .collect();
+        let (l, _) = st.parsed.steps().unwrap();
+        let s_out = run_plans(&l, &c.plans, &s_in, Rounding::default()).unwrap();
+        paste_x(&mut got_stem, (4, 129, 32), st.out_x, &s_out, st.out_w).unwrap();
+    }
+    assert_eq!(got_stem, expected_stem, "4-layer wide stem strip tiling must be 100% bit-exact");
+
+    // 2. Wide 2x align_corners Interleave upsampling (129 -> 257 -> 513, mimicking DeepLabv3 head)
+    let mut g_up = Graph {
+        inputs: vec![Input { size: (8, 129, 16), range: UNIT }],
+        layers: vec![
+            Layer { op: Op::AvgPool, from: vec![0], kernel: (1, 2), stride: (1, 1), padding: Padding::Valid },
+            Layer { op: Op::Interleave { sy: 1, sx: 2, oh: 8, ow: 257 }, from: vec![0, 1], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+            Layer { op: Op::AvgPool, from: vec![2], kernel: (1, 2), stride: (1, 1), padding: Padding::Valid },
+            Layer { op: Op::Interleave { sy: 1, sx: 2, oh: 8, ow: 513 }, from: vec![2, 3], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+        ],
+    };
+    let inp_up: Vec<u8> = (0..8 * 129 * 16).map(|i| ((i * 23 + 11) % 256) as u8).collect();
+    let expected_up = run(&g_up, std::slice::from_ref(&inp_up), Rounding::default()).unwrap();
+    let all_sz: Vec<(u32, u32, u32)> = npuc::lower::sizes(&g_up).unwrap().into_iter().map(|t| t.size).collect();
+    let parts_up = npuc::text::Parsed::from_graph(std::mem::replace(&mut g_up, Graph { inputs: vec![], layers: vec![] })).parts().unwrap();
+    let mut state = std::collections::HashMap::new();
+    state.insert(0usize, inp_up);
+    let mut last_id = 0usize;
+    for p in &parts_up {
+        if let Some(strips) = &p.strips {
+            let (oh, ow, od) = p.out_size;
+            let mut out = vec![0u8; (oh * ow * od) as usize];
+            for st in strips {
+                let c = st.parsed.compile().unwrap();
+                check(&c).unwrap();
+                let s_in: Vec<Vec<u8>> = st
+                    .in_slices
+                    .iter()
+                    .map(|&(pin, x0, x1)| crop_x(&state[&p.inputs[pin]], all_sz[p.inputs[pin]], x0, x1).unwrap())
+                    .collect();
+                let (l, _) = st.parsed.steps().unwrap();
+                let s_out = run_plans(&l, &c.plans, &s_in, Rounding::default()).unwrap();
+                paste_x(&mut out, p.out_size, st.out_x, &s_out, st.out_w).unwrap();
+            }
+            state.insert(p.output, out);
+        } else {
+            let c = p.parsed.compile().unwrap();
+            check(&c).unwrap();
+            let p_in: Vec<Vec<u8>> = p.inputs.iter().map(|id| state[id].clone()).collect();
+            let (l, _) = p.parsed.steps().unwrap();
+            state.insert(p.output, run_plans(&l, &c.plans, &p_in, Rounding::default()).unwrap());
+        }
+        last_id = p.output;
+    }
+    assert_eq!(state[&last_id], expected_up, "wide 129->257->513 interleave strip tiling must be 100% bit-exact");
+}
+
+/// Wave 4 bonus: Dynamic elementwise MUL (op 18) including Squeeze-and-Excitation 1x1xC broadcast.
+#[test]
+fn wave4_tflite_dynamic_mul_and_se() {
+    use Value::*;
+    use npuc::tflite::import;
+    let quant = |s: f32, z: i64| [(2, List(4, s.to_le_bytes().to_vec())), (3, List(8, z.to_le_bytes().to_vec()))];
+
+    let dir = std::env::temp_dir().join("npuc-w4-mul-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Same-shape signed * signed dynamic MUL: [-2, 2] * [-2, 2] -> [-4, 4]
+    {
+        let qa = quant(4.0 / 255.0, 128);
+        let qb = quant(4.0 / 255.0, 128);
+        let qo = quant(8.0 / 255.0, 128);
+        let opts = [(0, Byte(0))];
+        let mut buf = vec![0; 8];
+        let root = table(
+            &mut buf,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(18)), (3, Int(18))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&qa))],
+                        &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&qb))],
+                        &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&qo))],
+                    ])),
+                    (1, ints(&[0, 1])),
+                    (2, ints(&[2])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(&opts))]])),
+                ]])),
+                (4, Tables(vec![&[]])),
+            ],
+        );
+        point(&mut buf, 0, root);
+        buf[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join("elem");
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&buf).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        let c = parsed.compile().unwrap();
+        check(&c).unwrap();
+        let a: Vec<u8> = (0..128).map(|i| (i * 2) as u8).collect();
+        let b: Vec<u8> = (0..128).map(|i| ((i * 5 + 30) % 256) as u8).collect();
+        let got = run(&parsed.graph, &[a.clone(), b.clone()], Rounding::default()).unwrap();
+        let sa = 4.0 / 255.0f64;
+        let so = 8.0 / 255.0f64;
+        let mut worst = 0u8;
+        for i in 0..128 {
+            let va = (f64::from(a[i]) - 128.0) * sa;
+            let vb = (f64::from(b[i]) - 128.0) * sa;
+            let exp = ((va * vb) / so + 128.0).round().clamp(0.0, 255.0) as u8;
+            worst = worst.max(got[i].abs_diff(exp));
+        }
+        assert!(worst <= 5, "dynamic MUL worst error {worst} > 5 LSB");
+    }
+
+    // 2. Squeeze-and-Excitation broadcast MUL: (4x4x8, [0, 6]) * (1x1x8, [0, 1]) -> (4x4x8, [0, 6])
+    {
+        let qx = quant(6.0 / 255.0, 0);
+        let qs = quant(1.0 / 255.0, 0);
+        let opts = [(0, Byte(0))];
+        let mut buf = vec![0; 8];
+        let root = table(
+            &mut buf,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(18)), (3, Int(18))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&qx))],
+                        &[(0, ints(&[1, 1, 1, 8])), (1, Byte(3)), (4, Table(&qs))],
+                        &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&qx))],
+                    ])),
+                    (1, ints(&[0, 1])),
+                    (2, ints(&[2])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(&opts))]])),
+                ]])),
+                (4, Tables(vec![&[]])),
+            ],
+        );
+        point(&mut buf, 0, root);
+        buf[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join("se");
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&buf).unwrap();
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        let c = parsed.compile().unwrap();
+        check(&c).unwrap();
+        let x: Vec<u8> = (0..128).map(|i| ((i * 11 + 5) % 256) as u8).collect();
+        let s: Vec<u8> = vec![0, 32, 64, 128, 160, 192, 224, 255];
+        let got = run(&parsed.graph, &[x.clone(), s.clone()], Rounding::default()).unwrap();
+        let mut worst = 0u8;
+        for p in 0..16 {
+            for ch in 0..8 {
+                let vx = f64::from(x[p * 8 + ch]) * (6.0 / 255.0);
+                let vs = f64::from(s[ch]) / 255.0;
+                let exp = ((vx * vs) / (6.0 / 255.0)).round().clamp(0.0, 255.0) as u8;
+                worst = worst.max(got[p * 8 + ch].abs_diff(exp));
+            }
+        }
+        assert!(worst <= 5, "SE broadcast MUL worst error {worst} > 5 LSB");
     }
 }
