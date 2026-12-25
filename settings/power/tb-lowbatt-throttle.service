@@ -1,0 +1,17 @@
+[Unit]
+Description=TB371FC opt-in low-battery CPU/GPU throttling (MM8013)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/tb-lowbatt-throttle
+Restart=on-failure
+RestartSec=10
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/sys/devices/system/cpu/cpufreq /sys/class/devfreq -/sys/devices/platform/soc@0/3d00000.gpu/devfreq
+
+[Install]
+WantedBy=multi-user.target

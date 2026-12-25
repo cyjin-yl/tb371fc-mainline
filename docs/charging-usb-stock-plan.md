@@ -135,10 +135,24 @@ Booted `7.3.10-tb371fc+` with `usb-reference=on,spmi-profile=reference,ps5169-re
   - Stock `kona-thermal.dtsi` (`ddr-step`) monitors `&tsens1 3` with a 100 °C passive trip (5 °C hysteresis) to throttle GPU/CDSP/NPU.
   - Mainline `sm8250.dtsi` defines `mem-thermal` on `&tsens1 3` with only a 90 °C `hot` trip (notification only) and no `cooling-maps`, even though `&gpu` already exposes `#cooling-cells = <2>` (`CONFIG_DEVFREQ_THERMAL=y`).
   - Patch `0087` adds the 100 °C / 5 °C hysteresis passive trip and maps it to `&gpu`.
-- **Low-battery (BCL) throttling — deferred (missing mainline driver):**
+- **Low-battery (BCL) throttling — implemented opt-in (patches `0095`–`0097` + `settings/power/`):**
   - Stock uses `pm8150b_bcl: bcl@1d00` (`compatible = "qcom,bcl-v5"`, 3 hardware threshold interrupts `bcl-lvl0/1/2` for IBAT/VBAT) plus `qcom,msm-bcl-soc`.
-  - Mainline Linux 7.3/7.4 (`drivers/thermal/qcom/`) has **no** `qcom,bcl-v5` SPMI BCL driver.
-  - Clean-room options: (1) write an upstream-style `qcom-spmi-bcl-pmic5` thermal sensor driver from public CLO/LineageOS GPL `bcl_pmic5.c` and map `bcl-lvl0/1/2` to `&cpu4`/`&cpu7`/`&gpu`; or (2) use a lightweight userspace low-VBAT/low-SoC cap reading the MM8013 fuel gauge (`power_supply` sysfs) until a kernel driver exists.
+  - Register map verified directly from public CLO/LineageOS/Lenovo GPL `drivers/thermal/qcom/bcl_pmic5.c`: `BCL_IRQ_STATUS` (`0x08`, bits 0..2), `BCL_MONITOR_EN` (`0x46`, bit 7), pre-programmed VBAT thresholds `0x48`/`0x49`/`0x4a`, `BCL_IADC_BF_DGL_CTL` (`0x59`, `0x0e` = 16 ms), `BCL_VBAT_READ` (`0x76`), `BCL_IBAT_READ` (`0x86`), and SPMI IRQs `<0x2 0x1d 0..2>`.
+  - **[patch 0095](../patches/tb371fc/0095-dt-bindings-thermal-add-Qualcomm-SPMI-PMIC5-BCL.patch) & [patch 0096](../patches/tb371fc/0096-thermal-qcom-add-SPMI-PMIC5-BCL-driver.patch):** Clean-room mainline thermal sensor driver `qcom-spmi-bcl-pmic5` (`CONFIG_QCOM_SPMI_BCL_PMIC5=m`). Defaults to **read-only (`monitor_enable=0`)** so boards with an external fuel gauge (MM8013) cannot suffer false throttling before hardware verification; exposes read-only sysfs diagnostics (`vbat_mv`, `ibat_ma`, `vbat_thresholds_mv`, `irq_status`, `monitor_enabled`) and restores original `BCL_MONITOR_EN`/`BCL_IADC_BF_DGL_CTL` on unbind/shutdown when `monitor_enable=1`.
+  - **[patch 0097](../patches/tb371fc/0097-arm64-dts-qcom-sm8250-lenovo-tb371fc-add-PM8150B-BCL.patch):** Wires `pm8150b_bcl: bcl@1d00` under `pmic@2` and maps `pm8150b-bcl-lvl0/1/2` passive thermal zones (`polling-delay-passive = <1000>`) to `&cpu4`, `&cpu7`, and `&gpu` (mirroring stock `kona-thermal-overlay.dtsi`).
+  - **Opt-in userspace low-SoC / low-VBAT companion ([`settings/power/`](../settings/power/README.md)):** Covers stock `qcom,msm-bcl-soc` (low-SoC throttling) and provides an immediate MM8013 `power_supply` fallback (`tb-lowbatt-throttle --dry-run --once`).
+  - **Owner hardware verification steps:**
+    ```sh
+    # 1. Read-only check (default monitor_enable=0; zero throttling):
+    DEV=/sys/bus/platform/devices/c440000.spmi:pmic@2:bcl@1d00
+    grep . "$DEV"/{vbat_mv,ibat_ma,vbat_thresholds_mv,irq_status,monitor_enabled}
+    # 2. If vbat_mv and vbat_thresholds_mv are sane (and irq_status is 0x00 at normal VBAT),
+    #    test arming live:
+    sudo modprobe -r qcom_spmi_bcl_pmic5 && sudo modprobe qcom_spmi_bcl_pmic5 monitor_enable=1
+    cat "$DEV"/monitor_enabled "$DEV"/irq_status
+    # 3. Optional MM8013 low-SoC dry-run check:
+    settings/power/tb-lowbatt-throttle --dry-run --once
+    ```
 
 ### 4.3 Touch orientation sync (edge rejection)
 - **Clean-room GPL protocol** (`LineageOS/android_kernel_xiaomi_sm8250`, `drivers/input/touchscreen/nt36523/nt36xxx.c:2183-2315`):
@@ -148,16 +162,46 @@ Booted `7.3.10-tb371fc+` with `usb-reference=on,spmi-profile=reference,ps5169-re
     - `0xBD, 0x00` — 180°
     - `0xBB, 0x00` — 270° CCW
     - `0x72, <0..3>` — edge filter level
-- **Patch path (needs hardware verification before coding):** Our `nt36523` driver (`0001-23` + `0069`) already sends `EVENT_MAP_HOST_CMD` commands for charger status. Verify on hardware that TB371FC's Novatek firmware ACKs `0xBA..0xBD` (`0x50` clears to `0x00`) and confirm which code matches landscape upright vs rotated edges; then add a small sysfs control (re-applied on resume) driven by GNOME/Mutter orientation changes (or set the default landscape orientation on probe/resume).
+- **Implemented opt-in ([patch 0092](../patches/tb371fc/0092-Input-nt36523-add-sysfs-orientation-and-edge-filter-.patch)):**
+  - Confirmed the exact `0xBA` (0°), `0xBB` (270°), `0xBC` (90°), `0xBD` (180°) commands and the `EVENT_MAP_HOST_CMD` (`0x50`) zero-clear ACK poll against public Lenovo TB371FC GPL `drivers/input/touchscreen/nt36532/nt36xxx_ext_proc.c` (`nvt_edge_reject_set` / `nvt_cmd_store` / `nvt_host_cmd_ack_locked`) as well as LineageOS SM8250 `nt36523/nt36xxx.c` (`0x72 <0..3>`).
+  - Adds read/write `orientation` (`0|90|180|270|unset`) and `edge_filter` (`0..3|unset`) sysfs attributes on `spi14.0` alongside `pen_mode`. Both default to `unset` at probe (zero behaviour change until written), verify firmware ACK (`0x50 == 0x00`) with bounded retries, and re-apply configured values across resume and ESD/WDT fault recovery.
+  - **Owner hardware ACK verification steps:**
+    ```sh
+    TS=/sys/bus/spi/devices/spi14.0
+    cat "$TS/orientation" "$TS/edge_filter"      # expect: unset / unset
+    echo 90  | sudo tee "$TS/orientation"        # returns 0 if 0xBC ACKed (0x50 -> 0x00), else -ETIMEDOUT
+    echo 270 | sudo tee "$TS/orientation"        # test 0xBB and compare rejected edge with finger
+    echo 1   | sudo tee "$TS/edge_filter"        # test 0x72 0x01 ACK
+    echo unset | sudo tee "$TS/orientation" "$TS/edge_filter"  # clear override if desired
+    ```
 
 ### 4.4 Keyboard cover: screen-off notification and battery level
-- **Screen-off notification:**
-  - Public Lenovo GPL (`OSPURCET-780` & `OSPURCET-1235` in `drivers/hid/i2c-hid/i2c-hid-core.c:2048-2165`) sends a 6-byte HID `SET_REPORT` (Output report ID 2):
-    - Screen off: `{0x07, 0x00, 0x04, 0x00, 0x00, 0x05}`, then deasserts `wake_gpio` (GPIO 108) and sends `I2C_HID_PWR_SLEEP`.
-    - Screen on: asserts `wake_gpio`, sends `I2C_HID_PWR_ON`, then `{0x07, 0x00, 0x04, 0x00, 0x01, 0x05}`.
-  - Clean-room mainline path: hook `i2c-hid-of` (or a dedicated `hid-lenovo-tb371fc` driver matching `17ef:6175`) into `drm_panel_follower` (same mechanism patch `0027` uses for `nt36523`), sending the screen-off/on report on panel unprepare/prepare. Verify on hardware that waking the tablet with a keypress or cover open still works cleanly when the screen is off (not suspended).
-- **Cover battery level:**
-  - The public `OSPURCET` `i2c-hid-core.c` GPL code does **not** expose a battery percentage parser (report `0x06` carries attach/hall flags in byte 1 and a 16-bit ADC reading in bytes 5–6; the HID report descriptor declares no Battery Strength usage). Before writing a `power_supply` reporter, verify on hardware (read-only raw input report inspection) whether the pogo cover reports a battery level at all or is bus-powered directly from the tablet.
+- **Screen-off notification — implemented opt-in ([patch 0093](../patches/tb371fc/0093-HID-i2c-hid-add-opt-in-screen-off-notification-for-T.patch) + [patch 0094](../patches/tb371fc/0094-arm64-dts-qcom-sm8250-lenovo-tb371fc-link-keyboard-c.patch)):**
+  - Verified the exact I2C wire framing in public Lenovo TB371FC GPL `drivers/hid/i2c-hid/i2c-hid-core.c:1633-1731` (`OSPURCET-780` & `OSPURCET-1235`): `wCommandRegister` + `SET_REPORT` (`0x03`) with `reportTypeID = 0x22` (Output report ID 2) + 6-byte payload `{0x07, 0x00, 0x04, 0x00, 0x00/0x01, 0x05}`, paired with deasserting/asserting `wake-gpios` (GPIO 108) and `I2C_HID_PWR_SLEEP`/`I2C_HID_PWR_ON`.
+  - Patch `0093` hooks the TB371FC cover into `drm_panel_follower` while keeping it off the generic touchscreen panel-follower path (so boot probe and wakeup capability are preserved). Gated behind runtime module parameter `i2c_hid.screen_off_notify` (default `false`/`0`) so wake-on-keypress cannot regress before hardware testing; if disabled while the screen is off, the next `panel_prepared` still wakes the cover cleanly.
+  - Patch `0094` adds `panel = <&display_panel>;` to `keyboard-cover@60` in `sm8250-lenovo-tb371fc.dts`.
+  - **Owner hardware verification steps:**
+    ```sh
+    # Enable live without rebooting (0 = default inert, 1 = send screen-off/on):
+    echo 1 | sudo tee /sys/module/i2c_hid/parameters/screen_off_notify
+    # Blank the display (idle timeout or lock screen), wait 5 s, then test:
+    #   1) waking with a keyboard press (if screen-off only, not deep suspend),
+    #   2) waking with the power key / cover open and confirming typing + touchpad recover immediately.
+    # Revert immediately if wake-on-keypress regresses:
+    echo 0 | sudo tee /sys/module/i2c_hid/parameters/screen_off_notify
+    ```
+- **Cover battery level — read-only hardware check completed (2026-12-26):**
+  - Read-only sysfs inspection on the live TB371FC (`7.3.10-tb371fc`, cover attached at `i2c-13/13-0060`, `0018:17EF:6175.0001`, bound to `hid-multitouch`):
+    - The 604-byte HID `report_descriptor` declares three Application collections: (1) Digitizers TouchPad (`0x0d/0x05`, Input ID 3 + 1-byte Feature ID 2 for Contact Count Max/Pad Type), (2) Keyboard (`0x01/0x06`, Input ID 4 + LED Output ID 4), and (3) Consumer Control (`0x0c/0x01`, Input ID 5 + Vendor-Defined `0xff00` usage `0xc5` 4-byte Feature ID 6). It contains **no** Battery System (`0x84`/`0x85`) or Generic Device Battery Strength (`0x06`/`0x20`) usage.
+    - `/sys/class/power_supply/` exposes only `ctn730-stylus`, `mm8013`, `nt36523-stylus-battery`, `pm8150b-charger`, and `tcpm-source-psy-...` — no keyboard cover battery supply.
+  - Cross-checking public Lenovo TB371FC GPL `drivers/hid/i2c-hid/i2c-hid-core.c:585-665` shows that Lenovo's downstream driver *does* parse an undeclared Input Report `0x06` for both `17ef:6127` (Bluetooth-detachable keyboard cover) and `17ef:6175`, emitting `kb_batt_level=%d` from `inbuf[9]` (`data[7]` after the 2-byte I2C-HID length header) whenever `inbuf[3] & 0x01` (`kb_connect`) is set (alongside MCU/KB/TP versions in `inbuf[4..6]` and optional BT MAC in `inbuf[10..15]`).
+  - However, patch `0060` previously observed detach/attach packets on the TB371FC pogo cover as 2 bytes (`06 00` / `06 03`). No `power_supply` driver was added blindly to avoid exposing a bogus `0%` battery for a bus-powered pogo cover. To confirm whether this cover sends a longer report `0x06` carrying a real percentage in `data[7]`, enable dynamic debug briefly during one physical detach/re-attach:
+    ```sh
+    echo "func i2c_hid_get_input +p" | sudo tee /sys/kernel/debug/dynamic_debug/control
+    # Detach and re-attach the keyboard cover, then inspect only the report 06 length and byte 9 (avoid sharing bytes 10..15 if BT MAC present):
+    sudo dmesg | grep "input:" | tail -n 10
+    echo "func i2c_hid_get_input -p" | sudo tee /sys/kernel/debug/dynamic_debug/control
+    ```
 
 ### 4.5 Remaining hardware-only items in #17
 These cannot be decided from source alone and stay open for hardware measurement:

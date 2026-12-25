@@ -1,0 +1,179 @@
+#!/bin/bash
+# SPDX-License-Identifier: AGPL-3.0-only
+# Opt-in low-SoC / low-VBAT CPU and GPU ceiling helper for the Lenovo TB371FC.
+#
+# Mirrors stock qcom,msm-bcl-soc throttling using the MM8013 fuel gauge
+# (/sys/class/power_supply/mm8013) while discharging, and acts as a safe
+# userspace fallback if PM8150B bcl@1d00 is not armed.
+#
+# All frequency caps are strictly reversible and restored on AC attach,
+# recovery above hysteresis thresholds, or daemon exit.
+set -euo pipefail
+
+PSY_DIR="${TB_LOWBATT_PSY_DIR:-/sys/class/power_supply/mm8013}"
+CPU_DIR="${TB_LOWBATT_CPU_DIR:-/sys/devices/system/cpu/cpufreq}"
+GPU_DIR="${TB_LOWBATT_GPU_DIR:-/sys/class/devfreq/3d00000.gpu}"
+INTERVAL="${TB_LOWBATT_INTERVAL:-10}"
+
+# Stage 1 (moderate): <= 15% SoC or <= 3.55 V while discharging
+STAGE1_SOC="${TB_LOWBATT_STAGE1_SOC:-15}"
+STAGE1_UV="${TB_LOWBATT_STAGE1_UV:-3550000}"
+STAGE1_CLEAR_SOC="${TB_LOWBATT_STAGE1_CLEAR_SOC:-18}"
+STAGE1_CLEAR_UV="${TB_LOWBATT_STAGE1_CLEAR_UV:-3650000}"
+
+# Stage 2 (severe): <= 5% SoC or <= 3.40 V while discharging
+STAGE2_SOC="${TB_LOWBATT_STAGE2_SOC:-5}"
+STAGE2_UV="${TB_LOWBATT_STAGE2_UV:-3400000}"
+STAGE2_CLEAR_SOC="${TB_LOWBATT_STAGE2_CLEAR_SOC:-8}"
+STAGE2_CLEAR_UV="${TB_LOWBATT_STAGE2_CLEAR_UV:-3500000}"
+
+# Conservative caps (kHz for cpufreq, Hz for devfreq)
+STAGE1_CPU4_KHZ="${TB_LOWBATT_STAGE1_CPU4_KHZ:-1804800}"
+STAGE1_CPU7_KHZ="${TB_LOWBATT_STAGE1_CPU7_KHZ:-2054400}"
+STAGE1_GPU_HZ="${TB_LOWBATT_STAGE1_GPU_HZ:-490000000}"
+
+STAGE2_CPU4_KHZ="${TB_LOWBATT_STAGE2_CPU4_KHZ:-1382400}"
+STAGE2_CPU7_KHZ="${TB_LOWBATT_STAGE2_CPU7_KHZ:-1478400}"
+STAGE2_GPU_HZ="${TB_LOWBATT_STAGE2_GPU_HZ:-305000000}"
+
+DRY_RUN=0
+ONCE=0
+for arg in "$@"; do
+	case "$arg" in
+		--dry-run) DRY_RUN=1 ;;
+		--once) ONCE=1 ;;
+		-h|--help)
+			echo "Usage: $0 [--dry-run] [--once]"
+			exit 0
+			;;
+		*)
+			echo "Unknown option: $arg" >&2
+			exit 2
+			;;
+	esac
+done
+
+read_file_or_empty() {
+	[ -r "$1" ] && tr -d " \r\n" < "$1" || true
+}
+
+write_limit() {
+	local path="$1" val="$2"
+	[ -n "$val" ] || return 0
+	if [ "$DRY_RUN" -eq 1 ]; then
+		echo "dry-run: write $val -> $path"
+		return 0
+	fi
+	if [ -w "$path" ]; then
+		printf "%s\n" "$val" > "$path" 2>/dev/null || true
+	fi
+}
+
+clamp_freq() {
+	local target="$1" max_hw="$2" min_hw="$3"
+	[ -n "$max_hw" ] && [ "$target" -gt "$max_hw" ] && target="$max_hw"
+	[ -n "$min_hw" ] && [ "$target" -lt "$min_hw" ] && target="$min_hw"
+	echo "$target"
+}
+
+# Preserve original GPU max_freq so stage 0 restores the exact pre-run ceiling.
+ORIG_GPU_MAX=$(read_file_or_empty "$GPU_DIR/max_freq")
+
+apply_stage() {
+	local stage="$1"
+	local p4_max p4_min p7_max p7_min g_max g_min
+
+	p4_max=$(read_file_or_empty "$CPU_DIR/policy4/cpuinfo_max_freq")
+	p4_min=$(read_file_or_empty "$CPU_DIR/policy4/cpuinfo_min_freq")
+	p7_max=$(read_file_or_empty "$CPU_DIR/policy7/cpuinfo_max_freq")
+	p7_min=$(read_file_or_empty "$CPU_DIR/policy7/cpuinfo_min_freq")
+	g_max="${ORIG_GPU_MAX:-$(read_file_or_empty "$GPU_DIR/max_freq")}"
+	g_min=$(read_file_or_empty "$GPU_DIR/min_freq")
+
+	case "$stage" in
+		0)
+			[ -n "$p4_max" ] && write_limit "$CPU_DIR/policy4/scaling_max_freq" "$p4_max"
+			[ -n "$p7_max" ] && write_limit "$CPU_DIR/policy7/scaling_max_freq" "$p7_max"
+			[ -n "$g_max" ] && write_limit "$GPU_DIR/max_freq" "$g_max"
+			;;
+		1)
+			[ -n "$p4_max" ] && write_limit "$CPU_DIR/policy4/scaling_max_freq" \
+				"$(clamp_freq "$STAGE1_CPU4_KHZ" "$p4_max" "$p4_min")"
+			[ -n "$p7_max" ] && write_limit "$CPU_DIR/policy7/scaling_max_freq" \
+				"$(clamp_freq "$STAGE1_CPU7_KHZ" "$p7_max" "$p7_min")"
+			[ -n "$g_max" ] && write_limit "$GPU_DIR/max_freq" \
+				"$(clamp_freq "$STAGE1_GPU_HZ" "$g_max" "$g_min")"
+			;;
+		2)
+			[ -n "$p4_max" ] && write_limit "$CPU_DIR/policy4/scaling_max_freq" \
+				"$(clamp_freq "$STAGE2_CPU4_KHZ" "$p4_max" "$p4_min")"
+			[ -n "$p7_max" ] && write_limit "$CPU_DIR/policy7/scaling_max_freq" \
+				"$(clamp_freq "$STAGE2_CPU7_KHZ" "$p7_max" "$p7_min")"
+			[ -n "$g_max" ] && write_limit "$GPU_DIR/max_freq" \
+				"$(clamp_freq "$STAGE2_GPU_HZ" "$g_max" "$g_min")"
+			;;
+	esac
+}
+
+restore_all() {
+	local p4_max p7_max
+	p4_max=$(read_file_or_empty "$CPU_DIR/policy4/cpuinfo_max_freq")
+	p7_max=$(read_file_or_empty "$CPU_DIR/policy7/cpuinfo_max_freq")
+	[ -n "$p4_max" ] && write_limit "$CPU_DIR/policy4/scaling_max_freq" "$p4_max"
+	[ -n "$p7_max" ] && write_limit "$CPU_DIR/policy7/scaling_max_freq" "$p7_max"
+	[ -n "$ORIG_GPU_MAX" ] && write_limit "$GPU_DIR/max_freq" "$ORIG_GPU_MAX"
+}
+[ "$ONCE" -eq 0 ] && trap restore_all EXIT INT TERM
+
+cur_stage=0
+
+compute_stage() {
+	local status="$1" soc="$2" uv="$3" prev="$4"
+
+	if [ "$status" != "Discharging" ]; then
+		echo 0
+		return
+	fi
+
+	if [ "$soc" -le "$STAGE2_SOC" ] || [ "$uv" -le "$STAGE2_UV" ]; then
+		echo 2
+		return
+	fi
+	if [ "$prev" -eq 2 ] && { [ "$soc" -lt "$STAGE2_CLEAR_SOC" ] || [ "$uv" -lt "$STAGE2_CLEAR_UV" ]; }; then
+		echo 2
+		return
+	fi
+
+	if [ "$soc" -le "$STAGE1_SOC" ] || [ "$uv" -le "$STAGE1_UV" ]; then
+		echo 1
+		return
+	fi
+	if [ "$prev" -ge 1 ] && { [ "$soc" -lt "$STAGE1_CLEAR_SOC" ] || [ "$uv" -lt "$STAGE1_CLEAR_UV" ]; }; then
+		echo 1
+		return
+	fi
+
+	echo 0
+}
+
+while true; do
+	status=$(read_file_or_empty "$PSY_DIR/status")
+	soc=$(read_file_or_empty "$PSY_DIR/capacity")
+	uv=$(read_file_or_empty "$PSY_DIR/voltage_now")
+
+	if [ -n "$status" ] && [[ "$soc" =~ ^[0-9]+$ ]] && [[ "$uv" =~ ^[0-9]+$ ]]; then
+		next_stage=$(compute_stage "$status" "$soc" "$uv" "$cur_stage")
+		if [ "$next_stage" -ne "$cur_stage" ] || [ "$ONCE" -eq 1 ]; then
+			echo "tb-lowbatt-throttle: status=$status soc=${soc}% vbat=${uv}uV stage=${cur_stage}->${next_stage}"
+			if [ "$next_stage" -eq 0 ]; then
+				restore_all
+			else
+				apply_stage "$next_stage"
+			fi
+			cur_stage="$next_stage"
+		fi
+	fi
+
+	[ "$ONCE" -eq 1 ] && break
+	sleep "$INTERVAL"
+done
