@@ -47,7 +47,7 @@ The last one was seen only in the journal. `check` used `ausearch -ts boot`, whi
 
 Then *enforcing* (2026-12-25), first with `setenforce 1`, later from the start with `sel1` and `sel2`:
 
-- No failed unit, no refusal. Modules, firmware, network, containers (Podman, Docker), the fingerprint service, sensors and suspend work. Not tried yet: a day of use with a session, sound, camera and fingerprint in it.
+- No failed unit, no refusal. Modules, firmware, network, containers (Podman, Docker), the fingerprint service, sensors and suspend work. A login, the desktop, the sound devices and both cameras (as listed by libcamera) work too. Not tried yet: a day of use.
 - One refusal shows only when enforcing: `iio-sensor-proxy` asks for `dac_override` once `dac_read_search` is refused. *Permissive* cannot show such a second attempt. So use `setenforce 1` for a while, with a timer that runs `setenforce 0`, before `install.sh enforce`.
 - The way back: with `2` in `boot-tries` the next start was *permissive* by itself, said so in the kernel log (`SELinux permissive for this boot (tries: 2)`), and the one after it was *enforcing* again.
 
