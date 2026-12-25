@@ -286,7 +286,13 @@ fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Lay
     let padding = match f.take("padding")? {
         "same" => Padding::Same,
         "valid" => Padding::Valid,
-        p => fail!("padding={p}: must be same or valid"),
+        p => {
+            let v: Vec<u32> = p.split(',').filter_map(|x| x.parse().ok()).collect();
+            if v.len() != 4 || p.split(',').count() != 4 {
+                fail!("padding={p}: must be same, valid, or top,bottom,left,right");
+            }
+            Padding::Explicit { top: v[0], bottom: v[1], left: v[2], right: v[3] }
+        }
     };
     Ok(Layer { op, from, kernel: (k[0], k[1]), stride: (s[0], s[1]), padding })
 }

@@ -287,7 +287,9 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                     }
                 }
                 if from[0] == from[1] {
-                    fail!("an add of a tensor with itself is not supported");
+                    let to = w.tensor(sizes[l.from[1]], false);
+                    w.copy(from[1], to, 0)?;
+                    from[1] = to;
                 }
             }
             let (to, group) = match into[first + i] {

@@ -14,6 +14,8 @@ pub struct Range {
 pub enum Padding {
     Same,
     Valid,
+    /// Explicit zero-point padding on each side, e.g. from fusing a TFLite PAD into a VALID op.
+    Explicit { top: u32, bottom: u32, left: u32, right: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,7 +147,7 @@ impl Shape {
 /// Largest size of one side of a tensor. Keeps all products inside 32 bits.
 const MAX_SIDE: u32 = 4096;
 
-fn axis(n: u32, k: u32, s: u32, padding: Padding) -> Result<(u32, u32)> {
+fn axis(n: u32, k: u32, s: u32, padding: Padding, vertical: bool) -> Result<(u32, u32)> {
     match padding {
         Padding::Same => {
             let o = up(n, s);
@@ -153,6 +155,16 @@ fn axis(n: u32, k: u32, s: u32, padding: Padding) -> Result<(u32, u32)> {
         }
         Padding::Valid if k <= n => Ok(((n - k) / s + 1, 0)),
         Padding::Valid => fail!("the kernel ({k}) is larger than the input ({n})"),
+        Padding::Explicit { top, bottom, left, right } => {
+            let (before, after) = if vertical { (top, bottom) } else { (left, right) };
+            let Some(total) = n.checked_add(before).and_then(|x| x.checked_add(after)) else {
+                fail!("padding overflow");
+            };
+            if k > total {
+                fail!("the kernel ({k}) is larger than the padded input ({total})");
+            }
+            Ok(((total - k) / s + 1, before))
+        }
     }
 }
 
@@ -216,13 +228,20 @@ impl Layer {
         if kh * kw > 315 {
             fail!("kernel {kh}x{kw}: more than 315 values are not supported");
         }
-        let (oh, top) = axis(h, kh, sh, self.padding)?;
-        let (ow, left) = axis(w, kw, sw, self.padding)?;
+        let (oh, top) = axis(h, kh, sh, self.padding, true)?;
+        let (ow, left) = axis(w, kw, sw, self.padding, false)?;
         let kind = match self.op {
             Op::Conv { .. } => Kind::Conv,
             Op::Depthwise { .. } => Kind::Depthwise,
             Op::MaxPool | Op::Copy { .. } => Kind::Max,
-            Op::AvgPool if (oh - 1) * sh + kh > h || (ow - 1) * sw + kw > w => Kind::AveragePadded,
+            Op::AvgPool
+                if top > 0
+                    || left > 0
+                    || (oh - 1) * sh + kh > top + h
+                    || (ow - 1) * sw + kw > left + w =>
+            {
+                Kind::AveragePadded
+            }
             Op::AvgPool => Kind::Average,
             Op::Add { .. } => Kind::Add,
             Op::Concat => fail!("concat is not a layer of the file"),

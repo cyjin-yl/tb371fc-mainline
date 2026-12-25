@@ -31,8 +31,8 @@ pub enum Use {
     Read,
     Constant,
     /// The number of the tensor between layers, none for the output. The parts of a
-    /// concat write the same one.
-    Write { tensor: Option<usize> },
+    /// concat write the same one. `real` is the size in bytes without extra trailing rows.
+    Write { tensor: Option<usize>, real: u32 },
 }
 
 /// Bytes that a block touches, relative to its buffer.
@@ -231,8 +231,8 @@ pub fn check(c: &Compiled) -> Result<Vec<Touched>> {
         fail!("check: the relocation table has other places than the blocks");
     }
 
-    // For each tensor the slots that are written so far.
-    let mut written: HashMap<Option<usize>, Vec<bool>> = HashMap::new();
+    // For each tensor: slots written so far, real slot count, and number of writer blocks.
+    let mut written: HashMap<Option<usize>, (Vec<bool>, usize, usize)> = HashMap::new();
     let mut all = Vec::new();
     let mut layer = 0;
     for (number, &(at, size)) in (1..).zip(&chunks) {
@@ -278,9 +278,15 @@ pub fn check(c: &Compiled) -> Result<Vec<Touched>> {
             fail!("check: {seen} blocks in {} layers, expected {n_blocks} in {layers}", layer - first);
         }
     }
-    // Each tensor is full, up to the last slot that anybody writes.
-    for (tensor, slots) in &written {
-        let end = slots.iter().rposition(|&w| w).map_or(0, |i| i + 1);
+    // Each tensor is full: every real slot must be written. For a single writer, also check up
+    // to the last written slot; branches of a concat may tile y with different extra dead rows
+    // beyond `oh`, which stay inside `room` and are never read.
+    for (tensor, (slots, real, writers)) in &written {
+        let end = if *writers > 1 {
+            *real
+        } else {
+            slots.iter().rposition(|&w| w).map_or(0, |i| i + 1).max(*real)
+        };
         let gaps = slots[..end].iter().filter(|&&w| !w).count();
         if gaps > 0 {
             fail!("check: nobody writes {gaps} slots of the tensor {tensor:?}");
@@ -298,7 +304,7 @@ fn one(
     channel: u32,
     (chunk, place): (u32, u32),
     block: &Block,
-    written: &mut HashMap<Option<usize>, Vec<bool>>,
+    written: &mut HashMap<Option<usize>, (Vec<bool>, usize, usize)>,
 ) -> Result<Touched> {
     let known = c.relocations.iter().zip(&c.regions).find(|(r, _)| (r.chunk, r.place) == (chunk, place));
     let Some((r, region)) = known else { fail!("check: a block without a relocation record") };
@@ -307,7 +313,7 @@ fn one(
     }
     let mut starts = vec![region.start];
     let slots = match (region.what, block.0.len()) {
-        (Use::Write { tensor }, 22) => {
+        (Use::Write { tensor, real }, 22) => {
             let loops = block.output()?;
             let end = loops.iter().map(|(n, step)| (n - 1) * step).sum::<u64>() + 1;
             let first = u64::from(r.value.wrapping_sub(region.start));
@@ -319,7 +325,11 @@ fn one(
             let runs_over = block.0[2] == 0x38609 && loops[1].0 * loops[1].1 > loops[4].1;
             let most = u64::from(region.size / 32) * if runs_over { 32 } else { 1 };
             // Go through all of them: each slot must be written once.
-            let map = written.entry(tensor).or_insert_with(|| vec![false; region.size as usize / 32]);
+            let (map, real_slots, writers) = written
+                .entry(tensor)
+                .or_insert_with(|| (vec![false; region.size as usize / 32], real as usize / 32, 0));
+            *real_slots = (*real_slots).max(real as usize / 32);
+            *writers += 1;
             let mut slots = vec![first / 32];
             for (n, step) in loops.into_iter().filter(|l| l.0 > 1) {
                 if n * slots.len() as u64 > most {
