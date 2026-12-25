@@ -1,0 +1,66 @@
+From 8ed859a1b6e60dab1ffe12b992503914ef2ce862 Mon Sep 17 00:00:00 2001
+From: tb371fc <tb371fc@localhost>
+Date: Fri, 25 Dec 2026 15:50:10 +0000
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: configure SD card
+ pins at 16 mA
+
+&sdhc_2 currently sets only the card-detect and redriver-power GPIOs,
+leaving sdc2_clk, sdc2_cmd and sdc2_data in whatever drive strength and
+bias state the boot loader left them in, and with no sleep pinctrl state.
+
+Match the stock SM8250/kona SDCC2 pin configuration: 16 mA drive strength
+on clk/cmd/data with pull-ups on cmd and data (no pull on clk) in the
+active state, and sm8250.dtsi's 2 mA sdc2_sleep_state when idle. This
+closes the SD card pin difference in #17 and addresses the command-line
+signal-integrity margin behind transient CMD32/CMD33 -EILSEQ (-84) errors
+seen during discard on the 150 MHz SDR104 link through the BH201 redriver.
+---
+ .../boot/dts/qcom/sm8250-lenovo-tb371fc.dts   | 25 +++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+index ad4ae5634..ab8c5db5c 100644
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1129,6 +1129,26 @@ ws-pins {
+ 		};
+ 	};
+ 
++	sdc2_default: sdc2-default-state {
++		clk-pins {
++			pins = "sdc2_clk";
++			bias-disable;
++			drive-strength = <16>;
++		};
++
++		cmd-pins {
++			pins = "sdc2_cmd";
++			bias-pull-up;
++			drive-strength = <16>;
++		};
++
++		data-pins {
++			pins = "sdc2_data";
++			bias-pull-up;
++			drive-strength = <16>;
++		};
++	};
++
+ 	sd_cd_default: sd-cd-state {
+ 		pins = "gpio14";
+ 		function = "gpio";
+@@ -1630,8 +1650,9 @@ &sdhc_2 {
+ 	no-sdio;
+ 	/* The redriver needs 100 ms after power-on */
+ 	post-power-on-delay-ms = <100>;
+-	pinctrl-0 = <&sd_cd_default>, <&sd_redriver_default>;
+-	pinctrl-names = "default";
++	pinctrl-0 = <&sdc2_default>, <&sd_cd_default>, <&sd_redriver_default>;
++	pinctrl-1 = <&sdc2_sleep_state>, <&sd_cd_default>, <&sd_redriver_default>;
++	pinctrl-names = "default", "sleep";
+ 	redriver-power-gpios = <&tlmm 75 GPIO_ACTIVE_HIGH>;
+ 	vmmc-supply = <&vreg_l9c_2p7>;
+ 	vqmmc-supply = <&vreg_l6c_2p9>;
+-- 
+2.43.0
+
