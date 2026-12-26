@@ -5,7 +5,7 @@ use crate::check::{Region, Use};
 use crate::emit::{self, ADDRESS_WORD, Factors, GAP_WORD, Job, Piece, Role};
 use crate::few;
 use crate::graph::{Graph, Kind, Shape};
-use crate::lower::{Lowered, Place, lower};
+use crate::lower::{Lowered, Place, lower_precision};
 use crate::lut;
 use crate::plan::{self, Geometry, LayerPlan, Schedule};
 use crate::quant::{self, Means, Output};
@@ -81,6 +81,8 @@ pub struct Compiled {
     pub output_patch: Patch,
     /// One for each step of [`lower`].
     pub plans: Vec<LayerPlan>,
+    /// Retain historical file hashes without permitting a short DMA stream on device.
+    pub(crate) short_stream: bool,
 }
 
 impl Compiled {
@@ -128,7 +130,8 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
     let step = &l.steps[i];
     let from = l.tensors[step.from[0]].range;
     let to = l.tensors[step.to].range;
-    let out = to.quant()?;
+    let width = step.shape.bytes;
+    let out = to.activation(width)?;
     let input = if bytes == 2 { from.quant16()? } else { from.quant()? };
     let si = f64::from(input.scale);
     let few = plan.and_then(|p| p.few);
@@ -175,7 +178,7 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
             (f.out, f.means) = (m.out, m.weights);
         }
         Kind::Add | Kind::Sub => {
-            let scales = [from.quant()?.scale, l.tensors[step.from[1]].range.quant()?.scale];
+            let scales = [input.scale, l.tensors[step.from[1]].range.activation(width)?.scale];
             let w = match plan.and_then(|p| p.add) {
                 Some(a) => a.weights,
                 None => add_weights(l, i)?,
@@ -189,17 +192,32 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
             f.out = Output::new(unit, 0, 0, to, out)?;
         }
         Kind::Mul => {
-            let qb = l.tensors[step.from[1]].range.quant()?;
+            let qb = l.tensors[step.from[1]].range.activation(width)?;
             let unit = si * f64::from(qb.scale);
-            f.out = Output::new_mul(unit, input.zero, qb.zero, out)?;
+            f.out = if width == 2 {
+                Output::new(unit, input.zero, qb.zero, to, out)?
+            } else {
+                Output::new_mul(unit, input.zero, qb.zero, out)?
+            };
         }
         Kind::Lut => {
             let Some((func, None)) = &step.lut else { fail!("lut step missing function") };
+            if width == 2 {
+                let e1 = if input.zero == 32767 || input.zero == 32768 { 1 } else { 2 };
+                f.lut = Some(Box::new(lut::fit_16bit(func, input, e1, to)?));
+                f.out = Output { zi: input.zero, zw: 0, zo: 32768, e1, e2: 0, m: 1 };
+                return Ok(f);
+            }
             let dx = 8.0 * si;
             f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, Some(input.zero))?));
             f.out = Output { zi: input.zero, zw: 0, zo: 128, e1: 0, e2: 8, m: 1 };
         }
-        _ if bytes == 2 || from != to => f.out = Output::new(si, input.zero, 0, to, out)?,
+        Kind::Max if width == 2 && from == to && !step.relu => {
+            // The first shift saturates to signed 16 bits, even for Copy.
+            f.out.zi = 32768;
+            f.out.zo = 32768;
+        }
+        _ if bytes != width || from != to || (width == 2 && step.relu) => f.out = Output::new(si, input.zero, 0, to, out)?,
         _ => {}
     }
     Ok(f)
@@ -207,7 +225,7 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
 
 fn add_plan(l: &Lowered, i: usize) -> Result<LayerPlan> {
     let step = &l.steps[i];
-    let [a, b] = [l.tensors[step.from[0]].range.quant()?, l.tensors[step.from[1]].range.quant()?];
+    let [a, b] = [l.tensors[step.from[0]].range.activation(step.shape.bytes)?, l.tensors[step.from[1]].range.activation(step.shape.bytes)?];
     plan::choose_add(&step.shape, [a.scale, b.scale])
 }
 
@@ -223,8 +241,9 @@ pub struct Memory(Vec<Option<(u32, u32)>>);
 
 impl Memory {
     pub fn new(l: &Lowered) -> Memory {
+        let width = l.steps.first().map_or(1, |s| s.shape.bytes);
         let one = |t: &crate::lower::Tensor| {
-            matches!(t.place, Place::Input(_)).then_some((t.size.1, 1))
+            matches!(t.place, Place::Input(_)).then_some((t.size.1, width))
         };
         Memory(l.tensors.iter().map(one).collect())
     }
@@ -233,10 +252,10 @@ impl Memory {
         let root = l.resolve(t);
         let Some((stride, bytes)) = self.0[root] else { fail!("a tensor is read too early") };
         if root != t {
-            if bytes != 1 || stride != l.tensors[root].size.1 {
-                fail!("zero-copy spatial reshape requires 8-bit exact-width source tensor");
+            if stride != l.tensors[root].size.1 {
+                fail!("zero-copy spatial reshape requires exact-width source tensor");
             }
-            Ok((l.tensors[t].size.1, 1))
+            Ok((l.tensors[t].size.1, bytes))
         } else {
             Ok((stride, bytes))
         }
@@ -256,12 +275,12 @@ impl Memory {
     }
 
     fn write(&mut self, l: &Lowered, i: usize, p: &LayerPlan, z: &Geometry) -> Result<()> {
-        let (s, bytes) = (&l.steps[i], if p.few.is_some_and(|f| f.raw) { 2 } else { 1 });
+        let (s, bytes) = (&l.steps[i], if p.few.is_some_and(|f| f.raw) { 2 } else { l.steps[i].shape.bytes });
         let tensor = &l.tensors[s.to];
-        if tensor.place == Place::Output && (z.ox > tensor.size.1 || bytes == 2) {
+        if tensor.place == Place::Output && (z.ox > tensor.size.1 || p.few.is_some_and(|f| f.raw)) {
             fail!("the output of the network cannot have extra columns or 16 bit values");
         }
-        if bytes == 2 && up(tensor.size.2, 32) != s.shape.groups_out() {
+        if p.few.is_some_and(|f| f.raw) && up(tensor.size.2, 32) != s.shape.groups_out() {
             fail!("16 bit values cannot be a part of a concat");
         }
         let mem_w = match s.scatter {
@@ -287,7 +306,14 @@ impl Memory {
 pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -> Result<Job<'a>> {
     let step = &l.steps[i];
     let shape = memory.shape(l, i)?;
-    let geo = plan::check(&shape, &plan)?;
+    if step.shape.bytes == 2 && (plan.schedule == Schedule::Few || step.scatter.is_some()
+        || matches!(shape.kind, Kind::Average | Kind::AveragePadded)) {
+        fail!("unsupported A16W8 schedule, scatter or averaging");
+    }
+    if shape.bytes != step.shape.bytes && !matches!(shape.kind, Kind::Depthwise | Kind::Max) {
+        fail!("only depthwise and max can consume legacy few16 results");
+    }
+    let geo = plan::check_output(&shape, &plan, step.shape.bytes)?;
     if plan.schedule == Schedule::Few {
         if step.scatter.is_some() {
             fail!("the form for few channels cannot write a scattered output");
@@ -317,11 +343,11 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
         None => (geo.written, geo.ox),
     };
     for (h, w, g) in [(shape.h, shape.stride, in_groups), (out_h, out_w, groups)] {
-        if u64::from(h) * u64::from(w) * u64::from(g) * 32 > MAX_TENSOR {
+        if u64::from(h) * u64::from(w) * u64::from(g) * 32 * u64::from(shape.bytes) > MAX_TENSOR {
             fail!("a tensor is larger than {} MiB", MAX_TENSOR >> 20);
         }
     }
-    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, in_groups, groups, scatter: step.scatter, relu: step.relu })
+    Ok(Job { shape, output_bytes: step.shape.bytes, weights: step.weights.as_deref(), plan, geo, f, in_groups, groups, scatter: step.scatter, relu: step.relu })
 }
 
 /// Code and transfer blocks of a layer.
@@ -337,8 +363,8 @@ pub fn code(j: &Job) -> Result<Vec<Parts>> {
 /// Constants of the two inputs of an add or sub; `swap`: the second one is first in memory.
 fn add_constants(l: &Lowered, i: usize, weights: [u32; 2], swap: bool) -> Result<(Vec<u8>, Vec<u8>)> {
     let step = &l.steps[i];
-    let za = i64::from(l.tensors[step.from[0]].range.quant()?.zero);
-    let zb = i64::from(l.tensors[step.from[1]].range.quant()?.zero);
+    let za = i64::from(l.tensors[step.from[0]].range.activation(step.shape.bytes)?.zero);
+    let zb = i64::from(l.tensors[step.from[1]].range.activation(step.shape.bytes)?.zero);
     let zero = if step.shape.kind == Kind::Sub {
         if swap {
             fail!("native sub requires first operand to precede second operand in memory");
@@ -382,7 +408,7 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
         return Ok((vec![], match s.kind {
             Kind::Average => one,
             Kind::AveragePadded => mean_table(j),
-            Kind::Lut => vec![0x80u8; 1024],
+            Kind::Lut if s.bytes == 1 => vec![0x80u8; 1024],
             _ => vec![],
         }));
     };
@@ -419,11 +445,13 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
         }
         return Ok((bias, w));
     }
+    let lanes = 32 / s.bytes;
+    let d = d * s.bytes;
     let (q, r) = if p.schedule == Schedule::B { (p.q, p.r) } else { (d / p.g, s.kh) };
     let (steps, t) = (d / p.g, o / p.nt);
-    // One row of 32 * g input channels for output channel `out`.
+    // One row of 32 * g bytes or 16 * g halfwords for output channel `out`.
     let mut row = |y: u32, x: u32, step: u32, out: u32| {
-        for c in step * 32 * p.g..(step + 1) * 32 * p.g {
+        for c in step * lanes * p.g..(step + 1) * lanes * p.g {
             w.push(if c < s.d && out < s.o {
                 let at = (y * s.kw + x) as usize * s.d as usize + c as usize;
                 weights.data[at * s.o as usize + out as usize]
@@ -515,7 +543,7 @@ pub fn choose(l: &Lowered, memory: &Memory, i: usize) -> Result<LayerPlan> {
     if matches!(shape.kind, Kind::Add | Kind::Sub) {
         return add_plan(l, i);
     }
-    if matches!(shape.kind, Kind::Mul | Kind::Lut) {
+    if shape.kind == Kind::Mul || (shape.kind == Kind::Lut && shape.bytes == 1) {
         return plan::choose_mul(&shape);
     }
     // Only the operations that read rows know what to do with extra columns.
@@ -547,11 +575,28 @@ pub fn plan_graph(
     graph: &Graph,
     given: impl Fn(&Lowered, usize, &Shape) -> Result<Option<LayerPlan>>,
 ) -> Result<(Lowered<'_>, Vec<LayerPlan>)> {
-    let l = lower(graph)?;
+    plan_precision(graph, false, given)
+}
+
+pub(crate) fn plan_precision(
+    graph: &Graph,
+    a16: bool,
+    given: impl Fn(&Lowered, usize, &Shape) -> Result<Option<LayerPlan>>,
+) -> Result<(Lowered<'_>, Vec<LayerPlan>)> {
+    let l = lower_precision(graph, a16)?;
+    if a16 {
+        for t in &l.tensors {
+            let (h, w, d) = t.size;
+            if u64::from(h) * u64::from(w) * u64::from(up(d, 32)) * 64 > MAX_TENSOR {
+                fail!("A16W8 tensor exceeds {} MiB", MAX_TENSOR >> 20);
+            }
+        }
+    }
     let first = match plans(&l, |i, s| given(&l, i, s)) {
         Ok(p) => return Ok((l, p)),
         Err(e) => e,
     };
+    if a16 { return Err(first); }
     let l = l.with_copy()?;
     let p = plans(&l, |i, s| given(&l, i, s)).map_err(|_| first)?;
     Ok((l, p))
@@ -706,10 +751,10 @@ pub fn compile_order(
                 let real = if k + 1 < count || flat_out {
                     piece.written
                 } else if let Some(sc) = step.scatter {
-                    let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { 1 };
+                    let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { j.output_bytes };
                     (l.tensors[step.to].size.0 * sc.target_w * j.groups * 32 * b) as usize
                 } else {
-                    let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { 1 };
+                    let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { j.output_bytes };
                     (j.shape.oh * j.geo.ox * j.groups * 32 * b) as usize
                 };
                 let size = Between { room: piece.room, written: piece.written, real, from: at, to: at };
@@ -814,7 +859,7 @@ pub fn compile_order(
         .iter()
         .filter(|t| t.alias.is_none() && matches!(t.place, Place::Input(_)))
         .count();
-    let mut input_forms = vec![Form::Groups; input_count];
+    let mut input_forms = vec![if jobs[0].output_bytes == 2 { Form::Groups16 } else { Form::Groups }; input_count];
     for (s, j) in l.steps.iter().zip(&jobs) {
         if let (Place::Input(i), Schedule::Few) = (l.tensors[l.resolve(s.from[0])].place, j.plan.schedule) {
             input_forms[i] = few::form(j)?;
@@ -825,7 +870,7 @@ pub fn compile_order(
     let output_real = if matches!(last_job.shape.kind, Kind::Add | Kind::Sub | Kind::Mul | Kind::Lut) {
         pieces[count - 1].1.written
     } else {
-        (last_job.shape.oh * last_job.geo.ox * last_job.groups * 32) as usize
+        (last_job.shape.oh * last_job.geo.ox * last_job.groups * 32 * last_job.output_bytes) as usize
     };
 
     // Chunks: section list, code, blocks, commands.
@@ -857,7 +902,7 @@ pub fn compile_order(
             // Only a whole step writes a part of a tensor.
             let slice = match s.scatter {
                 Some(sc) => ((sc.py * jobs[*step].groups + s.group) * sc.target_w + sc.px) * 32,
-                None => s.group * jobs[*step].geo.ox * 32,
+                None => s.group * jobs[*step].geo.ox * 32 * jobs[*step].output_bytes,
             };
             let mut offsets = Vec::new();
             for b in &piece.blocks {
@@ -1048,6 +1093,7 @@ pub fn compile_order(
         relocations,
         regions,
         plans: plans.to_vec(),
+        short_stream: jobs.iter().any(|j| plan::short_stream(&j.shape, &j.geo)),
     };
     Ok(c)
 }

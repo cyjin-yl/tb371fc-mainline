@@ -590,6 +590,10 @@ fn slice_layer_channels(l: &Layer, c0: usize, c1: usize, total_d: usize) -> Laye
 }
 
 pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
+    lower_precision(graph, false)
+}
+
+pub(crate) fn lower_precision(graph: &Graph, a16: bool) -> Result<Lowered<'_>> {
     let sizes = sizes(graph)?;
     let first = graph.inputs.len();
     let mut readers = vec![0; sizes.len()];
@@ -692,7 +696,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
             }
             if let Op::ConvLut { channels, ref weights, pre, ref func, out } = l.op {
                 let (h, wid, d) = w.out.tensors[now[l.from[0]]].size;
-                if l.kernel == (1, 1) && up(d, 32) == 1 {
+                if a16 || (l.kernel == (1, 1) && up(d, 32) == 1) {
                     // Schedule C/D (k*dn == 1) has no stage-1 2804 instruction; lower cleanly to Conv + Lut.
                     let conv_layer = Layer {
                         op: Op::Conv { channels, weights: weights.clone(), out: pre },
@@ -846,7 +850,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 // without an `e1` pre-shift. If both operands are asymmetric such that max_a * max_b > 32767
                 // (e.g. unsigned [0, 4] * [0, 4]), re-center the wider-offset operand to symmetric [-M, M]
                 // (`max_offset <= 128`, guaranteeing `128 * 255 = 32640 <= 32767`).
-                if matches!(l.op, Op::Mul { .. }) {
+                if !a16 && matches!(l.op, Op::Mul { .. }) {
                     let max_off = |r: Range| -> Result<i64> {
                         let z = r.quant()?.zero;
                         Ok(i64::from(z.abs().max((255 - z).abs())))
@@ -868,7 +872,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 for (t, &g) in from.iter_mut().zip(&l.from) {
                     if matches!(w.out.tensors[*t].place, Place::Input(_)) {
                         let (h, wid, d) = w.out.tensors[*t].size;
-                        let slots = h * wid * up(d, 32);
+                        let slots = h * wid * up(d, 32) * if a16 { 2 } else { 1 };
                         if !slots.is_multiple_of(32) {
                             let to = w.tensor(sizes[g], false);
                             w.copy(*t, to, 0, None)?;
@@ -918,5 +922,17 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
         now.push(one().map_err(|e| Error(format!("layer {i}: {e}")))?);
     }
     debug_assert!(w.out.steps.iter().all(|s| !matches!(s.shape.kind, Kind::Add | Kind::Sub | Kind::Mul) || s.from.len() == 2));
+    if a16 {
+        for step in &mut w.out.steps {
+            step.shape.bytes = 2;
+            // ReLU is an identity on nonnegative input. Leave the full signed
+            // intermediate range available for a lossless recentered copy.
+            if step.relu && step.shape.kind == Kind::Max
+                && w.out.tensors[step.from[0]].range.quant16()?.zero == 0
+            {
+                step.relu = false;
+            }
+        }
+    }
     Ok(w.out)
 }

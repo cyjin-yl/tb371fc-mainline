@@ -27,6 +27,7 @@ pub struct Factors {
 #[derive(Debug, Clone)]
 pub struct Job<'a> {
     pub shape: Shape,
+    pub output_bytes: u32,
     pub weights: Option<&'a Weights>,
     pub plan: LayerPlan,
     pub geo: Geometry,
@@ -156,6 +157,11 @@ impl Code {
         self.op(head, 0x7_0000 | x << 10 | e2 << 5, 0, place);
     }
 
+    fn output_shift(&mut self, j: &Job, e1: u32, place: u32) {
+        let pack = if j.output_bytes == 2 { 0x1100_0000 } else { 0x5100_0000 };
+        self.op(pack | (u32::from(j.relu) << 31), 0x7_0000 | e1 << 10 | j.f.out.e2 << 5, 0, place);
+    }
+
     pub fn lut_segments(&mut self, table: &[LutSegment; 64]) -> Result<()> {
         lut::validate(table)?;
         for (k, &seg) in table.iter().enumerate() {
@@ -207,6 +213,7 @@ pub fn pieces(j: &Job) -> Result<Vec<Piece>> {
         Kind::Max | Kind::Average => (pool(j), if j.shape.kind == Kind::Max { POOL } else { AVERAGE }),
         Kind::AveragePadded => (average_padded(j), AVERAGE_PADDED),
         Kind::Add | Kind::Sub => return Ok(vec![add(j)?]),
+        Kind::Lut if j.output_bytes == 2 => (pool(j), POOL),
         Kind::Mul | Kind::Lut => return Ok(vec![mul_or_lut(j)?]),
     };
     let written = match j.scatter {
@@ -216,17 +223,21 @@ pub fn pieces(j: &Job) -> Result<Vec<Piece>> {
         }
         None => crate::tensor::size(j.geo.written, j.geo.ox, j.groups * 32),
     };
+    let written = written * j.output_bytes as usize;
     Ok(vec![Piece { code: code?, blocks: blocks(j)?, commands, written, room: written }])
 }
 
 fn conv(j: &Job) -> Result<Vec<u32>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
     let (d, o, k) = (s.groups_in(), s.groups_out(), s.k());
+    let d = d * s.bytes;
     let (kh, kw, sh, sw) = (s.kh, s.kw, s.sh, s.sw);
     let LayerPlan { schedule, g, nt, yt, nx, q, r, nin, nw, nout, .. } = *p;
     let (ow, ny, w) = (z.ow, z.ny, z.window);
     let (dn, t) = (d / g, o / nt);
+    let out = j.output_bytes;
     let n = ow * yt;
+    let step = s.bytes * g;
     let points = z.rows * w;
     let input = points * d;
     let ws = k * d * t * 32;
@@ -274,9 +285,9 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
             e: 9,
             tot: n * k * q * t - 1,
             ctl: 0x40c0_0000 | (nin - 1) << 24,
-            s0: sw * g,
+            s0: sw * step,
             s1: 1,
-            p: [(sh * w * g) << 4, g << 4, X80],
+            p: [(sh * w * step) << 4, step << 4, X80],
             ..Default::default()
         });
         c.level(1, 0, Loop {
@@ -306,7 +317,7 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
         c.level(0, 1, Loop {
             n: [1, 1, nx, ny],
             e: 11,
-            s0: w * kh * g,
+            s0: w * kh * step,
             s1: 1,
             p: [hl(m(input), m(input)), m(input * nx) << 4, 0],
             ..Default::default()
@@ -314,9 +325,9 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
         c.level(0, 2, Loop {
             n: [kh, 1, 1, dn],
             e: 11,
-            s0: w * g,
+            s0: w * step,
             s1: 1,
-            p: [hl(g, g), (points * g) << 4, 0],
+            p: [hl(step, step), (if s.bytes == 2 { 1 } else { points * g }) << 4, 0],
             ..Default::default()
         });
         c.level(0, 3, Loop {
@@ -324,9 +335,9 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
             e: 9,
             tot: n * k * dn * t - 1,
             ctl: 0x40c0_0000 | (nin - 1) << 24,
-            s0: sw * g,
+            s0: sw * step,
             s1: 1,
-            p: [(sh * w * g) << 4, g << 4, X80],
+            p: [(sh * w * step) << 4, step << 4, X80],
             ..Default::default()
         });
         c.level(1, 0, Loop {
@@ -362,8 +373,8 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
             tag: o,
             tot: n * t - 1,
             ctl: 0x4000_0000 | top | (nout - 1) << 24,
-            s0: 1,
-            p: [hl(ow, ow * t), (n * t) << 4, X80],
+            s0: out,
+            p: [hl(out * ow, out * ow * t), (out * n * t) << 4, X80],
             ..Default::default()
         });
     } else {
@@ -396,13 +407,14 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
             tag: n * t + o,
             tot: n * t - 1,
             ctl: 0x4000_0000 | top,
-            s0: 1,
-            p: [hl(ow, ow * t), (n * t) << 4, X80],
+            s0: out,
+            p: [hl(out * ow, out * ow * t), (out * n * t) << 4, X80],
             ..Default::default()
         });
     }
 
     let (f, mm) = if g == 2 { (0xc000, 0x3cc0_0000) } else { (0, 0x2d40_0000) };
+    let mm = if j.output_bytes == 2 { mm & !(1 << 26) } else { mm };
     c.op(0x7a1, 0xffff_ff80, 0x10_1cff | f, 0x2400_0000);
     c.op(0x7a1, 0xffff_ff80, if b { 0x10_08ff } else { 0x10_04ff } | f, 0x2500_0000);
     c.op(0x2a82_8021, 0xd57d_7fa0, 0xa0df, 0x2600_0000);
@@ -431,14 +443,14 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
     } else {
         if single {
             c.op(0x5505_0021, 0xaafa_ffc0, 0x10_90bf, 0x2800_0000);
-            c.shift_relu(j.f.out.e1, j.f.out.e2, 0x2820_0000, j.relu);
+            c.output_shift(j, j.f.out.e1, 0x2820_0000);
             c.op(0x0154_1400, 0xfeab_ebff, 0x4012, 0x2900_0000);
             c.op(0x5505_0069, 0xaafa_ffc0, 0xbf, 0x2a00_0000);
         } else {
             c.op(0x5505_0061, 0xaafa_ffc0, 0x10_11bf, 0x2800_0000);
             c.op(0x0800_0000, 0x0001_0000, 0, 0x2820_0000);
             c.op(0x5505_0029, 0xaafa_ffc0, 0x14_90bf, 0x2804_0000);
-            c.shift_relu(j.f.out.e1, j.f.out.e2, 0x2824_0000, j.relu);
+            c.output_shift(j, j.f.out.e1, 0x2824_0000);
             c.op(0x0154_1401, 0xfeab_ebff, if few { 0x4012 } else { 0x12 }, 0x2900_0000);
             c.op(0x0154_1400, 0xfeab_ebff, 0x5036, 0x2904_0000);
         }
@@ -464,6 +476,7 @@ fn again(j: &Job, columns: u32) -> (u32, u32) {
 
 fn depthwise(j: &Job) -> Result<Vec<u32>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
+    let out = j.output_bytes;
     let (d, k, e) = (s.groups_in(), s.k(), z.e);
     let (yt, w) = (p.yt, z.window);
     let x = z.ow / e;
@@ -530,7 +543,7 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
         ctl: 0x4000_0000 | (p.nout - 1) << 24,
         s0: 1,
         s1: 1,
-        p: [hl(z.ow, e), (z.ow * yt) << 4, X80],
+        p: [hl(z.ow * out, e * out), (z.ow * yt * out) << 4, X80],
         ..Default::default()
     });
     let two = e == 2;
@@ -543,7 +556,7 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
     c.op(0x2_8021, 0xfffd_7f80, either(0x146_18ff, one(0x946_18ff, 0xd46_18ff)), 0x2700_0008);
     c.op(0x2_8061, 0xfffd_7f80, either(0xc6_10ff, one(0x8c6_10ff, 0xcc6_10ff)), 0x2704_0008);
     c.op(0x5_0021, 0xfffa_ff80, either(0x30_80ff, 0x10_80ff), 0x2800_0000);
-    c.shift_relu(j.f.out.e1 + either(0, one(4, 5)), j.f.out.e2, 0x2820_0000, j.relu);
+    c.output_shift(j, j.f.out.e1 + either(0, one(4, 5)), 0x2820_0000);
     c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
     c.op(0x5_0061, 0xfffa_ff80, 0xff, 0x2a00_0000);
     c.quant(&j.f.out, 0x1111);
@@ -556,6 +569,8 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
     let (s, p, z) = (&j.shape, &j.plan, &j.geo);
     let (d, k, ow, w, yt) = (s.groups_in(), s.k(), z.ow, z.window, p.yt);
     let b = s.bytes;
+    let out = j.output_bytes;
+    let pack = b > out;
     let wide = b == 2;
     let points = z.my * z.rows * w * b;
     let (y2, nx) = (z.ny * yt, p.nx);
@@ -587,15 +602,15 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
         let at = c.words.len() - 8;
         c.words[at..at + 4].copy_from_slice(&[0, c2 << 18, 0x4740_0000 | c2 >> 14, 0x2120_0000]);
     }
-    c.level(3, 0, Loop { n: [d, 1, 1, 1], e: 2, s0: ow * y2 * nx % 1024, s1: 1, ..Default::default() });
+    c.level(3, 0, Loop { n: [d, 1, 1, 1], e: 2, s0: out * ow * y2 * nx % 1024, s1: 1, ..Default::default() });
     c.level(3, 1, Loop {
         n: [b, ow, y2, nx],
         e: 25,
         tot: b * ow * yt - 1,
         ctl: 0x4010_0000 | (p.nout - 1) << 24,
-        s0: if wide { 0 } else { 1 },
-        s1: if wide { 33 } else { 1 },
-        p: [hl(ow, 1), (ow * y2 % 1024) << 4, X80],
+        s0: if pack { 0 } else { 1 },
+        s1: if pack { 33 } else { 1 },
+        p: [hl(out * ow, out), (out * ow * y2 % 1024) << 4, X80],
         ..Default::default()
     });
     if s.kind == Kind::Average {
@@ -610,8 +625,9 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
         c.op(0x7a1, 0xffff_ff80, 0x10_14ff, 0x2400_0000);
         c.op(0x2_8021, 0xfffd_7f80, either(0x10c4_20ff, 0x14c4_20ff), 0x2700_0008);
         c.op(0x2_8061, 0xfffd_7f80, either(0x1044_20ff, 0x1444_20ff), 0x2704_0008);
-        c.op(0x5_0021, 0xfffa_ff80, either(0x80ff, 0xc0ff), 0x2800_0000);
-        let first = (if wide { 0x5100_0000 } else { 0x1100_0000 }) | if j.relu { 0x8000_0000 } else { 0 };
+        let lut = s.kind == Kind::Lut;
+        c.op(0x5_0021, 0xfffa_ff80, if lut { 0x140ff } else { either(0x80ff, 0xc0ff) }, 0x2800_0000);
+        let first = (if lut { 0x1780_0000 } else if wide && j.output_bytes == 1 { 0x5100_0000 } else { 0x1100_0000 }) | if j.relu { 0x8000_0000 } else { 0 };
         c.op(first, 0x7_0000 | j.f.out.e1 << 10 | j.f.out.e2 << 5, 0, 0x2820_0000);
     }
     c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
@@ -620,6 +636,7 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
         c.quant(&j.f.out, 0x1011);
         c.op(u32::MAX, 0, 0, 0x2b08_0000);
     } else {
+        if let Some(table) = j.f.lut.as_deref() { c.lut_segments(table)?; }
         c.quant(&j.f.out, 0x1001);
         c.op(1, 0, 0, 0x2b08_0000);
     }
@@ -738,17 +755,18 @@ pub(crate) const GAP_WORD: usize = 15;
 fn add(j: &Job) -> Result<Piece> {
     let (p, out) = (&j.plan, &j.f.out);
     let Some(choice) = &p.add else { fail!("an add needs its own plan") };
-    let (a, e) = (choice.a, choice.e);
+    let width = j.output_bytes;
+    let (a, e) = (choice.a, choice.e / width);
     let slots = add_slots(&j.shape, choice);
-    let (m, x, t) = (slots / a, a / e, p.nout * a / 4);
+    let (m, x, t) = (slots / a, a / choice.e, p.nout * a / 4);
 
     let mut c = Code::new();
     c.level(0, 0, Loop {
         n: [2, x, m, 1],
         tot: 2 * x - 1,
         ctl: 0xc080_0000 | (p.nin - 1) << 24,
-        s0: 2 * a,
-        p: [hl(4 * a, 2 * e), (4 * a * m % 2048) << 4, X80],
+        s0: 2 * a / width,
+        p: [hl(4 * a / width, 2 * e), (4 * a / width * m % 2048) << 4, X80],
         ..Default::default()
     });
     c.level(1, 0, Loop { n: [2, x, m, 1], s0: 2, ..Default::default() });
@@ -758,7 +776,7 @@ fn add(j: &Job) -> Result<Piece> {
         e: 24,
         tot: x - 1,
         ctl: 0x4000_0000 | (p.nout - 1) << 24,
-        s0: e,
+        s0: choice.e,
         s1: 1,
         p: [hl(0, a), 0, X80],
         ..Default::default()
@@ -770,13 +788,13 @@ fn add(j: &Job) -> Result<Piece> {
     let sub_bit = if j.shape.kind == Kind::Sub { 0x0100_0000 } else { 0 };
     c.op(0xe1, 0xffff_ff00, 0xc6_10ff | sub_bit, 0x2704_0008);
     c.op(0x121, 0xffff_fe80, (2 * e - 1) << 20 | 0x80ff, 0x2800_0000);
-    c.shift_relu(out.e1, out.e2, 0x2820_0000, j.relu);
+    c.output_shift(j, out.e1, 0x2820_0000);
     c.op(4, 0xffff_fffa, 0x4003, 0x2900_0000);
     c.op(0x161, 0xffff_fe80, 0xff, 0x2a00_0000);
     c.quant(out, 0x111);
     c.op(((1u64 << (2 * e)) - 1) as u32, 0, 0, 0x2b08_0000);
 
-    let mut i = constant(0x88601, a, p.nin);
+    let mut i = constant(if j.output_bytes == 2 { 0x38601 } else { 0x88601 }, a, p.nin);
     if m == 1 {
         (i[9], i[10]) = (0, 0);
     }
@@ -787,7 +805,7 @@ fn add(j: &Job) -> Result<Piece> {
     bias[28] = t * 128;
     let mut u = vec![0u32; 22];
     u[0] = 0x58;
-    u[2] = 0x8609;
+    u[2] = if j.output_bytes == 2 { 0x38609 } else { 0x8609 };
     u[5] = u32::MAX;
     (u[6], u[11]) = (a, a);
     u[7] = slots;
@@ -849,8 +867,11 @@ fn mul_or_lut(j: &Job) -> Result<Piece> {
     });
     c.op(0x7a1, 0xffff_ff80, 0x10_00ff, 0x2400_0000);
     c.op(0x7a1, 0xffff_ff80, 0x10_00ff, 0x2500_0000);
-    c.op(0xa1, 0xffff_ff00, 0x0446_10ff, 0x2700_0008);
-    c.op(0xe1, 0xffff_ff00, 0x0446_10ff, 0x2704_0008);
+    let wide = s.bytes == 2;
+    let mac = if wide { 0x0046_10ff } else { 0x0446_10ff };
+    let kind = if wide { 0x38601 } else { 0x8601 };
+    c.op(0xa1, 0xffff_ff00, mac, 0x2700_0008);
+    c.op(0xe1, 0xffff_ff00, mac, 0x2704_0008);
     if is_lut {
         let Some(table) = j.f.lut.as_deref() else { fail!("lut step missing 64-segment table") };
         c.op(0x121, 0xffff_fe80, 0x01f1_80ff, 0x2800_0000);
@@ -866,7 +887,7 @@ fn mul_or_lut(j: &Job) -> Result<Piece> {
             0x2b00_0000,
         );
     } else {
-        c.op(0x121, 0xffff_fe80, 0x01f0_c0ff, 0x2800_0000);
+        c.op(0x121, 0xffff_fe80, if wide { 0x01f0_80ff } else { 0x01f0_c0ff }, 0x2800_0000);
         let sh0 = if j.relu { 0x9100_0000 } else { 0x1100_0000 };
         c.op(sh0, 0x7_0000 | j.f.out.e1 << 10 | j.f.out.e2 << 5, 0, 0x2820_0000);
         c.op(4, 0xffff_fffa, 0x4003, 0x2900_0000);
@@ -878,7 +899,7 @@ fn mul_or_lut(j: &Job) -> Result<Piece> {
     let make_in = |step_chunks: bool| {
         let mut blk = vec![0u32; 30];
         blk[0] = 0x78;
-        blk[2] = 0x8601;
+        blk[2] = kind;
         blk[7] = u32::MAX;
         if step_chunks && b > 1 {
             (blk[9], blk[10]) = (0x20, 0x20);
@@ -897,7 +918,7 @@ fn mul_or_lut(j: &Job) -> Result<Piece> {
     };
     let mut u = vec![0u32; 22];
     u[0] = 0x58;
-    u[2] = 0x8601;
+    u[2] = kind;
     u[5] = u32::MAX;
     if b > 1 {
         u[6] = 0x20;
@@ -1036,7 +1057,7 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
     i[29] = p.nin - 1;
     if s.kind != Kind::Max {
         let zi = j.f.out.zi as u32;
-        i[31] = (zi | zi << 8) & 0xffff;
+        i[31] = if j.output_bytes == 2 { zi & 0xffff } else { (zi | zi << 8) & 0xffff };
     }
     (i[32], i[33]) = (w * together, w * together);
     i[34] = pair(z.window - 1);
@@ -1044,7 +1065,19 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
         i[35] = pair(s.left.saturating_sub(1));
         i[36] = pair(z.right.saturating_sub(1));
     }
-    if s.bytes == 2 {
+    if j.output_bytes == 2 {
+        i[2] = (i[2] & !0x80000) | 0x30000;
+        for k in 9..=15 { i[k] *= 2; }
+        i[16] = pair(1);
+        i[17] = 2;
+        i[32] *= 2;
+        i[33] *= 2;
+        i[34] = pair(2 * z.window - 1);
+        if padded {
+            i[35] = pair((2 * s.left).saturating_sub(1));
+            i[36] = pair((2 * z.right).saturating_sub(1));
+        }
+    } else if s.bytes == 2 {
         i = input16(j);
     }
 
@@ -1092,6 +1125,12 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
         u[2] = 0xa609;
         u[18] |= d << 7;
     }
+    if j.output_bytes == 2 {
+        u[2] |= 0x30000;
+        for k in [6, 7, 8, 9, 11] { u[k] *= 2; }
+        u[10] = pair(2 * ow - 1);
+        u[17] = pair(2 * ow * yt * if is_conv { t } else { 1 } - 1);
+    }
     let output = block(Role::Output, 5, u);
 
     Ok(match s.kind {
@@ -1099,7 +1138,7 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
             let ws = k * d * t * 32;
             let b = matches!(p.schedule, Schedule::B | Schedule::D);
             let ch = if b { 32 * p.g * t * s.kw * p.r * p.q } else { ws };
-            let mut c = constant(0x8601, ch, p.nw);
+            let mut c = constant(if j.output_bytes == 2 { 0x88601 } else { 0x8601 }, ch, p.nw);
             c[18] = ws / ch - 1;
             c[22] = p.nt - 1;
             if p.nt > 1 {
