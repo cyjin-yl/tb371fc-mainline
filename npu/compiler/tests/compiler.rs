@@ -2624,6 +2624,75 @@ fn wave4_p2_reference_layers_dir_on_striped_graph_errors() {
     assert!(stderr.contains("LAYERS-DIR is not supported on strip-tiled graphs"), "unexpected stderr: {stderr}");
 }
 
+#[test]
+fn wave5_relu_on_every_channel_chunk() {
+    let signed = Range { min: -1.0, max: 1.0 };
+    let narrower = Range { min: -0.25, max: 0.75 };
+    for (d, producer, out) in [
+        (2080, Op::Copy { out: Some(signed) }, signed),
+        (1056, Op::Depthwise { weights: weights(1056, 1056, 1), out: signed }, narrower),
+    ] {
+        let g = Graph::chain(
+            (1, 1, d),
+            signed,
+            vec![
+                layer(producer, (1, 1), (1, 1), Padding::Valid),
+                layer(Op::Relu { out }, (1, 1), (1, 1), Padding::Valid),
+            ],
+        );
+        let c = compile(&g).unwrap();
+        check(&c).unwrap();
+        let l = lower(&g).unwrap();
+        let got = run_plans(&l, &c.plans, &[vec![0; d as usize]], Rounding::default()).unwrap();
+        let zero = if d == 2080 { 127 } else { out.quant().unwrap().zero as u8 };
+        assert_eq!(got, vec![zero; d as usize]);
+        let fused: Vec<_> = l.steps.iter().filter(|s| s.relu).collect();
+        assert_eq!(fused.len(), 2);
+        assert!(fused.iter().all(|s| l.tensors[s.to].range == out));
+        assert_eq!(l.tensors[l.steps.last().unwrap().to].range, out);
+    }
+}
+
+#[test]
+fn wave5_few_rejects_spatial_input_reshape() {
+    let g = Graph::chain(
+        (8, 1, 3),
+        UNIT,
+        vec![
+            layer(Op::Reshape { oh: 1, ow: 8 }, (1, 1), (1, 1), Padding::Valid),
+            layer(Op::Conv { channels: 32, weights: weights(96, 32, 1), out: UNIT },
+                  (1, 1), (1, 1), Padding::Valid),
+        ],
+    );
+    let l = lower(&g).unwrap();
+    let few = npuc::few::choose(&l.steps[0].shape, false).unwrap();
+    let err = compile_with(&l, &[few]).err().unwrap();
+    assert!(err.0.contains("form=few cannot pack a spatially reshaped input"), "{err}");
+    let normal = compile(&g).unwrap();
+    assert_eq!(normal.input_forms[0], Form::Groups);
+    let got = run_plans(&l, &normal.plans, &[(0..24).collect()], Rounding::default()).unwrap();
+    let expected: Vec<u8> = (0..8).flat_map(|i| [9 * i + 3; 32]).collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn wave5_lut_rejects_unrepresentable_slopes() {
+    use npuc::LutFunc;
+    for (func, max_in, max_out) in [
+        (LutFunc::Rsqrt { eps: 1e-6 }, 16.0, 8.0),
+        (LutFunc::Recip { scale: 1.0 }, 32.0, 1.0),
+    ] {
+        let op = Op::Lut { func, out: Range { min: 0.0, max: max_out } };
+        let g = Graph::chain(
+            (4, 8, 32),
+            Range { min: 0.0, max: max_in },
+            vec![layer(op, (1, 1), (1, 1), Padding::Valid)],
+        );
+        let err = compile(&g).err().unwrap();
+        assert!(err.0.contains("exceeds 2 LSB"), "{err}");
+    }
+}
+
 /// Wave 5: Native Mul, Sub, 64-segment cubic LUT, Fused Conv+LUT, ReLU fusion, Broadcast, and zero-copy Reshape.
 #[test]
 fn wave5_native_mul_sub_relu_and_lut() {
@@ -2694,7 +2763,7 @@ fn wave5_native_mul_sub_relu_and_lut() {
     }
     assert!(worst_sub <= 1, "native Sub+ReLU worst error {worst_sub} > 1 LSB");
 
-    // 4. Standalone 64-segment cubic LUT accuracy (< 1 LSB across all 256 byte values!).
+    // 4. Standalone 64-segment cubic LUT accuracy across all 256 byte values.
     let lut_tests = [
         (LutFunc::Gelu, Range { min: -6.0, max: 6.0 }, Range { min: -1.0, max: 6.0 }),
         (LutFunc::Silu, Range { min: -6.0, max: 6.0 }, Range { min: -1.0, max: 6.0 }),
@@ -2703,7 +2772,7 @@ fn wave5_native_mul_sub_relu_and_lut() {
         (LutFunc::HardSwish, Range { min: -6.0, max: 6.0 }, Range { min: -1.0, max: 6.0 }),
         (LutFunc::Exp, Range { min: -10.0, max: 0.0 }, Range { min: 0.0, max: 1.0 }),
         (LutFunc::Rsqrt { eps: 0.35 }, Range { min: 0.0, max: 16.0 }, Range { min: 0.0, max: 4.0 }),
-        (LutFunc::Recip { scale: 1.0 }, Range { min: 0.0, max: 32.0 }, Range { min: 0.0, max: 1.0 }),
+        (LutFunc::Recip { scale: 1.0 }, Range { min: 0.0, max: 8.0 }, Range { min: 0.0, max: 1.0 }),
         (LutFunc::Square, Range { min: -4.0, max: 4.0 }, Range { min: 0.0, max: 16.0 }),
     ];
     let inp256: Vec<u8> = (0..1024).map(|i| (i & 255) as u8).collect();
@@ -2716,8 +2785,7 @@ fn wave5_native_mul_sub_relu_and_lut() {
         let qi = ir.quant().unwrap();
         let qo = orng.quant().unwrap();
         let mut worst = 0u8;
-        let start_x = if matches!(func, LutFunc::Recip { .. }) { 17 } else { 0 };
-        for x in start_x..256 {
+        for x in 0..256 {
             let xr = (f64::from(x as i32 - qi.zero)) * f64::from(qi.scale);
             let yr = npuc::lut::eval_func(&func, xr);
             let exp = (yr / f64::from(qo.scale) + f64::from(qo.zero)).round().clamp(0.0, 255.0) as u8;
@@ -2813,6 +2881,7 @@ fn wave5_tflite_gelu_exp_rsqrt_native_mul_sub() {
         (135, "gelu", 12.0 / 255.0, 128, 7.0 / 255.0, 36, |x| 0.5 * x * (1.0 + npuc::lut::erf(x * std::f64::consts::FRAC_1_SQRT_2))),
         (47, "exp", 10.0 / 255.0, 255, 1.0 / 255.0, 0, |x| x.exp()),
         (76, "rsqrt", 16.0 / 255.0, 0, 8.0 / 255.0, 0, |x| 1.0 / (x.max(0.0) + 1e-6).sqrt()),
+        (76, "rsqrt", 16.0 / 255.0, 0, 1.0 / 255.0, 0, |x| 1.0 / (x.max(0.0) + 1e-6).sqrt()),
     ];
     let inp: Vec<u8> = (0..1024).map(|i| (i & 255) as u8).collect();
     for &(code, name, si, zi, so, zo, f) in cases {
@@ -2844,13 +2913,17 @@ fn wave5_tflite_gelu_exp_rsqrt_native_mul_sub() {
         assert!(m.text.contains(&format!("lut name=t1 from=t0 fn={name}")), "expected native lut for {name}:\n{}", m.text);
         m.write(&sub).unwrap();
         let parsed = parse(&m.text, &sub).unwrap();
+        if code == 76 && so == 8.0 / 255.0 {
+            let err = parsed.compile().err().unwrap();
+            assert!(err.0.contains("segment 0 exceeds 2 LSB at input 0"), "{err}");
+            continue;
+        }
         let c = parsed.compile().unwrap();
         check(&c).unwrap();
         assert_eq!(c.layers, 1);
         let got = run(&parsed.graph, &[inp.clone()], Rounding::default()).unwrap();
         let mut worst = 0u8;
-        let start_x = if code == 76 { 9 } else { 0 }; // skip segment 0 rsqrt singularity (x=0..=8)
-        for x in start_x..256 {
+        for x in 0..256 {
             let xr = (x as i64 - zi) as f64 * f64::from(si);
             let exp = (f(xr) / f64::from(so) + zo as f64).round().clamp(0.0, 255.0) as u8;
             worst = worst.max(got[x].abs_diff(exp));

@@ -838,69 +838,22 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 }
             }
             let in_size = w.out.tensors[from[0]].size;
-            if let Some(limit) = max_depth_groups(l, in_size)? {
-                let d = in_size.2;
-                if up(d, 32) > limit {
-                    // Zero-copy input group slicing requires the source tensor in Intermediate memory.
-                    if matches!(w.out.tensors[from[0]].place, Place::Input(_)) {
-                        if up(d, 32) <= 64 {
-                            let mid = w.tensor(sizes[l.from[0]], false);
-                            w.copy(from[0], mid, 0, None)?;
-                            from[0] = mid;
-                        } else {
-                            let all_c: Vec<u32> = (0..d).collect();
-                            let mid = w.tensor(sizes[l.from[0]], false);
-                            let g_layer = gather(&all_c, d, sizes[l.from[0]].range);
-                            w.step(Cow::Owned(g_layer), vec![from[0]], mid, 0, None)?;
-                            from[0] = mid;
-                        }
-                    }
-                    let (target_to, base_group, scatter, need_final) = match into[first + i] {
-                        None if last => (w.tensor(sizes[first + i], false), 0, None, true),
-                        None => (w.tensor(sizes[first + i], false), 0, None, false),
-                        Some(Into::Concat(c, k)) => {
-                            let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
-                            (j.tensor(&mut w.out.tensors), j.groups[k], None, false)
-                        }
-                        Some(Into::Interleave(c, k)) => {
-                            let Some(ij): &mut Option<InterleaveJoint> = &mut ileaves[c] else { fail!("no interleave") };
-                            (ij.tensor(&mut w.out.tensors), 0, Some(ij.scatter_for(k)), false)
-                        }
-                    };
-                    let step_c = limit * 32;
-                    let mut c0 = 0u32;
-                    while c0 < d {
-                        let c1 = (c0 + step_c).min(d);
-                        let in_g = c0 / 32;
-                        let chunk = slice_layer_channels(l, c0 as usize, c1 as usize, d as usize);
-                        w.step_slice(
-                            Cow::Owned(chunk),
-                            vec![from[0]],
-                            target_to,
-                            in_g,
-                            Some(c1 - c0),
-                            base_group + in_g,
-                            scatter,
-                        )?;
-                        c0 = c1;
-                    }
-                    if need_final {
-                        let out_t = w.tensor(sizes[first + i], true);
-                        if up(d, 32) <= 64 {
-                            w.copy(target_to, out_t, 0, None)?;
-                        } else {
-                            let all_c: Vec<u32> = (0..d).collect();
-                            let g_layer = gather(&all_c, d, sizes[first + i].range);
-                            w.step(Cow::Owned(g_layer), vec![target_to], out_t, 0, None)?;
-                        }
-                        return Ok(out_t);
-                    }
-                    return Ok(target_to);
+            let d = in_size.2;
+            let chunks = max_depth_groups(l, in_size)?.filter(|&limit| up(d, 32) > limit);
+            // Group slicing needs an intermediate tensor on both sides of the producer.
+            if chunks.is_some() && matches!(w.out.tensors[from[0]].place, Place::Input(_)) {
+                let mid = w.tensor(sizes[l.from[0]], false);
+                if up(d, 32) <= 64 {
+                    w.copy(from[0], mid, 0, None)?;
+                } else {
+                    let g = gather(&(0..d).collect::<Vec<_>>(), d, sizes[l.from[0]].range);
+                    w.step(Cow::Owned(g), vec![from[0]], mid, 0, None)?;
                 }
+                from[0] = mid;
             }
-            let target_idx = fused_relu_of[i].map_or(first + i, |ri| first + ri);
+            let target_idx = first + fused_relu_of[i].unwrap_or(i);
             let (to, group, scatter) = match into[target_idx] {
-                None => (w.tensor(sizes[target_idx], last), 0, None),
+                None => (w.tensor(sizes[target_idx], last && chunks.is_none()), 0, None),
                 Some(Into::Concat(c, k)) => {
                     let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
                     (j.tensor(&mut w.out.tensors), j.groups[k], None)
@@ -910,11 +863,39 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                     (ij.tensor(&mut w.out.tensors), 0, Some(ij.scatter_for(k)))
                 }
             };
-            w.step(Cow::Borrowed(l), from, to, group, scatter)?;
-            if fused_relu_of[i].is_some() {
-                if let Some(last_step) = w.out.steps.last_mut() {
-                    last_step.relu = true;
+            let start = w.out.steps.len();
+            if let Some(limit) = chunks {
+                let step_c = limit * 32;
+                for c0 in (0..d).step_by(step_c as usize) {
+                    let c1 = (c0 + step_c).min(d);
+                    let chunk = slice_layer_channels(l, c0 as usize, c1 as usize, d as usize);
+                    w.step_slice(
+                        Cow::Owned(chunk),
+                        vec![from[0]],
+                        to,
+                        c0 / 32,
+                        Some(c1 - c0),
+                        group + c0 / 32,
+                        scatter,
+                    )?;
                 }
+            } else {
+                w.step(Cow::Borrowed(l), from, to, group, scatter)?;
+            }
+            if fused_relu_of[i].is_some() {
+                for step in &mut w.out.steps[start..] {
+                    step.relu = true;
+                }
+            }
+            if chunks.is_some() && last {
+                let out = w.tensor(sizes[target_idx], true);
+                if up(d, 32) <= 64 {
+                    w.copy(to, out, 0, None)?;
+                } else {
+                    let g = gather(&(0..d).collect::<Vec<_>>(), d, sizes[target_idx].range);
+                    w.step(Cow::Owned(g), vec![to], out, 0, None)?;
+                }
+                return Ok(out);
             }
             Ok(to)
         };

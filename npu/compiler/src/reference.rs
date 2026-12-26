@@ -241,9 +241,7 @@ fn one(
             let z_in = i64::from(f.input.zero);
             data.iter()
                 .map(|&x| {
-                    // Standalone 8-bit LUT (0x173fff80): Q22 pre-scale K = 0x3fff80.
-                    let u = (i64::from(x) - z_in) * 128;
-                    let u_q22 = u * 0x003f_ff80i64;
+                    let u_q22 = lut::standalone_q22(i64::from(x) - z_in);
                     u16::from(lut::eval_fixed_8_q22(table, u_q22))
                 })
                 .collect()

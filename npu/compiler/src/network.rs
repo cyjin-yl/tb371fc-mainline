@@ -155,7 +155,7 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
                 }
             }
             let dx = 512.0 * f64::from(1u32 << e1) * unit;
-            f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, false)?));
+            f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, None)?));
             f.out = Output { zi: input.zero, zw: zw.zero, zo: 128, e1, e2: 8, m: 1 };
         } else if let Some(few) = few {
             let middle = to.quant16()?;
@@ -196,7 +196,7 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
         Kind::Lut => {
             let Some((func, None)) = &step.lut else { fail!("lut step missing function") };
             let dx = 8.0 * si;
-            f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, true)?));
+            f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, Some(input.zero))?));
             f.out = Output { zi: input.zero, zw: 0, zo: 128, e1: 0, e2: 8, m: 1 };
         }
         _ if bytes == 2 || from != to => f.out = Output::new(si, input.zero, 0, to, out)?,
@@ -296,6 +296,10 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
             fail!("the form for few channels does not support fused relu or lut");
         }
         let t = l.resolve(step.from[0]);
+        // The runner packs planes using the original network input dimensions.
+        if l.tensors[t].size != l.tensors[step.from[0]].size {
+            fail!("form=few cannot pack a spatially reshaped input");
+        }
         if !matches!(l.tensors[t].place, Place::Input(_)) || l.readers(t).count() > 1 {
             fail!("the form for few channels must be the only one that reads an input of the network");
         }

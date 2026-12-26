@@ -126,6 +126,12 @@ pub fn eval_fixed_8(segments: &[LutSegment; 64], u: i16) -> u8 {
     eval_fixed_8_q22(segments, i64::from(u) << 22)
 }
 
+/// Standalone LUT (0x173fff80). The multiplier is slightly below unity,
+/// so positive multiples of eight land at the end of the preceding segment.
+pub(crate) fn standalone_q22(offset: i64) -> i64 {
+    offset * 128 * 0x003f_ff80
+}
+
 /// Solve an `n x n` (`n <= 4`) symmetric positive-definite linear system `A x = b` via Gaussian elimination.
 fn solve_linear<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; N]> {
     for col in 0..N {
@@ -248,9 +254,9 @@ fn fit_segment(samples: &[(f64, f64)]) -> LutSegment {
 /// Fit a 64-segment cubic polynomial LUT for `func` onto 8-bit output range `out`.
 ///
 /// - `dx`: real input width of one segment (`8 * s_i` for standalone 8-bit LUT,
-///   `1024 * 2^e1 * s_i * s_w` for fused 8-bit Conv + LUT).
-/// - `discrete_8bit`: true for standalone 8-bit LUT where `t` only takes `{0/8, 1/8, ..., 7/8}`.
-pub fn fit_8bit(func: &LutFunc, dx: f64, out: Range, discrete_8bit: bool) -> Result<[LutSegment; 64]> {
+///   `512 * 2^e1 * s_i * s_w` for fused 8-bit Conv + LUT).
+/// - `input_zero`: standalone byte zero point, or `None` for the signed Conv accumulator.
+pub fn fit_8bit(func: &LutFunc, dx: f64, out: Range, input_zero: Option<i32>) -> Result<[LutSegment; 64]> {
     if let LutFunc::Custom(segs) = func {
         validate(segs)?;
         return Ok(**segs);
@@ -267,7 +273,7 @@ pub fn fit_8bit(func: &LutFunc, dx: f64, out: Range, discrete_8bit: bool) -> Res
         let s_k = if k < 32 { k as i32 } else { k as i32 - 64 };
         let x0 = f64::from(s_k) * dx;
         samples.clear();
-        if discrete_8bit {
+        if input_zero.is_some() {
             // Include t = 1.0 (9 points) so segment k-1 matches segment k cleanly at boundary u_hw = u - 1.
             for j in 0..=8 {
                 let t = f64::from(j) / 8.0;
@@ -286,5 +292,27 @@ pub fn fit_8bit(func: &LutFunc, dx: f64, out: Range, discrete_8bit: bool) -> Res
         *slot = fit_segment(&samples);
     }
     validate(&table)?;
+    // Check the actual quantized domain after coefficient rounding and clamping.
+    // A legal packed word alone gives no error bound near saturation or a pole.
+    let check = |input: i32, x: f64, q22: i64| -> Result<()> {
+        let ideal = (eval_func(func, x) / so + zo).round().clamp(0.0, 255.0);
+        let got = eval_fixed_8_q22(&table, q22);
+        if !ideal.is_finite() || got.abs_diff(ideal as u8) > 2 {
+            let segment = (q22 >> 32) & 63;
+            fail!("lut: {func:?} segment {segment} exceeds 2 LSB at input {input}: got {got}, expected {ideal}");
+        }
+        Ok(())
+    };
+    if let Some(zero) = input_zero {
+        for byte in 0..=255 {
+            let offset = i64::from(byte) - i64::from(zero);
+            check(byte, offset as f64 * (dx / 8.0), standalone_q22(offset))?;
+        }
+    } else {
+        // Fused Conv doubles the shifted accumulator and saturates to signed 16 bits.
+        for u in (-32768..=32766).step_by(2).chain([32767]) {
+            check(u, f64::from(u) * (dx / 1024.0), i64::from(u) << 22)?;
+        }
+    }
     Ok(table)
 }
