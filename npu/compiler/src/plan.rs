@@ -192,11 +192,17 @@ fn buffers(what: &str, n: u32, most: u32, fit: u32) -> Result<()> {
 
 /// Refuse a plan that is not covered by the format description.
 pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
+    check_output(s, p, s.bytes)
+}
+
+// Legacy few16 consumes two input slots but packs its output into one.
+pub(crate) fn check_output(s: &Shape, p: &LayerPlan, output_bytes: u32) -> Result<Geometry> {
+    if !matches!(s.bytes, 1 | 2) { fail!("invalid element width"); }
     if p.schedule == Schedule::Few {
         return few::check(s, p);
     }
     let is_add_sub = matches!(s.kind, Kind::Add | Kind::Sub);
-    let is_mul_lut = matches!(s.kind, Kind::Mul | Kind::Lut);
+    let is_mul_lut = s.kind == Kind::Mul || (s.kind == Kind::Lut && s.bytes == 1);
     if p.few.is_some() || p.add.is_some() != is_add_sub || (p.schedule == Schedule::Mul) != is_mul_lut {
         fail!("the plan is for another operation");
     }
@@ -210,11 +216,12 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
     let z = geometry(s, p)?;
     let (d, o, k) = (s.groups_in(), s.groups_out(), s.k());
     let (n, input) = (z.ow * p.yt, z.rows * z.window);
-    if s.bytes == 2 && !matches!(s.kind, Kind::Depthwise | Kind::Max) {
-        fail!("this operation cannot read 16 bit values");
+    if s.bytes == 2 && s.kind == Kind::Conv && (p.g != 1 || p.nx != 1 || p.schedule != Schedule::A || (s.d > 32 && z.window * z.rows != 1)) {
+        fail!("A16W8 convolution needs unstriped schedule A and one input group or a one-point tile");
     }
     match s.kind {
         Kind::Conv => {
+            let d = d * s.bytes;
             let dn = d / p.g.max(1);
             if !(p.g == 1 || p.g == 2 && d % 2 == 0) {
                 fail!("g = {} with {d} depth groups", p.g);
@@ -236,7 +243,7 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             }
             // Input of one part, one piece of weights, room for weights, and what
             // has to fit beside or instead of the other half of the weights.
-            let kept = 5 * n * t + 4 * o;
+            let kept = (4 + s.bytes) * n * t + 4 * o;
             let (inputs, chunk, slots, (sums, most), most_w, most_nx) = match p.schedule {
                 Schedule::A => (input * d, ws, 2048, (kept, 1024), 179, 151),
                 Schedule::C => (input * d, ws, 2048, (n * t + o, 1024), 223, 53),
@@ -295,11 +302,11 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
             within("the number of parts in x", p.nx, most_nx)?;
             let inputs = input * if s.bytes == 2 { 2 } else { z.e };
             within("the input of one part (slots)", inputs, 1024)?;
-            within("the output of one part (slots)", n, room)?;
+            within("the output of one part (slots)", n * output_bytes, room)?;
             let ring = if s.kind == Kind::AveragePadded { 1024 } else { 2048 };
             buffers("input", p.nin, 16, ring / inputs)?;
             let out_sram = if depthwise { 1024u32.saturating_sub(4 * d) } else { 1024 };
-            buffers("output", p.nout, 16, out_sram / n)?;
+            buffers("output", p.nout, 16, out_sram / (n * output_bytes))?;
             if depthwise {
                 buffers("weight", p.nw, 8, 1024 / (k * z.e.max(s.bytes)))?;
                 if !(d * z.ny * p.nx).is_multiple_of(p.nout) {
@@ -323,11 +330,8 @@ fn check_add(s: &Shape, p: &LayerPlan, add: &Add) -> Result<Geometry> {
         fail!("an add has no such choice");
     }
     let &Add { a, e, weights } = add;
-    if !matches!(e, 2 | 4 | 8 | 16) || a == 0 || !a.is_multiple_of(e) {
+    if !matches!(e, 2 | 4 | 8 | 16) || e < 2 * s.bytes || a == 0 || !a.is_multiple_of(e) {
         fail!("parts of {a} slots, {e} at once");
-    }
-    if s.bytes != 1 {
-        fail!("this operation cannot read 16 bit values");
     }
     within("one part (slots)", a, 256)?;
     buffers("input", p.nin, 8, 512 / a)?;
@@ -345,10 +349,7 @@ fn check_mul(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
     if *p != (LayerPlan { schedule: Schedule::Mul, ..ONE }) {
         fail!("a mul/lut has no such choice");
     }
-    if s.bytes != 1 {
-        fail!("this operation cannot read 16 bit values");
-    }
-    let slots = s.h * s.groups_in() * s.stride;
+    let slots = s.h * s.groups_in() * s.stride * s.bytes;
     let chunks = up(slots, 32);
     if chunks == 0 || chunks >= 1 << 16 {
         fail!("mul/lut needs {chunks} 32-slot chunks, expected 1 to 65535");
@@ -358,7 +359,7 @@ fn check_mul(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
 
 /// Slots that a mul or standalone 8-bit lut reads and writes (multiple of 32 slots).
 pub(crate) fn mul_slots(s: &Shape) -> u32 {
-    (s.h * s.groups_in() * s.stride).next_multiple_of(32)
+    (s.h * s.groups_in() * s.stride * s.bytes).next_multiple_of(32)
 }
 
 /// Choose the fixed plan for native elementwise Mul or standalone 8-bit Lut.
@@ -370,7 +371,7 @@ pub fn choose_mul(s: &Shape) -> Result<LayerPlan> {
 
 /// Slots that an add or sub writes, and reads of each input. Can be more than the tensor has.
 pub(crate) fn add_slots(s: &Shape, a: &Add) -> u32 {
-    (s.h * s.groups_in() * s.stride).next_multiple_of(a.a)
+    (s.h * s.groups_in() * s.stride * s.bytes).next_multiple_of(a.a)
 }
 
 /// The best fraction for the ratio of the scales, as the stock compiler takes it.
@@ -393,12 +394,12 @@ fn add_factors(scales: [f32; 2]) -> [u32; 2] {
 
 /// The largest parts, and factors for inputs with these scales.
 pub fn choose_add(s: &Shape, scales: [f32; 2]) -> Result<LayerPlan> {
-    let n = s.h * s.groups_in() * s.stride;
+    let n = s.h * s.groups_in() * s.stride * s.bytes;
     // Few parts, then little room after the tensor.
-    let parts = (1..=128).map(|half| 2 * half);
+    let parts = (1..=128 / s.bytes).map(|half| 2 * s.bytes * half);
     let a = parts.min_by_key(|&a| (up(n, a), a)).unwrap_or(2);
     let weights = add_factors(scales);
-    let add = Some(Add { a, e: 2, weights });
+    let add = Some(Add { a, e: 2 * s.bytes, weights });
     let nin = (512 / a).min(8);
     let mut nout = (1008 / a).min(8);
     if !(nout * a).is_multiple_of(4) {
@@ -526,11 +527,20 @@ pub fn choose_with(s: &Shape, exact: bool, single_col: bool) -> Result<LayerPlan
     choose_filtered(s, exact, single_col, false)
 }
 
+pub(crate) fn short_stream(s: &Shape, z: &Geometry) -> bool {
+    s.kind == Kind::Depthwise && z.my * z.rows < (z.written - 1) * s.sh + s.kh
+}
+
 fn choose_filtered(s: &Shape, exact: bool, single_col: bool, ab_only: bool) -> Result<LayerPlan> {
     let conv = s.kind == Kind::Conv;
     // The best plan with one part in x, and with more: (work, cost, plan).
     let mut best: [Option<(u64, u64, LayerPlan)>; 2] = [None; 2];
     shapes(s, exact, single_col, &mut |p, z| {
+        // A single-group strided layer also consumes every row in the rounded last tile.
+        // Retain forced plan encoding, but never auto-select a short DMA stream.
+        if short_stream(s, &z) {
+            return;
+        }
         if ab_only && !matches!(p.schedule, Schedule::A | Schedule::B) {
             return;
         }

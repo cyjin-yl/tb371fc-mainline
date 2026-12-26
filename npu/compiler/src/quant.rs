@@ -104,13 +104,17 @@ impl Output {
 }
 
 impl Range {
+    pub(crate) fn activation(self, bytes: u32) -> Result<Quant> {
+        if bytes == 2 { self.quant16() } else { self.quant() }
+    }
+
     /// Scale and zero point of 16 bit values.
     pub fn quant16(&self) -> Result<Quant> {
         self.quant()?;
         let scale = (self.max - self.min) / 65535.0;
         let zero = rnd((-f64::from(self.min) / f64::from(scale)) as f32 as f64);
         if !scale.is_normal() || !(0.0..=65535.0).contains(&zero) {
-            fail!("few channels: the output range must include 0");
+            fail!("16-bit activation range must include 0");
         }
         Ok(Quant { scale, zero: zero as i32 })
     }

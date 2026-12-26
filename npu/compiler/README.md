@@ -31,10 +31,11 @@ npuc reference GRAPH INPUT OUTPUT [LAYERS-DIR]
 npuc run GRAPH INPUT OUTPUT HASH    run on the NPU
 npuc trace GRAPH HASH INPUT         run on the NPU and compare the tensors that are still in memory; a tensor
                                     with extra rows or columns in memory shows differences that are none
-npuc check GRAPH HASH [INPUT...]    run on the NPU with these or five other test inputs and compare with software
+npuc check GRAPH HASH [INPUT...]    compare each comma-separated input tuple, or five synthetic tuples
+npuc check GRAPH HASH --feedback INPUT   check 20 consecutive steps of one recurrent file
 ```
 
-Input and output files are NHWC bytes. `run` and `check` want the hash of the network (from `compile`), so that nobody starts another network than the one that was checked. **Only run a network that `compare` found equal to a sample.** A wrong address in a network can write to a wrong place, and the driver cannot check it.
+Input and output files are NHWC bytes by default, or little-endian NHWC uint16 for `a16w8`. `run` and `check` want the hash of the network (from `compile`), so that nobody starts another network than the one that was checked. **Only run a network that `compare` found equal to a sample.** A wrong address in a network can write to a wrong place, and the driver cannot check it.
 
 A graph is a text file, one line for each layer, `#` starts a comment:
 
@@ -183,7 +184,7 @@ Hardware bring-up of U-Net 256 and DeepLabv3 513 also extended the Depthwise inp
 
 Wave 5 adds a clean-room piecewise-cubic output-LUT subsystem (`src/lut.rs`): per-channel fitters and evaluators for up to 64 cubic segments, targeting the NPU230 LUT engine (`2c000000..2cfc0000`, `docs/npu-isa-sweep.md` §2.2). Each segment is packed into a 64-bit word (`18 + 16 + 15 + 15` bits): `C0` in [-131072, 131071], `C1` in [-32768, 32767], `C2` and `C3` in [-16384, 16383]. TFLite `GELU` is lowered through the documented EXP-minus-RSQRT decomposition, and native elementwise `MUL`/`SUB` with fused ReLU land through `src/plan.rs` (sweep §2.1, §2.3, §2.4). In `src/network.rs`, `choose()` (:509) routes `Kind::Lut` to `plan::choose_mul` (`src/plan.rs:365`) and LUT+Conv fusions to `plan::choose_conv_ab` (`src/plan.rs:520`). `examples/transformer.rs` demonstrates a pure-NPU transformer block that works around the missing `BATCH_MATMUL` with per-head 1x1 `CONV_2D` + `MUL`.
 
-All 12 single-input Wave-5 tests ran bit-exact on `/dev/accel/accel0` via `check` with the hash gate; the 7 two-input tests ran bit-exact via `run` + `reference` + `cmp -l` (the `check` subcommand panics on multi-input graphs at `src/main.rs:204`; workaround: `run` + `reference` + system `cmp -l`). Single-input times are in-run `check` milliseconds; two-input times are wall-clock **upper bounds** (best of three 20-run loops; standalone `run` walls ≈51.2 / 7.4 / 8.7 / 11.4 / 12.1 / 6.5 / 10.6 ms in the same order), not in-run NPU latencies:
+All 12 single-input Wave-5 tests ran bit-exact on `/dev/accel/accel0` via `check` with the hash gate; the 7 two-input tests ran bit-exact via `run` + `reference` + `cmp -l` (historical workaround before Wave 6). Single-input times are in-run `check` milliseconds; two-input times are wall-clock **upper bounds** (best of three 20-run loops; standalone `run` walls ≈51.2 / 7.4 / 8.7 / 11.4 / 12.1 / 6.5 / 10.6 ms in the same order), not in-run NPU latencies:
 
 | Wave-5 test (single input, `check`) | Hash | Bytes verified vs software | Time for one run |
 |---|---|---|---|
@@ -212,7 +213,24 @@ All 12 single-input Wave-5 tests ran bit-exact on `/dev/accel/accel0` via `check
 
 The pure-NPU transformer block ran **0 of 2,048** bytes differ against software across its three parts (hashes `a8e8b2ba14f4cbbb`, `284bbb556649af3d`, `75ff899c6d0bc7fa`); part times 0.827 / 2.032 / 1.771 ms, **4.629 ms** total. The SE-style GELU test (`w5_tflite_se_gelu`, unpinned, hash `922188fa1621b186`) passed `check` with 24 of 2,048 bytes off by one, within tolerance.
 
-MobileNet v1 0.25 128x128 remains bit-identical at the compile pin (`hash 2378003a666164a9`). Its auto-planned graph stalls firmware with `status 0x2712` (`Remote I/O error (os error 121)`): the `plan_graph` fallback auto-planner (`src/network.rs:542`) emits depthwise layers that underflow the input stream, while the forced sample plan (`7affb555f9d28d63`) runs bit-exact (0 of 1,001 bytes differ, 1.797 ms). Pre-existing (identical in the Wave-4 A/B); the planner fix is deferred to its own PR so the pin stays stable. Evidence: `docs/npu-network-format.md` ("Auto-plan underflow").
+### Wave 6 — checked input tuples, A16W8 and recurrent attention
+
+The old automatic plan for MobileNet v1 0.25 (128×128) still encodes as `2378003a666164a9` when forced. The earlier sample plan was `7affb555f9d28d63`. The corrected automatic plan `aa462e5c01a7e3bd` ran in 1.957 ms on an all-zero input with 0 of 1,001 raw bytes different and no firmware stall. For the 64×64×16, stride-2, 3×3 depthwise layer the old `yt=6` produces six output parts. The last row needs `(36-1)*2+3 = 73` rows but the five 14-row DMA parts supply 70. The single-group, single-strip exception let this pass. Automatic planning now requires `my*Y >= (ny*yt-1)*sh+kh` for every depthwise candidate. With `yt=5`, six 12-row parts supply 72 rows and 35 output rows require 71. Forced short plans can be compiled offline for comparison. The device loader refuses them.
+
+Each argument after the hash is one case, e.g. `npuc check graph.txt HASH a.bin,b.bin c.bin,d.bin`. Counts and exact byte lengths are checked before loading. Multi-input and 16-bit checks require exact equality at the default rounding. The 8-bit single-input diagnostic still reports all four rounding modes.
+
+Put `a16w8` on a line before all inputs to use unsigned 16-bit activations throughout a text graph. Weights stay uint8. Conv uses schedule A with one horizontal strip, up to 32 input channels per spatial tile, or a single-point tile for more channels. Depthwise, Copy/Max, Add, Sub, Mul, concat of complete groups and standalone 64-segment LUT are available. Conv+LUT lowers to separate operations. Wide strip tiling, spatial scatter, average pooling, few-channel plans, sliced depth groups and trailing CPU post-ops are unavailable in this mode. Native `PRelu_V2` remains disabled. ISA sweep §2.5 omits the full loop descriptors for units 0, 2 and 3 and does not specify the general scaling rule for the positive branch.
+
+Generate the graphs, weights and inputs on the build host with `cargo run --release --example transformer_kv -- OUT`. Copy the selected graph directory with its inputs and weights to the device. For example, from `kv2_16` run `timeout 15 npuc check graph.txt d06a5eb9d5c4c248 --feedback in0,in1,in2,in3,in4`. Feedback requires a single untiled file whose output is the concatenation of the next input buffers in order. Here the tuple is embedding, K0, V0, K1, V1. One FP32 prefix token seeds the quantized cache. The graph includes RMS normalization, two 16-channel heads, attention, residuals and a SiLU feed-forward layer. For two keys the current attention weight is `sigmoid(Q·(K-current − K-past)/4)`.
+
+| Blocks | Activation | File hash | First-step cosine | Max abs error | Bytes checked over 20 steps | ms/step | tokens/s |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1 | A8W8 | `d2b0d89ff7f8e34d` | 0.999902308 | 0.022271752 | 1,920 | 1.157602 | 863.855 |
+| 1 | A16W8 | `c1812ad97a3a86e0` | 1.000000000 | 0.000093699 | 3,840 | 1.239435 | 806.819 |
+| 2 | A8W8 | `f469dae5dba70f51` | 0.999894679 | 0.022452176 | 3,200 | 1.886634 | 530.044 |
+| 2 | A16W8 | `d06a5eb9d5c4c248` | 0.999999881 | 0.000120461 | 6,400 | 1.870579 | 534.594 |
+
+Each step runs one file (31 or 56 NPU layers). Latency includes NHWC packing, submission, wait, readback and state transfer. It excludes compilation, loading, output poisoning and reference evaluation. The host feeds the 32-channel result back as the next embedding and replaces each block's cached K and V. All bytes including the cache matched the software NPU reference. Accuracy compares the first output embedding against independent FP32 arithmetic with the same deterministic projections. The cosine rounds to nine decimal places. This measures a two-token sliding window with synthetic embeddings and no vocabulary projection or sampling.
 Remaining gaps for object detection / transformer models: fractional non-integer `RESIZE_*` ratios, `TRANSPOSE` / `GATHER` / `BATCH_MATMUL` / `DEQUANTIZE`, multi-output detection heads (e.g. SSD / EfficientDet post-processing), and non-depth `CONCAT`.
 
 ## Supported
@@ -234,7 +252,7 @@ Between layers a tensor can have a few extra columns, if the width is not a mult
 
 `reference` computes the layers of the file, with the copies and the ranges that the compiler adds. So it shows the rounding of these, but a mistake in `src/lower.rs` would be in both. The tests check small examples by hand.
 
-Not supported: non-integer / fractional `RESIZE_*` ratios, mid-graph `SOFTMAX`/`ARG_MAX`, non-depth `CONCAT`/`TRANSPOSE`/`GATHER`/`BATCH_MATMUL`, multi-output graphs, batches > 1, 16 bit inputs and outputs, compressed weights, and what the format page lists under "Not covered".
+Not supported: non-integer / fractional `RESIZE_*` ratios, mid-graph `SOFTMAX`/`ARG_MAX`, non-depth `CONCAT`/`TRANSPOSE`/`GATHER`/`BATCH_MATMUL`, multi-output graphs, batches > 1, 16-bit TFLite import, compressed weights, and what the format page lists under "Not covered".
 
 ## Results
 

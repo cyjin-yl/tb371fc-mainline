@@ -22,7 +22,8 @@ npuc run GRAPH INPUT OUTPUT HASH    run on the NPU if the network has this hash;
                                     parts/strips: hashes with commas
 npuc trace GRAPH HASH INPUT         run on the NPU and compare the tensors between layers that are
                                     still in memory, and the output
-npuc check GRAPH HASH [INPUT...]    run on the NPU with these or five other test inputs, compare
+npuc check GRAPH HASH --feedback INPUT   20 checked recurrent steps, output concatenates the next inputs
+npuc check GRAPH HASH [INPUT...]    run on the NPU with comma-separated tuples or five synthetic inputs, compare
                                     with software; fails if a byte differs by more than 1";
 
 fn load(path: &str) -> Result<Parsed> {
@@ -86,13 +87,67 @@ fn strip_inputs(
         .collect()
 }
 
-/// `given`: inputs for a network with one input. Works for single-file, multi-file, and tiled networks.
+fn case(paths: &str, shapes: &[(u32, u32, u32)], bytes: usize) -> Result<Vec<Vec<u8>>> {
+    let files = read_all(paths)?;
+    if files.len() != shapes.len() {
+        fail!("{} inputs, expected {} (one comma-separated list per case)", files.len(), shapes.len());
+    }
+    for (i, (data, &(h, w, d))) in files.iter().zip(shapes).enumerate() {
+        let n = h as usize * w as usize * d as usize * bytes;
+        if data.len() != n {
+            fail!("input {i} has {} bytes, expected {n}", data.len());
+        }
+    }
+    Ok(files)
+}
+
+fn supplied(parsed: &Parsed, paths: &str) -> Result<Vec<Vec<u8>>> {
+    let shapes: Vec<_> = parsed.graph.inputs.iter().map(|x| x.size).collect();
+    case(paths, &shapes, parsed.element_bytes())
+}
+
+/// A single-file recurrent graph returns the next input tuple concatenated in order.
+/// Time packing, submission, readback and state transfer, excluding software verification.
+fn feedback(p: &Part, c: &Compiled, hash: &str, mut state: Vec<Vec<u8>>) -> Result<()> {
+    let (l, _) = p.parsed.steps()?;
+    let (h, w, d) = p.out_size;
+    let n = h as usize * w as usize * d as usize * p.parsed.element_bytes();
+    if state.iter().map(Vec::len).sum::<usize>() != n {
+        fail!("feedback: output must match the concatenated input sizes");
+    }
+    let mut npu = device(c, hash)?;
+    let mut elapsed = std::time::Duration::ZERO;
+    for step in 0..20 {
+        let expected = run_plans(&l, &c.plans, &state, Rounding::default())?;
+        npu.fill_output(!expected[0]);
+        let start = Instant::now();
+        let got = npu.run(&state)?;
+        let mut rest = got.as_slice();
+        for input in &mut state {
+            let (src, tail) = rest.split_at(input.len());
+            input.copy_from_slice(src);
+            rest = tail;
+        }
+        elapsed += start.elapsed();
+        if got != expected {
+            let i = got.iter().zip(&expected).position(|(a, b)| a != b).unwrap_or(n);
+            fail!("feedback step {step} differs at byte {i}: NPU {:?}, reference {:?}", got.get(i), expected.get(i));
+        }
+    }
+    let seconds = elapsed.as_secs_f64();
+    println!("feedback: 20 steps, {} bytes equal, {:.6} ms/step, {:.3} steps/s", 20*n, seconds*50.0, 20.0/seconds);
+    Ok(())
+}
+
+/// One complete input tuple per case, validated before opening the device.
 fn check_parts(
     all_sizes: &[(u32, u32, u32)],
     graph_inputs: &[(u32, u32, u32)],
     parts: Vec<(Part, Vec<String>)>,
     given: &[&str],
 ) -> Result<()> {
+    let Some((first, _)) = parts.first() else { fail!("no parts to check") };
+    let bytes = first.parsed.element_bytes();
     let total_units: usize = parts.iter().map(|(p, _)| p.unit_count()).sum();
     let mut compiled: Vec<Vec<Compiled>> = Vec::with_capacity(parts.len());
     for (p, hashes) in &parts {
@@ -114,12 +169,18 @@ fn check_parts(
         }
         compiled.push(units);
     }
+    if let ["--feedback", paths] = given {
+        if total_units != 1 || parts[0].0.strips.is_some() {
+            fail!("feedback needs a single untiled file");
+        }
+        return feedback(&parts[0].0, &compiled[0][0], &parts[0].1[0], case(paths, graph_inputs, bytes)?);
+    }
     // Five times the data for all inputs of the graph.
     let own = if given.is_empty() { 5 } else { 0 };
     let mut inputs: Vec<Vec<Vec<u8>>> = (0..own as u32)
         .map(|kind| {
             let one = |(at, &(h, w, d)): (u32, &(u32, u32, u32))| {
-                let (n, d) = ((h * w * d) as usize, d as usize);
+                let (n, d) = (h as usize * w as usize * d as usize * bytes, d as usize * bytes);
                 match kind {
                     3 => (0..n).map(|i| (i / d + i % d * 7) as u8).collect(),
                     4 => vec![128; n],
@@ -130,7 +191,7 @@ fn check_parts(
         })
         .collect();
     for path in given {
-        inputs.push(vec![read(path)?]);
+        inputs.push(case(path, graph_inputs, bytes)?);
     }
     let last_out = parts.last().map_or(0, |(p, _)| p.output);
     let run_soft = |input: &[Vec<u8>], rounding: Rounding| -> Result<Vec<u8>> {
@@ -228,6 +289,22 @@ fn check_parts(
     }
     let results: Vec<Vec<u8>> =
         states.into_iter().map(|mut s| s.remove(&last_out).unwrap_or_default()).collect();
+    if bytes == 2 || graph_inputs.len() > 1 {
+        for (i, (input, got)) in inputs.iter().zip(&results).enumerate() {
+            let expected = run_soft(input, Rounding::default())?;
+            let n = got.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            if n != 0 || got.len() != expected.len() {
+                if let Some(at) = got.iter().zip(&expected).position(|(a, b)| a != b) {
+                    let end = (at + 32).min(got.len()).min(expected.len());
+                    eprintln!("at byte {at}: NPU {:02x?}, reference {:02x?}", &got[at..end], &expected[at..end]);
+                }
+                fail!("case {i}: {n} bytes differ, got {} bytes, expected {}", got.len(), expected.len());
+            }
+            println!("case {i}: {} of {} equal", got.len(), expected.len());
+        }
+        println!("result: equal\n{total_ms:.3} ms for one run");
+        return Ok(());
+    }
     for (i, (input, got)) in inputs.iter().zip(&results).enumerate() {
         if let Some(path) = given.get(i) {
             let expected = run_soft(input, Rounding::default())?;
@@ -293,8 +370,12 @@ fn trace(l: &Lowered, c: &Compiled, hash: &str, input: Vec<Vec<u8>>) -> Result<(
             let (y, x, k) = (y as usize, x as usize, k as usize);
             let groups = d.div_ceil(32) as usize;
             if slot == 64 {
-                // [y][x][group][32]
-                let p = at + ((y * ow + x) * groups + k / 32) * 64 + k % 32 * 2;
+                let point = if l.steps[i].shape.bytes == 2 {
+                    (y * groups + k / 32) * ow + x
+                } else {
+                    (y * ow + x) * groups + k / 32 // legacy few16
+                };
+                let p = at + point * 64 + k % 32 * 2;
                 got.push(u16::from_le_bytes([memory[p], memory[p + 1]]));
             } else {
                 got.push(memory[at + ((y * groups + k / 32) * ow + x) * 32 + k % 32].into());
@@ -437,7 +518,7 @@ fn main_() -> Result<()> {
             let post = post_op(&parsed)?;
             let all_sizes: Vec<(u32, u32, u32)> =
                 npuc::lower::sizes(&parsed.graph)?.into_iter().map(|t| t.size).collect();
-            let mut tensors: HashMap<usize, Vec<u8>> = read_all(input)?.into_iter().enumerate().collect();
+            let mut tensors: HashMap<usize, Vec<u8>> = supplied(&parsed, input)?.into_iter().enumerate().collect();
             let mut last_out = 0;
             for p in parsed.parts()? {
                 if let Some(strips) = &p.strips {
@@ -474,7 +555,7 @@ fn main_() -> Result<()> {
             let post = post_op(&parsed)?;
             let all_sizes: Vec<(u32, u32, u32)> =
                 npuc::lower::sizes(&parsed.graph)?.into_iter().map(|t| t.size).collect();
-            let mut tensors: HashMap<usize, Vec<u8>> = read_all(input)?.into_iter().enumerate().collect();
+            let mut tensors: HashMap<usize, Vec<u8>> = supplied(&parsed, input)?.into_iter().enumerate().collect();
             let mut last_out = 0;
             for (p, p_hashes) in with_hashes(parsed, hashes)? {
                 if let Some(strips) = &p.strips {
@@ -508,7 +589,7 @@ fn main_() -> Result<()> {
                     fail!("trace does not support strip-tiled parts");
                 }
                 let (l, _) = p.parsed.steps()?;
-                trace(&l, &p.parsed.compile()?, &p_hashes[0], read_all(input)?)?;
+                trace(&l, &p.parsed.compile()?, &p_hashes[0], supplied(&p.parsed, input)?)?;
             }
         }
         _ => fail!("{USAGE}"),
@@ -523,5 +604,65 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplied_tuple_preserves_sub_operand_order_and_checks_size() {
+        let graph = parse("input name=a size=1,1,2 range=0,255\ninput name=b size=1,1,2 range=0,255\nsub from=a,b out_range=0,255", Path::new(".")).unwrap();
+        let dir = std::env::temp_dir().join(format!("npuc-inputs-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::write(&a, [43, 23]).unwrap();
+        std::fs::write(&b, [10, 12]).unwrap();
+        let paths = format!("{},{}", a.display(), b.display());
+        let inputs = supplied(&graph, &paths).unwrap();
+        assert!(supplied(&graph, a.to_str().unwrap()).is_err());
+        std::fs::write(&b, [1]).unwrap();
+        assert!(supplied(&graph, &paths).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+        let (l, plans) = graph.steps().unwrap();
+        assert_eq!(run_plans(&l, &plans, &inputs, Rounding::default()).unwrap(), [33, 11]);
+    }
+
+    #[test]
+    fn strided_single_group_depthwise_covers_the_rounded_output() {
+        let s = npuc::graph::Shape {
+            kind: npuc::graph::Kind::Depthwise, h: 64, w: 64, d: 16, oh: 32, ow: 32, o: 16,
+            kh: 3, kw: 3, sh: 2, sw: 2, top: 0, left: 0, stride: 64, bytes: 1,
+        };
+        let p = npuc::plan::choose(&s, true).unwrap();
+        let z = npuc::plan::geometry(&s, &p).unwrap();
+        assert!(z.my * z.rows >= (z.written - 1) * s.sh + s.kh);
+    }
+
+    #[test]
+    fn wide_lut_handles_negative_curvature_and_upper_endpoint() {
+        let g = parse("a16w8\ninput size=1,1,3 range=-1,1\nlut fn=tanh out_range=-1,1", Path::new(".")).unwrap();
+        let (l, plans) = g.steps().unwrap();
+        let input: Vec<_> = [43009u16, 43010, 65535].into_iter().flat_map(u16::to_le_bytes).collect();
+        let got = run_plans(&l, &plans, &[input], Rounding::default()).unwrap();
+        // Measured on the device. Early truncation of t² loses one code at 43009.
+        assert_eq!(got, [42689u16, 42689, 57723].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+        let mut c = g.compile().unwrap();
+        let r = c.relocations.iter().find(|r| matches!(r.buffer, npuc::network::Buffer::Input(_))).unwrap();
+        let row = c.at(r.chunk, r.place) + (34 - 4) * 4;
+        c.file[row..row+4].fill(0);
+        assert!(npuc::check::check(&c).is_err());
+    }
+
+    #[test]
+    fn wide_product_uses_both_bytes_and_checks_sub_chunk_inputs() {
+        let g = parse("a16w8\ninput name=a size=1,1,2 range=-32768,32767\ninput name=b size=1,1,2 range=-32768,32767\nmul from=a,b out_range=-1073741824,1073709056", Path::new(".")).unwrap();
+        let c = g.compile().unwrap();
+        let (l, _) = g.steps().unwrap();
+        let input = vec![vec![0, 192, 0, 64], vec![0, 192, 0, 192]];
+        let got = run_plans(&l, &c.plans, &input, Rounding::default()).unwrap();
+        assert_eq!(got, [0, 160, 0, 96]);
     }
 }

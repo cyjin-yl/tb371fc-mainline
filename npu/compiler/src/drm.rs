@@ -170,6 +170,9 @@ impl Device {
     }
 
     pub fn load(&self, c: &Compiled) -> Result<Loaded> {
+        if c.short_stream {
+            fail!("refusing forced depthwise plan with insufficient input rows");
+        }
         let fd = &self.0;
         let sizes = c.inputs.iter().zip(&c.input_forms);
         let inputs = sizes
@@ -253,14 +256,14 @@ impl Loaded {
             fail!("{} inputs, expected {}", inputs.len(), self.shapes.len());
         }
         for (i, (nhwc, &(h, w, d))) in inputs.iter().zip(&self.shapes).enumerate() {
-            if nhwc.len() != h as usize * w as usize * d as usize {
+            if nhwc.len() != h as usize * w as usize * d as usize * self.forms[i].bytes() {
                 fail!("the input has {} bytes, expected {h}x{w}x{d}", nhwc.len());
             }
             self.inputs[i].map.write(0, &self.forms[i].from_nhwc(nhwc, h, w, d));
         }
         self.start()?;
         let (h, w, d) = self.output_shape;
-        Ok(tensor::to_nhwc(&self.output.map.read(self.output_size), h, w, d))
+        Ok(tensor::unpack(&self.output.map.read(self.output_size), h, w, d, self.forms[0].bytes()))
     }
 
     /// The tensors between layers after a run.

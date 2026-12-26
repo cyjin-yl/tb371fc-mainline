@@ -373,7 +373,7 @@ On 2026-12-26, Wave 4 removed the three major remaining edge-model blockers: zer
 | **DeepLabv3 MobileNetV2 513x513** (`deeplabv3_mnv2_dm05_pascal_quant.tflite`, all 72/72 ops + CPU `ARG_MAX`) | 6 parts / **11 NPU units** (3-strip 513→129 stem + 2+3-strip 129→513 bilinear) / 98 NPU layers | **0 of 5,526,549** raw bytes (**0 / 2,105,352** `i64` `ARG_MAX` bytes on `dog` & `bird`) | **25.903 ms** | **98.57%** (`dog`) & **99.34%** (`bird`) pixel agreement vs LiteRT |
 | **Keras MobileNetV2 U-Net 256x256** (`keras_post_training_unet_mv2_256_quant.tflite`) | 13 parts / **15 NPU units** (2-strip 256→128 stem + 2-strip 128→256 interleave) / 344 layers | **0 of 196,608** bytes differ (`dog256.bin`) | **38.546 ms** | Bit-exact vs untiled full-width software reference |
 
-On 2026-12-26, Wave 5 added the NPU230 output-LUT subsystem to `npuc`: a clean-room piecewise-cubic output-LUT fitter and evaluator (`src/lut.rs`, up to 64 segments per channel, engine range `2c000000..2cfc0000`; see `docs/npu-isa-sweep.md` §2.2), TFLite `GELU` lowered through the documented EXP-minus-RSQRT decomposition, native elementwise `MUL`/`SUB` and fused ReLU (sweep §2.1, §2.3, §2.4), and a pure-NPU transformer block example (`examples/transformer.rs`) that works around the missing `BATCH_MATMUL` with per-head 1x1 `CONV_2D` + `MUL`. All hardware runs were on `/dev/accel/accel0` (Lenovo TB371FC, level 4, `debug_map_at=0`, SELinux Enforcing, 0 kernel errors): 12 single-input tests via `check` with the hash gate; 7 two-input tests via `run` + `reference` + `cmp -l` (the `check` subcommand panics on multi-input graphs at `src/main.rs:204`, so `run`/`reference` + system `cmp` is the workaround):
+On 2026-12-26, Wave 5 added the NPU230 output-LUT subsystem to `npuc`: a clean-room piecewise-cubic output-LUT fitter and evaluator (`src/lut.rs`, up to 64 segments per channel, engine range `2c000000..2cfc0000`; see `docs/npu-isa-sweep.md` §2.2), TFLite `GELU` lowered through the documented EXP-minus-RSQRT decomposition, native elementwise `MUL`/`SUB` and fused ReLU (sweep §2.1, §2.3, §2.4), and a pure-NPU transformer block example (`examples/transformer.rs`) that works around the missing `BATCH_MATMUL` with per-head 1x1 `CONV_2D` + `MUL`. All hardware runs were on `/dev/accel/accel0` (Lenovo TB371FC, level 4, `debug_map_at=0`, SELinux Enforcing, 0 kernel errors): 12 single-input tests via `check` with the hash gate; 7 two-input tests via `run` + `reference` + `cmp -l` (before Wave 6):
 
 | Wave-5 test (single input, `check`) | Hash | Bytes verified vs software | Time for one run |
 |---|---|---|---|
@@ -406,7 +406,36 @@ The two-input times are wall-clock **upper bounds** (best of three 20-run loops;
 
 The pure-NPU transformer block (`examples/transformer.rs`; per-head 1x1 `CONV_2D` projections + native `MUL`/`SUB` + LUT) ran **0 of 2,048** bytes differ against software across its three parts (hashes `a8e8b2ba14f4cbbb`, `284bbb556649af3d`, `75ff899c6d0bc7fa`); part times were 0.827 / 2.032 / 1.771 ms, **4.629 ms** total.
 
-MobileNet v1 0.25 128x128: the compile pin `hash 2378003a666164a9` (29 layers / 115 blocks) reproduced exactly. Hardware verification ran through the forced sample plan `7affb555f9d28d63` (**0 of 1,001** bytes differ, `result: equal`, **1.797 ms**; the 2026-12-24 baseline was 1.699 ms). The auto-planned graph with the same pin stalls firmware with `status 0x2712` / `Remote I/O error (os error 121)`; a Wave-4 A/B comparison, a 4-row isolation matrix, and plan-geometry evidence show this is a pre-existing `plan_graph` auto-planner gap (the auto planner emits depthwise plans that underflow the input stream), not a Wave-5 regression. The planner fix is deferred to its own PR so the pinned hash stays stable; geometry evidence is in `docs/npu-network-format.md` ("Auto-plan underflow").
+### Wave 6 on TB371FC (2026-12-26)
+
+The old automatic plan for MobileNet v1 0.25 (128×128) still encodes as `2378003a666164a9` when forced. The earlier sample plan was `7affb555f9d28d63`. The corrected automatic plan `aa462e5c01a7e3bd` ran in 1.957 ms on an all-zero input with 0 of 1,001 raw bytes different and no firmware stall. For the 64×64×16, stride-2, 3×3 depthwise layer the old `yt=6` produces six output parts. The last row needs `(36-1)*2+3 = 73` rows but the five 14-row DMA parts supply 70. The single-group, single-strip exception let this pass. Automatic planning now requires `my*Y >= (ny*yt-1)*sh+kh` for every depthwise candidate. With `yt=5`, six 12-row parts supply 72 rows and 35 output rows require 71. Forced short plans can be compiled offline for comparison. The device loader refuses them.
+
+The static arm64 binary ran through hash-locked `timeout 15 npuc check` on `/dev/accel/accel0` with SELinux Enforcing. Each test batch left zero kernel errors, SMMU faults or new AVCs. The temporary directory was removed after each batch. Two-input uint8 Add/Sub/Mul matched both supplied tuples and five deterministic cases each.
+
+| A16W8 test | Hash | Equal bytes (five cases) | ms/run |
+|---|---|---:|---:|
+| Conv 1×1 | 33a7b3388d47e9d9 | 5,120 | 0.194 |
+| Depthwise 1×1 | 3aaa26ca37ca0625 | 5,120 | 0.186 |
+| Conv 3×3 SAME | 2d1a88a2863ad113 | 20,480 | 0.178 |
+| Depthwise 3×3 SAME | 938f58c2e7708845 | 20,480 | 0.203 |
+| Add | 266746565ec13e4d | 10,240 | 0.267 |
+| Sub | b7a32d375b1698ce | 10,240 | 0.215 |
+| Mul | d64ee5d845aa5ca8 | 10,240 | 0.190 |
+| Tanh LUT | 653306092df1e917 | 10,240 | 0.180 |
+
+An exhaustive ramp matched 131,072/131,072 bytes each for tanh (−1 to 1) and GELU (−4 to 4). The ramp timing varied from 0.287 to 52.582 ms for tanh with no corresponding firmware error. Native `PRelu_V2` remains disabled. ISA sweep §2.5 omits the full loop descriptors for units 0, 2 and 3 and does not specify the general scaling rule for the positive branch.
+
+The `transformer_kv` example uses two heads, RMS normalization, two-key softmax via sigmoid of the logit difference, and a SiLU feed-forward layer. The current K/V replaces the single historical slot at each step.
+
+| Blocks | Activation | File hash | First-step cosine | Max abs error | Bytes checked over 20 steps | ms/step | tokens/s |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1 | A8W8 | `d2b0d89ff7f8e34d` | 0.999902308 | 0.022271752 | 1,920 | 1.157602 | 863.855 |
+| 1 | A16W8 | `c1812ad97a3a86e0` | 1.000000000 | 0.000093699 | 3,840 | 1.239435 | 806.819 |
+| 2 | A8W8 | `f469dae5dba70f51` | 0.999894679 | 0.022452176 | 3,200 | 1.886634 | 530.044 |
+| 2 | A16W8 | `d06a5eb9d5c4c248` | 0.999999881 | 0.000120461 | 6,400 | 1.870579 | 534.594 |
+
+Each step runs one file (31 or 56 NPU layers). Latency includes NHWC packing, submission, wait, readback and state transfer. It excludes compilation, loading, output poisoning and reference evaluation. The host feeds the 32-channel result back as the next embedding and replaces each block's cached K and V. All bytes including the cache matched the software NPU reference. Accuracy compares the first output embedding against independent FP32 arithmetic with the same deterministic projections. The cosine rounds to nine decimal places. This measures a two-token sliding window with synthetic embeddings and no vocabulary projection or sampling.
+
 ## One interface for Linux and Android
 
 Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody who ports Android to this kernel can use the same driver.

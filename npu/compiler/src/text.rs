@@ -31,6 +31,7 @@ pub enum ArgMaxType {
 
 /// A graph, and what the text says about the plans of its layers.
 pub struct Parsed {
+    a16: bool,
     pub graph: Graph,
     choices: Vec<Choice>,
     /// Places of the tensors between layers, else our own.
@@ -65,10 +66,14 @@ impl Part {
 }
 
 impl Parsed {
+    pub fn element_bytes(&self) -> usize {
+        if self.a16 { 2 } else { 1 }
+    }
+
     /// Wrap a graph with default compiler plan choices.
     pub fn from_graph(graph: Graph) -> Self {
         let choices = vec![Choice::Own; graph.layers.len()];
-        Parsed { graph, choices, places: None, softmax: None, argmax: None }
+        Parsed { graph, choices, a16: false, places: None, softmax: None, argmax: None }
     }
 
     /// Cut a network that is too long or too wide (`width > 224`) for one file. Supports
@@ -100,6 +105,7 @@ impl Parsed {
                 let (graph, ext) = self.graph.part_with(first, end, &sizes);
                 let parsed = Parsed {
                     graph,
+                    a16: self.a16,
                     choices: self.choices[first..end].to_vec(),
                     places: None,
                     softmax: None,
@@ -111,7 +117,7 @@ impl Parsed {
             let (first_p, first_ext) = make_part(cands[0]);
             if let Err(e) = first_p.compile() {
                 let sub_sizes = crate::lower::sizes(&first_p.graph)?;
-                if crate::tile::has_wide_tensor(&sub_sizes) {
+                if !self.a16 && crate::tile::has_wide_tensor(&sub_sizes) {
                     if let Ok(first_strips) = crate::tile::tile_part(&first_p.graph) {
                         let mut best = (cands[0], first_p, first_ext, first_strips);
                         // Fuse consecutive wide layers (e.g. 513->257->...->129 stem, or
@@ -187,7 +193,7 @@ impl Parsed {
 
     /// The steps of the graph and their plans: those of the text, else our own choice.
     pub fn steps(&self) -> Result<(Lowered<'_>, Vec<LayerPlan>)> {
-        crate::network::plan_graph(&self.graph, |l, i, shape| {
+        crate::network::plan_precision(&self.graph, self.a16, |l, i, shape| {
             let layer = l.steps[i].layer;
             let same = |s: &&crate::lower::Step| s.layer == layer;
             let (before, steps) =
@@ -493,6 +499,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
     let mut choices = Vec::new();
     let mut softmax = None;
     let mut argmax = None;
+    let mut a16 = false;
     let mut places = None;
     // Names of the inputs and of the results of the layers.
     let mut names: Vec<Option<&str>> = Vec::new();
@@ -502,6 +509,14 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
         let Some(kind) = words.next() else { continue };
         let mut one = || -> Result<()> {
             let mut f = Fields::new(words.by_ref())?;
+            if kind == "a16w8" {
+                if a16 || !names.is_empty() { fail!("a16w8 must precede all inputs"); }
+                a16 = true;
+                return f.done();
+            }
+            if a16 && matches!(kind, "argmax" | "softmax") {
+                fail!("CPU post-ops require 8-bit data");
+            }
             if kind == "places" {
                 let v = f.take("at")?.split(',').map(str::parse).collect::<std::result::Result<Vec<_>, _>>();
                 let Ok(v) = v else { fail!("places at= needs numbers with commas") };
@@ -571,5 +586,5 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
         };
         one().map_err(|e| Error(format!("line {}: {e}", n + 1)))?;
     }
-    Ok(Parsed { graph, choices, places, softmax, argmax })
+    Ok(Parsed { graph, choices, a16, places, softmax, argmax })
 }

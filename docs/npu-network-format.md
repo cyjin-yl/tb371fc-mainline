@@ -636,7 +636,9 @@ with the ring if `nout*ow*yt` reaches 1024). Additionally, for `D > 1`, `nx > 1`
 `(y2 - 1)*sh + kh` (otherwise depthwise layers such as `64x64x96 -> 32x32x96` 3x3 stride-2, `128x128x32` 3x3
 stride-1, or `257x87x16` 3x3 stride-1 underflow their input stream and stall firmware with status `0x2712`).
 
-**Auto-plan underflow (Wave-5 finding).** The coverage guards above are necessary but not sufficient for `npuc`'s auto planner: on 2026-12-26 the auto-planned MobileNet v1 0.25 graph (auto hash `2378003a666164a9`) stalled firmware with `status 0x2712` / `Remote I/O error (os error 121)` (`the job failed`, `src/drm.rs:308`; dmesg `qcom-npu 9900000.npu: network 0x12XX1 failed: status 0x2712`, handles `0x12501`–`0x12a01`), while the forced sample plan (`7affb555f9d28d63`) ran bit-exact on the same network. A Wave-4 A/B comparison showed the identical stall before Wave 5, and a 4-row isolation matrix plus plan geometry localise it: the auto planner (`plan_graph` fallback in `src/network.rs:542`, `choose()` at `src/network.rs:509`) emits every depthwise layer as a `Single` schedule with `nx=1`, `nw=8`, `wide=false` (`yt` = 7, 6, 11, 8, 16, 8, 8, 8, 8, 8, 8, 4, 4), underflowing the input stream, while the sample plan mixes `yt`/`nx` strips (`yt=1, nx=2` at t33; `yt=2, nx=2` at t39; `yt=8, nx=3` at t45; `nx=16` at t57; `yt=4, nx=8` at t69/t75/t81) and does not. Pre-existing, not a Wave-5 regression; the planner fix is deferred to its own PR so the pinned hashes stay stable. Hardware verification of MobileNet v1 0.25 uses the sample plan.
+**Depthwise stream coverage (Wave 6).** For the 64×64×16, stride-2, 3×3 depthwise layer the old `yt=6` produces six output parts. The last row needs `(36-1)*2+3 = 73` rows but the five 14-row DMA parts supply 70. The single-group, single-strip exception let this pass. Automatic planning now requires `my*Y >= (ny*yt-1)*sh+kh` for every depthwise candidate. With `yt=5`, six 12-row parts supply 72 rows and 35 output rows require 71. Forced short plans can be compiled offline for comparison. The device loader refuses them.
+
+The old automatic plan for MobileNet v1 0.25 (128×128) still encodes as `2378003a666164a9` when forced. The earlier sample plan was `7affb555f9d28d63`. The corrected automatic plan `aa462e5c01a7e3bd` ran in 1.957 ms on an all-zero input with 0 of 1,001 raw bytes different and no firmware stall.
 **Input depth-group slicing (for `D > 32` / `> 1,024` channels).** For a chunk reading `d <= 32` depth groups
 starting at `in_group` out of an intermediate tensor with `in_groups` total depth groups, setting the input
 transfer block address offset to `in_group * w * 32` bytes, `u[15] = w * in_groups` (and `u[13] = step * w * in_groups`,
@@ -1058,6 +1060,25 @@ L(2,0), L(3,0), L(3,1) and the fixed instructions of the 8 bit form
 For e = 2 the fixed instructions are those of the 8 bit form. For e = 1 some differ: 1054ff instead of 1064ff (both), 94618ff instead of
 d4618ff, 8c610ff instead of cc610ff, and SHIFT(e1 + 4) instead of SHIFT(e1 + 5).
 
+## A16W8 graphs (Wave 6)
+
+See the ISA sweep §§2.1, 2.2, 2.4 and 2.6. A point of a depth group uses two 32-byte slots in [y][group][x][32 little-endian u16]. Input and output row lengths and horizontal steps count slots. The checker distinguishes joint Add/Sub reads from direct Mul reads even though both use kind 0x38601. It verifies both operands, padded whole chunks, two-slot input windows and output tile extents. A 16-bit Copy writes both halves consecutively. The older few16 path packs back to 8 bits.
+
+In schedule A each physical group supplies two consecutive 16-lane input lines. A spatial step advances two slots, a depth half-step advances one. Weights store 16 bytes per output lane in each half-group. The unpacking DMA reads half the SRAM byte count. Spatial tiles spanning multiple points and multiple depth groups are refused. Depthwise writes two slots per group and reserves 4*D bias slots. Add/Sub skips byte unpacking, so a part of a slots consumes a input SRAM slots per operand. The output stride is in 32-byte slots.
+
+The LUT input is signed Q22. Take the upper 16 bits of its within-segment fraction as t, then square = (t*t)>>16, q = c2 + ((c3*t)>>16). The parallel products give p = 2*c0 + ((c1*t)>>13) + ((q*square)>>13). Shift p right by 3 and add 32768 for uint16. For uint8 add 1024 before shifting by 11 and adding 128. Clamp to the output domain. Tanh and GELU each matched all 65,536 input codes on the tablet. Native `PRelu_V2` remains disabled. ISA sweep §2.5 omits the full loop descriptors for units 0, 2 and 3 and does not specify the general scaling rule for the positive branch.
+
+### Recurrent Transformer on TB371FC
+
+| Blocks | Activation | File hash | First-step cosine | Max abs error | Bytes checked over 20 steps | ms/step | tokens/s |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1 | A8W8 | `d2b0d89ff7f8e34d` | 0.999902308 | 0.022271752 | 1,920 | 1.157602 | 863.855 |
+| 1 | A16W8 | `c1812ad97a3a86e0` | 1.000000000 | 0.000093699 | 3,840 | 1.239435 | 806.819 |
+| 2 | A8W8 | `f469dae5dba70f51` | 0.999894679 | 0.022452176 | 3,200 | 1.886634 | 530.044 |
+| 2 | A16W8 | `d06a5eb9d5c4c248` | 0.999999881 | 0.000120461 | 6,400 | 1.870579 | 534.594 |
+
+Each step runs one file (31 or 56 NPU layers). Latency includes NHWC packing, submission, wait, readback and state transfer. It excludes compilation, loading, output poisoning and reference evaluation. The host feeds the 32-channel result back as the next embedding and replaces each block's cached K and V. All bytes including the cache matched the software NPU reference. Accuracy compares the first output embedding against independent FP32 arithmetic with the same deterministic projections. The cosine rounds to nine decimal places. This measures a two-token sliding window with synthetic embeddings and no vocabulary projection or sampling.
+
 ## Chains and branches
 
 Put the code, the blocks and the commands of the layers one after the other as described for the
@@ -1101,4 +1122,4 @@ Several of these operations are now lowered natively by later waves of `npuc`; s
   and the stock compiler writes the factor m = 0, which looks like an overflow of its own. With up to 6.35 million (9x9) all samples match.
 * Add of tensors with different ranges of channels or sizes (broadcast), and an add without a range of the result.
 * Average pooling with padding that reads the 16 bit values of "Few channels" directly (3 samples of the long networks). Write layer P first; that is always correct.
-* Mirrored padding, native dilation/groups/depth-multiplier/per-channel-scale instructions (all lowered in software by `npuc` onto documented primitives, see `npu/compiler/README.md`), batches, 16 bit network inputs and outputs, compressed weights.
+* Mirrored padding, native dilation/groups/depth-multiplier/per-channel-scale instructions (all lowered in software by `npuc` onto documented primitives, see `npu/compiler/README.md`), batches, compressed weights.

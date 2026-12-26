@@ -108,18 +108,23 @@ pub fn unpack_segment(w0: u32, w1: u32) -> LutSegment {
 /// (where `K = 0x3fff80` for standalone 8-bit LUT, `K = 0x800000` for fused Conv+LUT).
 /// Segment index is `(u_q22 >> 32) & 63` (since `1024 * 2^22 = 2^32`) and `t = (u_q22 & 0xffffffff) / 2^32`.
 pub fn eval_fixed_8_q22(segments: &[LutSegment; 64], u_q22: i64) -> u8 {
-    let k = ((u_q22 >> 32) & 63) as usize;
-    let seg = segments[k];
-    // Parallel cubic term evaluation with per-term floor matching NPU230 silicon.
-    let t = (u_q22 as u32) as f64 / 4_294_967_296.0;
-    let t2 = t * t;
-    let t3 = t2 * t;
-    let p18 = i64::from(seg.c0)
-        + (4.0 * f64::from(seg.c1) * t).floor() as i64
-        + (4.0 * f64::from(seg.c2) * t2).floor() as i64
-        + (4.0 * f64::from(seg.c3) * t3).floor() as i64;
-    let q = ((p18 + 512) >> 10) + 128;
-    q.clamp(0, 255) as u8
+    let p = polynomial(segments, u_q22);
+    (((p + 1024) >> 11) + 128).clamp(0, 255) as u8
+}
+
+pub(crate) fn eval_fixed_16(segments: &[LutSegment; 64], u: i64) -> u16 {
+    let q22 = (u << 22).clamp(-(1 << 37), (1 << 37) - 1);
+    ((polynomial(segments, q22) >> 3) + 32768).clamp(0, 65535) as u16
+}
+
+fn polynomial(segments: &[LutSegment; 64], u_q22: i64) -> i64 {
+    // Silicon keeps t and t² in Q16 and truncates c3*t before adding c2.
+    // Retain one fractional bit in both parallel products until the final shift.
+    let s = segments[((u_q22 >> 32) & 63) as usize];
+    let t = (u_q22 >> 16) & 65535;
+    let square = (t * t) >> 16;
+    let quadratic = i64::from(s.c2) + ((i64::from(s.c3) * t) >> 16);
+    2 * i64::from(s.c0) + ((i64::from(s.c1) * t) >> 13) + ((quadratic * square) >> 13)
 }
 
 pub fn eval_fixed_8(segments: &[LutSegment; 64], u: i16) -> u8 {
@@ -249,6 +254,29 @@ fn fit_segment(samples: &[(f64, f64)]) -> LutSegment {
     let c0_f = if (a1 / 4.0).round() as i32 != c1 { mean_y - 4.0 * f64::from(c1) * mean_t } else { a0 };
     let c0 = c0_f.round().clamp(f64::from(C0_MIN), f64::from(C0_MAX)) as i32;
     LutSegment { c0, c1, c2: 0, c3: 0 }
+}
+
+pub(crate) fn fit_16bit(func: &LutFunc, dx: f64, out: Range) -> Result<[LutSegment; 64]> {
+    if let LutFunc::Custom(segs) = func {
+        validate(segs)?;
+        return Ok(**segs);
+    }
+    let q = out.quant16()?;
+    let mut table = [LutSegment { c0: 0, c1: 0, c2: 0, c3: 0 }; 64];
+    for (k, slot) in table.iter_mut().enumerate() {
+        let base = if k < 32 { k as i32 } else { k as i32 - 64 };
+        let mut samples = [(0.0, 0.0); 17];
+        for (i, point) in samples.iter_mut().enumerate() {
+            let t = i as f64 / 16.0;
+            let y = eval_func(func, (f64::from(base) + t) * dx);
+            let code = (y / f64::from(q.scale) + f64::from(q.zero)).clamp(0.0, 65535.0);
+            if !code.is_finite() { fail!("nonfinite LUT value in segment {k}"); }
+            *point = (t, (code - 32768.0) * 4.0);
+        }
+        *slot = fit_segment(&samples);
+    }
+    validate(&table)?;
+    Ok(table)
 }
 
 /// Fit a 64-segment cubic polynomial LUT for `func` onto 8-bit output range `out`.
