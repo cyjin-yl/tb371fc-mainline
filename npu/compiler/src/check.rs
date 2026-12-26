@@ -126,8 +126,12 @@ impl Block {
         let u = &self.0;
         let kind = u[2] as u32;
         if kind == 0x88601 {
-            // Add: `m` parts of `a` slots; the second tensor is checked by the caller.
+            // Add/Sub: `m` parts of `a` slots; the second tensor is checked by the caller.
             return Ok(u[18] * u[17] + self.pair(16)?);
+        }
+        if matches!(kind, 0x8601 | 0x38601) {
+            // Mul/Lut: `B` chunks of 32 slots stepping by `u[9]` (0x20 when B > 1, 0 when B == 1).
+            return Ok(u[18] * u[9] + self.pair(16)?);
         }
         if kind == 0x886c1 {
             // Planes: columns in slots of 32, rows, channels.
@@ -168,7 +172,7 @@ impl Block {
     /// Number of each slot from the address on that is written, as count and step of loops.
     fn output(&self) -> Result<[(u64, u64); 6]> {
         let u = &self.0;
-        if !matches!(u[2] as u32, 0xa209 | 0x9a09 | 0xa609 | 0xa601 | 0x38609 | 0x8609) {
+        if !matches!(u[2] as u32, 0xa209 | 0x9a09 | 0xa609 | 0xa601 | 0x38609 | 0x8609 | 0x8601 | 0x38601) {
             fail!("check: unknown kind of output block {:#x}", u[2]);
         }
         // Count and step of each loop. The columns of a part are next to each other.

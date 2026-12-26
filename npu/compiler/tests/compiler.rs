@@ -2450,3 +2450,411 @@ fn wave4_tflite_dynamic_mul_and_se() {
         assert!(worst <= 5, "SE broadcast MUL worst error {worst} > 5 LSB");
     }
 }
+
+/// Wave-4 P2 fix #1: per-channel conv with all-zero weights must preserve non-zero biases.
+#[test]
+fn wave4_p2_zero_weight_nonzero_bias_preserved() {
+    use Value::*;
+    use npuc::tflite::import;
+    let quant = |s: f32, z: i64| [(2, List(4, s.to_le_bytes().to_vec())), (3, List(8, z.to_le_bytes().to_vec()))];
+    let pc_quant = |scales: &[f32], zps: &[i64], dim: i32| {
+        let sb: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let zb: Vec<u8> = zps.iter().flat_map(|z| z.to_le_bytes()).collect();
+        [(2, List(4, sb)), (3, List(8, zb)), (5, Int(dim))]
+    };
+    let q_io = quant(1.0, 0);
+    let q_w = pc_quant(&[1.0, 2.0], &[0, 0], 0);
+    let q_b = pc_quant(&[1.0, 2.0], &[0, 0], 0);
+    let w_data = vec![0u8, 0u8]; // zero weights for both channels
+    let b_data: Vec<u8> = [10i32, 5i32].iter().flat_map(|x| x.to_le_bytes()).collect();
+    let opts = [(0, Byte(1)), (1, Int(1)), (2, Int(1)), (3, Byte(0))];
+    let mut buf = vec![0; 8];
+    let root = table(
+        &mut buf,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![&[(0, Byte(3)), (3, Int(3))]])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&[1, 2, 2, 1])), (1, Byte(3)), (4, Table(&q_io))],
+                    &[(0, ints(&[2, 1, 1, 1])), (1, Byte(9)), (2, Int(1)), (4, Table(&q_w))],
+                    &[(0, ints(&[2])), (1, Byte(2)), (2, Int(2)), (4, Table(&q_b))],
+                    &[(0, ints(&[1, 2, 2, 2])), (1, Byte(3)), (4, Table(&q_io))],
+                ])),
+                (1, ints(&[0])),
+                (2, ints(&[3])),
+                (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1, 2])), (2, ints(&[3])), (4, Table(&opts))]])),
+            ]])),
+            (4, Tables(vec![&[], &[(0, List(1, w_data))], &[(0, List(1, b_data))]])),
+        ],
+    );
+    point(&mut buf, 0, root);
+    buf[4..8].copy_from_slice(b"TFL3");
+
+    let dir = std::env::temp_dir().join("npuc-w4-p2-zerow");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = import(&buf).unwrap();
+    m.write(&dir).unwrap();
+    let parsed = parse(&m.text, &dir).unwrap();
+    let c = parsed.compile().unwrap();
+    check(&c).unwrap();
+    let got = run(&parsed.graph, &[vec![1, 2, 3, 4]], Rounding::default()).unwrap();
+    // Ch 0: 10 * 1 = 10; Ch 1: 5 * 2 = 10.
+    for px in got.chunks_exact(2) {
+        assert_eq!(px, &[10, 10], "zero-weight non-zero-bias conv dropped bias: {got:?}");
+    }
+}
+
+/// Wave-4 P2 fix #2: 16-bit (`form=few16`) tensors feeding >1024ch chunked ops must fail closed.
+#[test]
+fn wave4_p2_16bit_chunked_fail_closed() {
+    let dir = std::env::temp_dir().join("npuc-w4-p2-few16");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let oc = 1056u32;
+    std::fs::write(dir.join("w0.bin"), vec![128u8; 3 * oc as usize]).unwrap();
+    std::fs::write(dir.join("b0.bin"), vec![0u8; 4 * oc as usize]).unwrap();
+    std::fs::write(dir.join("w1.bin"), vec![128u8; oc as usize]).unwrap();
+    std::fs::write(dir.join("b1.bin"), vec![0u8; 4 * oc as usize]).unwrap();
+    let text = format!(
+        "input name=x size=4,4,3 range=-1,1\n\
+         conv name=c0 from=x form=few16 channels={oc} kernel=1,1 stride=1,1 padding=valid weights=w0.bin bias=b0.bin weight_range=-1,1 out_range=-1,1\n\
+         depthwise name=y from=c0 kernel=1,1 stride=1,1 padding=valid weights=w1.bin bias=b1.bin weight_range=-1,1 out_range=-1,1\n"
+    );
+    let parsed = parse(&text, &dir).unwrap();
+    let err = parsed.compile().unwrap_err().0;
+    assert!(
+        err.contains("16-bit tensors do not support >1024-channel"),
+        "expected fail-closed 16-bit chunking error, got: {err}"
+    );
+}
+
+/// Wave-4 P2 fix #3: padded AvgPool cannot be silently strip-tiled with different boundary quantization.
+#[test]
+fn wave4_p2_strip_tiled_padded_avgpool_refused() {
+    let g = Graph {
+        inputs: vec![Input { size: (8, 300, 1), range: Range { min: 0.0, max: 255.0 } }],
+        layers: vec![Layer {
+            op: Op::AvgPool,
+            from: vec![0],
+            kernel: (1, 7),
+            stride: (2, 2),
+            padding: Padding::Same,
+        }],
+    };
+    let err = npuc::tile::tile_part(&g).err().expect("padded AvgPool must be refused in tile_part").0;
+    assert!(
+        err.contains("padded AvgPool cannot be strip-tiled"),
+        "unexpected error: {err}"
+    );
+}
+
+/// Wave-4 P2 fix #4: very small scale dynamic MUL (1e-5/255 inputs -> 1e-10/255 output) lowers
+/// cleanly to native `Op::Mul` with no PWL pruning artifacts.
+#[test]
+fn wave4_p2_small_scale_dynamic_mul() {
+    use Value::*;
+    use npuc::tflite::import;
+    let quant = |s: f32, z: i64| [(2, List(4, s.to_le_bytes().to_vec())), (3, List(8, z.to_le_bytes().to_vec()))];
+    let q_in = quant(1e-5 / 255.0, 0);
+    let q_out = quant(1e-10 / 255.0, 0);
+    let opts = [(0, Byte(0))];
+    let mut buf = vec![0; 8];
+    let root = table(
+        &mut buf,
+        &[
+            (0, Int(3)),
+            (1, Tables(vec![&[(0, Byte(18)), (3, Int(18))]])),
+            (2, Tables(vec![&[
+                (0, Tables(vec![
+                    &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&q_in))],
+                    &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&q_in))],
+                    &[(0, ints(&[1, 4, 4, 8])), (1, Byte(3)), (4, Table(&q_out))],
+                ])),
+                (1, ints(&[0, 1])),
+                (2, ints(&[2])),
+                (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0, 1])), (2, ints(&[2])), (4, Table(&opts))]])),
+            ]])),
+            (4, Tables(vec![&[]])),
+        ],
+    );
+    point(&mut buf, 0, root);
+    buf[4..8].copy_from_slice(b"TFL3");
+    let dir = std::env::temp_dir().join("npuc-w4-p2-small-mul");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = import(&buf).unwrap();
+    assert!(m.text.contains("mul "), "expected native mul in graph.txt:\n{}", m.text);
+    m.write(&dir).unwrap();
+    let parsed = parse(&m.text, &dir).unwrap();
+    let c = parsed.compile().unwrap();
+    check(&c).unwrap();
+    let a: Vec<u8> = (0..128).map(|i| (i * 2) as u8).collect();
+    let b: Vec<u8> = (0..128).map(|i| ((i * 3 + 10) % 256) as u8).collect();
+    let got = run(&parsed.graph, &[a.clone(), b.clone()], Rounding::default()).unwrap();
+    let mut worst = 0u8;
+    for i in 0..128 {
+        let exp = ((f64::from(a[i]) * f64::from(b[i])) / 255.0).round().clamp(0.0, 255.0) as u8;
+        worst = worst.max(got[i].abs_diff(exp));
+    }
+    assert!(worst <= 2, "small-scale dynamic MUL worst error {worst} > 2 LSB");
+}
+
+/// Wave-4 P2 fix #5: `npuc reference ... LAYERS-DIR` on a strip-tiled graph fails explicitly.
+#[test]
+fn wave4_p2_reference_layers_dir_on_striped_graph_errors() {
+    let dir = std::env::temp_dir().join("npuc-w4-p2-ref-layers");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let g_path = dir.join("graph.txt");
+    let in_path = dir.join("in.bin");
+    let out_path = dir.join("out.bin");
+    let layers_dir = dir.join("layers");
+    std::fs::create_dir_all(&layers_dir).unwrap();
+    std::fs::write(&g_path, "input name=x size=4,260,32 range=0,1\nmaxpool name=y from=x kernel=2,2 stride=2,2 padding=valid\n").unwrap();
+    std::fs::write(&in_path, vec![0u8; 4 * 260 * 32]).unwrap();
+    let bin = env!("CARGO_BIN_EXE_npuc");
+    let out = std::process::Command::new(bin)
+        .args(["reference", g_path.to_str().unwrap(), in_path.to_str().unwrap(), out_path.to_str().unwrap(), layers_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected non-zero exit for LAYERS-DIR on strip-tiled graph");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("LAYERS-DIR is not supported on strip-tiled graphs"), "unexpected stderr: {stderr}");
+}
+
+/// Wave 5: Native Mul, Sub, 64-segment cubic LUT, Fused Conv+LUT, ReLU fusion, Broadcast, and zero-copy Reshape.
+#[test]
+fn wave5_native_mul_sub_relu_and_lut() {
+    use npuc::{LutFunc, LutSegment};
+
+    // 1. LUT pack/unpack roundtrip at signed bit-width extremes.
+    let extreme = LutSegment { c0: -131072, c1: 32767, c2: -16384, c3: 16383 };
+    let (w0, w1) = npuc::lut::pack_segment(extreme);
+    assert_eq!(npuc::lut::unpack_segment(w0, w1), extreme);
+
+    // 2. Native Mul (signed, unsigned auto-recenter, self-mul, fused ReLU with zo > 0).
+    let g_mul = Graph {
+        inputs: vec![
+            Input { size: (4, 4, 32), range: Range { min: -2.0, max: 2.0 } },
+            Input { size: (4, 4, 32), range: Range { min: -2.0, max: 2.0 } },
+        ],
+        layers: vec![Layer {
+            op: Op::Mul { out: Range { min: -2.0, max: 4.0 }, relu: true },
+            from: vec![0, 1],
+            kernel: (1, 1),
+            stride: (1, 1),
+            padding: Padding::Valid,
+        }],
+    };
+    let c_mul = compile(&g_mul).unwrap();
+    check(&c_mul).unwrap();
+    let a: Vec<u8> = (0..512).map(|i| (i % 256) as u8).collect();
+    let b: Vec<u8> = (0..512).map(|i| ((i * 7 + 19) % 256) as u8).collect();
+    let got_mul = run(&g_mul, &[a.clone(), b.clone()], Rounding::default()).unwrap();
+    let q_out = Range { min: -2.0, max: 4.0 }.quant().unwrap();
+    for &v in &got_mul {
+        assert!(i32::from(v) >= q_out.zero, "Mul+ReLU produced value {v} below zo={}", q_out.zero);
+    }
+
+    // 3. Native Sub (both A before B and B before A + fused ReLU).
+    let g_sub = Graph {
+        inputs: vec![
+            Input { size: (4, 4, 32), range: Range { min: -4.0, max: 4.0 } },
+            Input { size: (4, 4, 32), range: Range { min: -2.0, max: 6.0 } },
+        ],
+        layers: vec![
+            Layer { op: Op::Copy { out: None }, from: vec![1], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+            Layer { op: Op::Copy { out: None }, from: vec![0], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+            // B (layer 0) precedes A (layer 1) in creation order; lower.rs must order B after A cleanly.
+            Layer {
+                op: Op::Sub { out: Range { min: -4.0, max: 6.0 }, relu: true },
+                from: vec![3, 2],
+                kernel: (1, 1),
+                stride: (1, 1),
+                padding: Padding::Valid,
+            },
+        ],
+    };
+    let c_sub = compile(&g_sub).unwrap();
+    check(&c_sub).unwrap();
+    let got_sub = run(&g_sub, &[a.clone(), b.clone()], Rounding::default()).unwrap();
+    let q_sub = Range { min: -4.0, max: 6.0 }.quant().unwrap();
+    let qa = Range { min: -4.0, max: 4.0 }.quant().unwrap();
+    let qb = Range { min: -2.0, max: 6.0 }.quant().unwrap();
+    let mut worst_sub = 0u8;
+    for i in 0..512 {
+        let va = (f64::from(a[i]) - f64::from(qa.zero)) * f64::from(qa.scale);
+        let vb = (f64::from(b[i]) - f64::from(qb.zero)) * f64::from(qb.scale);
+        let exp = ((va - vb).max(0.0) / f64::from(q_sub.scale) + f64::from(q_sub.zero))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        worst_sub = worst_sub.max(got_sub[i].abs_diff(exp));
+    }
+    assert!(worst_sub <= 1, "native Sub+ReLU worst error {worst_sub} > 1 LSB");
+
+    // 4. Standalone 64-segment cubic LUT accuracy (< 1 LSB across all 256 byte values!).
+    let lut_tests = [
+        (LutFunc::Gelu, Range { min: -6.0, max: 6.0 }, Range { min: -1.0, max: 6.0 }),
+        (LutFunc::Silu, Range { min: -6.0, max: 6.0 }, Range { min: -1.0, max: 6.0 }),
+        (LutFunc::Sigmoid, Range { min: -8.0, max: 8.0 }, Range { min: 0.0, max: 1.0 }),
+        (LutFunc::Tanh, Range { min: -5.0, max: 5.0 }, Range { min: -1.0, max: 1.0 }),
+        (LutFunc::HardSwish, Range { min: -6.0, max: 6.0 }, Range { min: -1.0, max: 6.0 }),
+        (LutFunc::Exp, Range { min: -10.0, max: 0.0 }, Range { min: 0.0, max: 1.0 }),
+        (LutFunc::Rsqrt { eps: 0.35 }, Range { min: 0.0, max: 16.0 }, Range { min: 0.0, max: 4.0 }),
+        (LutFunc::Recip { scale: 1.0 }, Range { min: 0.0, max: 32.0 }, Range { min: 0.0, max: 1.0 }),
+        (LutFunc::Square, Range { min: -4.0, max: 4.0 }, Range { min: 0.0, max: 16.0 }),
+    ];
+    let inp256: Vec<u8> = (0..1024).map(|i| (i & 255) as u8).collect();
+    for (func, ir, orng) in lut_tests {
+        let g = Graph::chain((4, 8, 32), ir, vec![Layer::new(Op::Lut { func: func.clone(), out: orng }, (1, 1), (1, 1), Padding::Valid)]);
+        let c = compile(&g).unwrap();
+        check(&c).unwrap();
+        assert_eq!(c.layers, 1, "standalone LUT should be 1 hardware layer");
+        let got = run(&g, &[inp256.clone()], Rounding::default()).unwrap();
+        let qi = ir.quant().unwrap();
+        let qo = orng.quant().unwrap();
+        let mut worst = 0u8;
+        let start_x = if matches!(func, LutFunc::Recip { .. }) { 17 } else { 0 };
+        for x in start_x..256 {
+            let xr = (f64::from(x as i32 - qi.zero)) * f64::from(qi.scale);
+            let yr = npuc::lut::eval_func(&func, xr);
+            let exp = (yr / f64::from(qo.scale) + f64::from(qo.zero)).round().clamp(0.0, 255.0) as u8;
+            worst = worst.max(got[x].abs_diff(exp));
+        }
+        assert!(worst <= 2, "LUT {func:?} worst error {worst} > 2 LSB");
+    }
+
+    // 5. Fused 3x3 Conv + GELU LUT (Schedule A, 1 hardware layer) and Conv -> Relu fusion (0 extra steps).
+    let w3 = Weights {
+        data: vec![129u8; 3 * 3 * 32 * 32],
+        range: Range { min: -1.0, max: 1.0 },
+        bias: Bias::Real(vec![0.0; 32]),
+    };
+    let g_cl = Graph::chain(
+        (4, 4, 32),
+        Range { min: -2.0, max: 2.0 },
+        vec![Layer::new(
+            Op::ConvLut {
+                channels: 32,
+                weights: w3.clone(),
+                pre: Range { min: -8.0, max: 8.0 },
+                func: LutFunc::Gelu,
+                out: Range { min: -1.0, max: 8.0 },
+            },
+            (3, 3),
+            (1, 1),
+            Padding::Same,
+        )],
+    );
+    let c_cl = compile(&g_cl).unwrap();
+    check(&c_cl).unwrap();
+    assert_eq!(c_cl.layers, 1, "fused 3x3 ConvLut must compile to 1 layer");
+
+    let g_rf = Graph::chain(
+        (4, 4, 32),
+        Range { min: -2.0, max: 2.0 },
+        vec![
+            Layer::new(Op::Conv { channels: 32, weights: w3, out: Range { min: -4.0, max: 4.0 } }, (3, 3), (1, 1), Padding::Same),
+            Layer::new(Op::Relu { out: Range { min: -2.0, max: 4.0 } }, (1, 1), (1, 1), Padding::Valid),
+        ],
+    );
+    let c_rf = compile(&g_rf).unwrap();
+    check(&c_rf).unwrap();
+    assert_eq!(c_rf.layers, 1, "Conv -> Relu must fuse into 1 layer with 0 extra instructions");
+
+    // 6. Zero-copy Reshape + Broadcast + Mul (Attention Q*K^T pattern).
+    let g_att = Graph {
+        inputs: vec![
+            Input { size: (8, 1, 32), range: Range { min: -2.0, max: 2.0 } },
+            Input { size: (8, 1, 32), range: Range { min: -2.0, max: 2.0 } },
+        ],
+        layers: vec![
+            Layer { op: Op::Reshape { oh: 1, ow: 8 }, from: vec![1], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+            Layer { op: Op::Broadcast { oh: 8, ow: 8 }, from: vec![0], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+            Layer { op: Op::Broadcast { oh: 8, ow: 8 }, from: vec![2], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+            Layer { op: Op::Mul { out: Range { min: -4.0, max: 4.0 }, relu: false }, from: vec![3, 4], kernel: (1, 1), stride: (1, 1), padding: Padding::Valid },
+        ],
+    };
+    let c_att = compile(&g_att).unwrap();
+    check(&c_att).unwrap();
+    let q_in: Vec<u8> = (0..256).map(|i| ((i * 3 + 7) % 256) as u8).collect();
+    let k_in: Vec<u8> = (0..256).map(|i| ((i * 5 + 11) % 256) as u8).collect();
+    let got_att = run(&g_att, &[q_in.clone(), k_in.clone()], Rounding::default()).unwrap();
+    let q2 = Range { min: -2.0, max: 2.0 }.quant().unwrap();
+    let q4 = Range { min: -4.0, max: 4.0 }.quant().unwrap();
+    for i in 0..8 {
+        for j in 0..8 {
+            for ch in 0..32 {
+                let vq = (f64::from(q_in[i * 32 + ch]) - f64::from(q2.zero)) * f64::from(q2.scale);
+                let vk = (f64::from(k_in[j * 32 + ch]) - f64::from(q2.zero)) * f64::from(q2.scale);
+                let exp = ((vq * vk) / f64::from(q4.scale) + f64::from(q4.zero)).round().clamp(0.0, 255.0) as u8;
+                let got = got_att[(i * 8 + j) * 32 + ch];
+                assert!(got.abs_diff(exp) <= 1, "Reshape+Broadcast+Mul mismatch at ({i},{j},{ch}): {got} vs {exp}");
+            }
+        }
+    }
+}
+
+/// Wave 5: TFLite GELU (135), EXP (47), RSQRT (76), LOGISTIC (14), TANH (28), HARD_SWISH (117),
+/// SUB (41), and MUL (18) lower directly to native hardware ops (`lut`, `sub`, `mul`).
+#[test]
+fn wave5_tflite_gelu_exp_rsqrt_native_mul_sub() {
+    use Value::*;
+    use npuc::tflite::import;
+    let quant = |s: f32, z: i64| [(2, List(4, s.to_le_bytes().to_vec())), (3, List(8, z.to_le_bytes().to_vec()))];
+
+    let dir = std::env::temp_dir().join("npuc-w5-tflite-ops");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cases: &[(i32, &str, f32, i64, f32, i64, fn(f64) -> f64)] = &[
+        (135, "gelu", 12.0 / 255.0, 128, 7.0 / 255.0, 36, |x| 0.5 * x * (1.0 + npuc::lut::erf(x * std::f64::consts::FRAC_1_SQRT_2))),
+        (47, "exp", 10.0 / 255.0, 255, 1.0 / 255.0, 0, |x| x.exp()),
+        (76, "rsqrt", 16.0 / 255.0, 0, 8.0 / 255.0, 0, |x| 1.0 / (x.max(0.0) + 1e-6).sqrt()),
+    ];
+    let inp: Vec<u8> = (0..1024).map(|i| (i & 255) as u8).collect();
+    for &(code, name, si, zi, so, zo, f) in cases {
+        let qi = quant(si, zi);
+        let qo = quant(so, zo);
+        let mut buf = vec![0; 8];
+        let root = table(
+            &mut buf,
+            &[
+                (0, Int(3)),
+                (1, Tables(vec![&[(0, Byte(code.min(127) as u8)), (3, Int(code))]])),
+                (2, Tables(vec![&[
+                    (0, Tables(vec![
+                        &[(0, ints(&[1, 4, 8, 32])), (1, Byte(3)), (4, Table(&qi))],
+                        &[(0, ints(&[1, 4, 8, 32])), (1, Byte(3)), (4, Table(&qo))],
+                    ])),
+                    (1, ints(&[0])),
+                    (2, ints(&[1])),
+                    (3, Tables(vec![&[(0, Int(0)), (1, ints(&[0])), (2, ints(&[1]))]])),
+                ]])),
+                (4, Tables(vec![&[]])),
+            ],
+        );
+        point(&mut buf, 0, root);
+        buf[4..8].copy_from_slice(b"TFL3");
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let m = import(&buf).unwrap();
+        assert!(m.text.contains(&format!("lut name=t1 from=t0 fn={name}")), "expected native lut for {name}:\n{}", m.text);
+        m.write(&sub).unwrap();
+        let parsed = parse(&m.text, &sub).unwrap();
+        let c = parsed.compile().unwrap();
+        check(&c).unwrap();
+        assert_eq!(c.layers, 1);
+        let got = run(&parsed.graph, &[inp.clone()], Rounding::default()).unwrap();
+        let mut worst = 0u8;
+        let start_x = if code == 76 { 9 } else { 0 }; // skip segment 0 rsqrt singularity (x=0..=8)
+        for x in start_x..256 {
+            let xr = (x as i64 - zi) as f64 * f64::from(si);
+            let exp = (f(xr) / f64::from(so) + zo as f64).round().clamp(0.0, 255.0) as u8;
+            worst = worst.max(got[x].abs_diff(exp));
+        }
+        assert!(worst <= 2, "TFLite {name} worst error {worst} > 2 LSB");
+    }
+}

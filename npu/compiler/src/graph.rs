@@ -51,10 +51,42 @@ pub struct Weights {
     pub bias: Bias,
 }
 
+/// One segment of the NPU230 64-segment piecewise-cubic polynomial LUT (`2c000000..2cfc0000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LutSegment {
+    /// 18-bit signed constant term (`-131072..=131071`).
+    pub c0: i32,
+    /// 16-bit signed linear term (`-32768..=32767`).
+    pub c1: i32,
+    /// 15-bit signed quadratic term (`-16384..=16383`).
+    pub c2: i32,
+    /// 15-bit signed cubic term (`-16384..=16383`).
+    pub c3: i32,
+}
+
+/// Unary function evaluated by the hardware 64-segment cubic polynomial LUT.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LutFunc {
+    Sigmoid,
+    Tanh,
+    Gelu,
+    Silu,
+    HardSwish,
+    Exp,
+    Rsqrt { eps: f32 },
+    /// Computes `scale / x` (clamped for `x <= 1e-6`).
+    Recip { scale: f32 },
+    Square,
+    Custom(Box<[LutSegment; 64]>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
     /// Any kernel, 1x1 included.
     Conv { channels: u32, weights: Weights, out: Range },
+    /// Convolution with fused 64-segment cubic polynomial LUT in the output stage (`+64` ins).
+    /// `pre` is the expected pre-activation range used to size the LUT input shift `e1`.
+    ConvLut { channels: u32, weights: Weights, pre: Range, func: LutFunc, out: Range },
     Depthwise { weights: Weights, out: Range },
     /// Keeps the range of its input.
     MaxPool,
@@ -62,8 +94,21 @@ pub enum Op {
     AvgPool,
     /// The same values, in another range if there is one.
     Copy { out: Option<Range> },
+    /// Native ReLU / ReLU-X (`bit 31` of SHIFT clamps pre-`zo` value `>= 0`).
+    /// Fuses into a single-reader producer with 0 extra instructions when safe.
+    Relu { out: Range },
     /// Sum of two tensors of the same size.
     Add { out: Range },
+    /// Native elementwise difference `A - B` of two tensors of the same size (24 ins).
+    Sub { out: Range, relu: bool },
+    /// Native elementwise product `A * B` of two tensors of the same size (20 ins).
+    Mul { out: Range, relu: bool },
+    /// Standalone 8-bit 64-segment cubic polynomial LUT (84 ins).
+    Lut { func: LutFunc, out: Range },
+    /// Spatial broadcast of `(1,1,C)`, `(H,1,C)`, or `(1,W,C)` to `(oh, ow, C)`.
+    Broadcast { oh: u32, ow: u32 },
+    /// Zero-copy spatial reshape `(h, w, d) -> (oh, ow, d)` when `h * w == oh * ow` and `d <= 32`.
+    Reshape { oh: u32, ow: u32 },
     /// Tensors next to each other in depth. The range includes those of all inputs.
     Concat,
     /// Select or permute channels of a tensor: output channel `i` is input `channels[i]`.
@@ -105,13 +150,19 @@ pub struct Graph {
 pub enum Kind {
     Conv,
     Depthwise,
-    /// Also a copy, which is a window of one value.
+    /// Also a copy / standalone ReLU, which is a window of one value.
     Max,
     /// Without padding.
     Average,
     /// With padding: every output place has its own weight.
     AveragePadded,
     Add,
+    /// Native elementwise subtract (24 ins, bit 24 of `27040008`).
+    Sub,
+    /// Native elementwise multiply (20 ins, dual DRAM reads ch 0 & 2).
+    Mul,
+    /// Standalone 8-bit 64-segment cubic LUT (84 ins).
+    Lut,
 }
 
 /// Sizes of one layer, without any choice of the compiler except how its input
@@ -222,7 +273,9 @@ impl Graph {
 impl Op {
     pub(crate) fn weights(&self) -> Option<&Weights> {
         match self {
-            Op::Conv { weights, .. } | Op::Depthwise { weights, .. } => Some(weights),
+            Op::Conv { weights, .. }
+            | Op::ConvLut { weights, .. }
+            | Op::Depthwise { weights, .. } => Some(weights),
             _ => None,
         }
     }
@@ -235,10 +288,13 @@ impl Layer {
 
     /// Sizes for an input of `h`, `w`, `d`. Not for concat.
     pub(crate) fn shape(&self, (h, w, d): (u32, u32, u32)) -> Result<Shape> {
-        let point = matches!(self.op, Op::Copy { .. } | Op::Add { .. });
+        let point = matches!(
+            self.op,
+            Op::Copy { .. } | Op::Relu { .. } | Op::Add { .. } | Op::Sub { .. } | Op::Mul { .. } | Op::Lut { .. }
+        );
         let ((kh, kw), (sh, sw)) = if point { ((1, 1), (1, 1)) } else { (self.kernel, self.stride) };
         let o = match &self.op {
-            Op::Conv { channels, .. } => *channels,
+            Op::Conv { channels, .. } | Op::ConvLut { channels, .. } => *channels,
             _ => d,
         };
         for n in [h, w, d, o, kh, kw, sh, sw] {
@@ -253,9 +309,9 @@ impl Layer {
         let (oh, top) = axis(h, kh, sh, self.padding, true)?;
         let (ow, left) = axis(w, kw, sw, self.padding, false)?;
         let kind = match self.op {
-            Op::Conv { .. } => Kind::Conv,
+            Op::Conv { .. } | Op::ConvLut { .. } => Kind::Conv,
             Op::Depthwise { .. } => Kind::Depthwise,
-            Op::MaxPool | Op::Copy { .. } => Kind::Max,
+            Op::MaxPool | Op::Copy { .. } | Op::Relu { .. } => Kind::Max,
             Op::AvgPool
                 if top > 0
                     || left > 0
@@ -266,6 +322,11 @@ impl Layer {
             }
             Op::AvgPool => Kind::Average,
             Op::Add { .. } => Kind::Add,
+            Op::Sub { .. } => Kind::Sub,
+            Op::Mul { .. } => Kind::Mul,
+            Op::Lut { .. } => Kind::Lut,
+            Op::Broadcast { .. } => fail!("broadcast is not a layer of the file"),
+            Op::Reshape { .. } => fail!("reshape is not a layer of the file"),
             Op::Concat => fail!("concat is not a layer of the file"),
             Op::Select { .. } => fail!("select is not a layer of the file"),
             Op::Interleave { .. } => fail!("interleave is not a layer of the file"),

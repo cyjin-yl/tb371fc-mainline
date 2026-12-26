@@ -79,6 +79,24 @@ impl Output {
         self
     }
 
+    /// For native `Mul` (`SH0 = 0x11000000`/`0x91000000`: hardware ignores `e1` and multiplies
+    /// the signed 16-bit product directly by `m >> e2`).
+    pub fn new_mul(unit: f64, zi: i32, zw: i32, o: Quant) -> Result<Output> {
+        let factor = unit / f64::from(o.scale);
+        let mut e2 = 15;
+        while factor * f64::from(1u32 << e2) >= 32767.5 {
+            if e2 == 0 {
+                fail!("the output range is too small for the mul input ranges");
+            }
+            e2 -= 1;
+        }
+        let m = rnd(factor * f64::from(1u32 << e2)) as u32;
+        if m == 0 {
+            fail!("the output range is too large for the mul input ranges");
+        }
+        Ok(Output { zi, zw, zo: o.zero, e1: 0, e2, m }.halved())
+    }
+
     /// For values that keep their range.
     pub fn same(q: Quant) -> Output {
         Output { zi: q.zero, zw: 0, zo: q.zero, e1: 0, e2: 1, m: 2 }

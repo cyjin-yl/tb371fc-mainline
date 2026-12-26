@@ -422,11 +422,31 @@ fn bucket_per_channel(
     let zeros: Vec<usize> = (0..o).filter(|&c| eff_s[c] == 0.0).collect();
 
     if nz.is_empty() {
+        let max_bias = b_real.iter().map(|b| b.abs()).fold(0.0f64, f64::max);
+        if max_bias == 0.0 {
+            return Ok(vec![WeightBucket {
+                channels: (0..o).collect(),
+                range: Range { min: -128.0, max: 127.0 },
+                weights: vec![128u8; points * o],
+                bias: vec![0i32; o],
+            }]);
+        }
+        // Wave-4 P2 fix #1: preserve non-zero biases when all weights are zero/dead.
+        let shift_floor = (so / si.max(1e-30)) * 2.0f64.powi(-26);
+        let sw = (so / (si.max(1e-30) * 256.0))
+            .max(max_bias / (si.max(1e-30) * bias_limit))
+            .max(shift_floor)
+            .max(1e-30);
+        let unit = si * sw;
+        let bias = b_real
+            .iter()
+            .map(|&b| (b / unit).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+            .collect();
         return Ok(vec![WeightBucket {
             channels: (0..o).collect(),
-            range: Range { min: -128.0, max: 127.0 },
+            range: Range { min: (-128.0 * sw) as f32, max: (127.0 * sw) as f32 },
             weights: vec![128u8; points * o],
-            bias: vec![0i32; o],
+            bias,
         }]);
     }
 
@@ -1150,50 +1170,6 @@ impl<'a> Writer<'a> {
         )
         .unwrap();
         self.push_size((1, 1, d));
-        Ok(())
-    }
-
-    fn emit_add_tree(
-        &mut self,
-        terms: Vec<(String, Range)>,
-        final_name: &str,
-        final_range: Range,
-        dims: (i32, i32, i32),
-    ) -> Result<()> {
-        if terms.is_empty() {
-            fail!("empty add tree");
-        }
-        let mut cur = terms;
-        while cur.len() > 1 {
-            let mut next = Vec::with_capacity(cur.len().div_ceil(2));
-            let mut idx = 0;
-            while idx < cur.len() {
-                if idx + 1 == cur.len() {
-                    next.push(cur[idx].clone());
-                    idx += 1;
-                } else {
-                    let is_final = cur.len() == 2;
-                    let (ref a_name, a_r) = cur[idx];
-                    let (ref b_name, b_r) = cur[idx + 1];
-                    let name = if is_final { final_name.to_string() } else { self.fresh("add") };
-                    let r = if is_final {
-                        final_range
-                    } else {
-                        Range { min: a_r.min + b_r.min, max: a_r.max + b_r.max }
-                    };
-                    writeln!(
-                        self.out.text,
-                        "add name={name} from={a_name},{b_name} out_range={}",
-                        write_range(r)
-                    )
-                    .unwrap();
-                    self.push_size(dims);
-                    next.push((name, r));
-                    idx += 2;
-                }
-            }
-            cur = next;
-        }
         Ok(())
     }
 
@@ -2140,42 +2116,49 @@ impl<'a> Writer<'a> {
                     (false, false) => fail!("it reads a constant or a tensor that is made later"),
                 }
             }
-            // SUB (41): dynamic SUB(A, B) -> exact 1x1 Depthwise negate(B) + Add(A, -B);
+            // SUB (41): dynamic SUB(A, B) -> 1-layer native Sub (24 ins, with optional spatial broadcast);
             // constant SUB(x, c) / SUB(c, x) -> exact 1x1 Depthwise.
             41 => {
                 if inputs.len() != 2 {
                     fail!("{} inputs", inputs.len());
                 }
-                let range = activated(made(self)?, activation(0)?)?;
+                let act = activation(0)?;
+                let range = activated(made(self)?, act)?;
                 let (oh, ow, o) = self.tensor(out)?.image()?;
                 let (a, b) = (inputs[0], inputs[1]);
                 match (self.ranges.contains_key(&a), self.ranges.contains_key(&b)) {
                     (true, true) => {
-                        let da = self.shapes[&a].image()?;
-                        let db = self.shapes[&b].image()?;
-                        if da != (oh, ow, o) || db != (oh, ow, o) {
-                            fail!("dynamic SUB inputs must match output image shape");
+                        let (ha, wa, da) = self.shapes[&a].image()?;
+                        let (hb, wb, db) = self.shapes[&b].image()?;
+                        if da != o || db != o {
+                            fail!("dynamic SUB requires matching channel counts ({da}, {db} -> {o})");
                         }
-                        let rb = self.ranges[&b];
-                        let neg_range = Range { min: -rb.max, max: -rb.min };
-                        let neg_name = self.fresh("neg");
-                        let wf = self.fresh("w");
-                        let bf = self.fresh("b");
-                        let b_name = self.name(b)?.to_string();
-                        let a_name = self.name(a)?.to_string();
+                        let mut na = self.name(a)?.to_string();
+                        let mut nb = self.name(b)?.to_string();
+                        if (ha, wa) != (oh, ow) {
+                            if (ha == 1 || ha == oh) && (wa == 1 || wa == ow) {
+                                let bname = self.fresh("bcast");
+                                writeln!(self.out.text, "broadcast name={bname} from={na} size={oh},{ow}").unwrap();
+                                self.push_size((oh, ow, o));
+                                na = bname;
+                            } else {
+                                fail!("dynamic SUB inputs must match output image shape");
+                            }
+                        }
+                        if (hb, wb) != (oh, ow) {
+                            if (hb == 1 || hb == oh) && (wb == 1 || wb == ow) {
+                                let bname = self.fresh("bcast");
+                                writeln!(self.out.text, "broadcast name={bname} from={nb} size={oh},{ow}").unwrap();
+                                self.push_size((oh, ow, o));
+                                nb = bname;
+                            } else {
+                                fail!("dynamic SUB inputs must match output image shape");
+                            }
+                        }
+                        let relu_arg = if matches!(act, 1 | 3) { " relu=1" } else { "" };
                         writeln!(
                             self.out.text,
-                            "depthwise name={neg_name} from={b_name} kernel=1,1 stride=1,1 padding=valid \
-                             weights={wf} bias={bf} bias_raw=1 weight_range=-128,127 out_range={}",
-                            write_range(neg_range),
-                        )
-                        .unwrap();
-                        self.out.files.push((wf, vec![127u8; o as usize]));
-                        self.out.files.push((bf, vec![0u8; 4 * o as usize]));
-                        self.push_size((oh, ow, o));
-                        writeln!(
-                            self.out.text,
-                            "add name=t{out} from={a_name},{neg_name} out_range={}",
+                            "sub name=t{out} from={na},{nb} out_range={}{relu_arg}",
                             write_range(range),
                         )
                         .unwrap();
@@ -2239,13 +2222,15 @@ impl<'a> Writer<'a> {
                     (false, false) => fail!("it reads a constant or a tensor that is made later"),
                 }
             }
-            // MUL (18): computed * constant -> 1x1 Depthwise; dynamic * dynamic (same shape or 1x1xC SE broadcast) -> quarter-square PWL
+            // MUL (18): computed * constant -> 1x1 Depthwise; dynamic * dynamic -> 1-layer native Mul (20 ins)
+            // with optional spatial broadcast (1x1xC SE, Hx1xC, 1xWxC) and zero-overhead ReLU fusion.
             18 => {
                 if inputs.len() != 2 {
                     fail!("{} inputs", inputs.len());
                 }
                 let (a, b) = (inputs[0], inputs[1]);
-                let range = activated(made(self)?, activation(0)?)?;
+                let act = activation(0)?;
+                let range = activated(made(self)?, act)?;
                 match (self.ranges.contains_key(&a), self.ranges.contains_key(&b)) {
                     (true, false) | (false, true) => {
                         let (src, cst) = if self.ranges.contains_key(&a) { (a, b) } else { (b, a) };
@@ -2281,105 +2266,34 @@ impl<'a> Writer<'a> {
                         }
                         let mut na = self.name(a)?.to_string();
                         let mut nb = self.name(b)?.to_string();
-                        if (ha, wa) == (1, 1) && (hb, wb) == (oh, ow) {
-                            let mut cur_dims = (1, 1, o);
-                            if ow > 1 {
-                                na = self.emit_broadcast_1d(&na, cur_dims, ow, false)?;
-                                cur_dims.1 = ow;
+                        if (ha, wa) != (oh, ow) {
+                            if (ha == 1 || ha == oh) && (wa == 1 || wa == ow) {
+                                let bname = self.fresh("bcast");
+                                writeln!(self.out.text, "broadcast name={bname} from={na} size={oh},{ow}").unwrap();
+                                self.push_size((oh, ow, o));
+                                na = bname;
+                            } else {
+                                fail!("dynamic MUL shapes ({ha}x{wa}x{da}) * ({hb}x{wb}x{db}) -> ({oh}x{ow}x{o}) are not supported");
                             }
-                            if oh > 1 {
-                                na = self.emit_broadcast_1d(&na, cur_dims, oh, true)?;
-                            }
-                        } else if (hb, wb) == (1, 1) && (ha, wa) == (oh, ow) {
-                            let mut cur_dims = (1, 1, o);
-                            if ow > 1 {
-                                nb = self.emit_broadcast_1d(&nb, cur_dims, ow, false)?;
-                                cur_dims.1 = ow;
-                            }
-                            if oh > 1 {
-                                nb = self.emit_broadcast_1d(&nb, cur_dims, oh, true)?;
-                            }
-                        } else if (ha, wa) != (oh, ow) || (hb, wb) != (oh, ow) {
-                            fail!("dynamic MUL shapes ({ha}x{wa}x{da}) * ({hb}x{wb}x{db}) -> ({oh}x{ow}x{o}) are not supported");
                         }
-                        let ra = self.ranges[&a];
-                        let rb = self.ranges[&b];
-                        let dims = (oh, ow, o);
-                        let ma = f64::from(ra.min.abs().max(ra.max.abs())).max(1e-6);
-                        let mb = f64::from(rb.min.abs().max(rb.max.abs())).max(1e-6);
-                        let an_min = (f64::from(ra.min) / ma).min(0.0);
-                        let an_max = (f64::from(ra.max) / ma).max(0.0);
-                        let bn_min = (f64::from(rb.min) / mb).min(0.0);
-                        let bn_max = (f64::from(rb.max) / mb).max(0.0);
-                        let ran = Range { min: an_min as f32, max: (an_max.max(an_min + 1e-6)) as f32 };
-                        let rbn = Range { min: bn_min as f32, max: (bn_max.max(bn_min + 1e-6)) as f32 };
-                        let rnbn = Range { min: (-bn_max) as f32, max: ((-bn_min).max(-bn_max + 1e-6)) as f32 };
-                        let an_name = self.fresh("mul_an");
-                        let bn_name = self.fresh("mul_bn");
-                        let nbn_name = self.fresh("mul_nbn");
-                        self.emit_dw_ramp(&an_name, &na, dims, 1.0 / ma, 0.0, ran)?;
-                        self.emit_dw_ramp(&bn_name, &nb, dims, 1.0 / mb, 0.0, rbn)?;
-                        self.emit_dw_ramp(&nbn_name, &nb, dims, -1.0 / mb, 0.0, rnbn)?;
-                        let u_min = (an_min + bn_min).min(0.0);
-                        let u_max = (an_max + bn_max).max(0.0);
-                        let v_min = (an_min - bn_max).min(0.0);
-                        let v_max = (an_max - bn_min).max(0.0);
-                        let ru = Range { min: u_min as f32, max: (u_max.max(u_min + 1e-6)) as f32 };
-                        let rv = Range { min: v_min as f32, max: (v_max.max(v_min + 1e-6)) as f32 };
-                        let u_name = self.fresh("mul_u");
-                        let v_name = self.fresh("mul_v");
-                        writeln!(self.out.text, "add name={u_name} from={an_name},{bn_name} out_range={}", write_range(ru)).unwrap();
-                        self.push_size(dims);
-                        writeln!(self.out.text, "add name={v_name} from={an_name},{nbn_name} out_range={}", write_range(rv)).unwrap();
-                        self.push_size(dims);
-
-                        // Quarter-square PWL: a*b = (ma*mb/4) * (P_N(u) - P_N(v)), N=6 segments on [0, T].
-                        let scale = 0.25 * ma * mb;
-                        let mut terms: Vec<(String, Range)> = Vec::new();
-                        let n_seg = 6usize;
-                        let mut add_sq = |src_name: &str, t_min: f64, t_max: f64, sign: f64, this: &mut Self| -> Result<()> {
-                            let tmax = t_min.abs().max(t_max.abs()).max(1e-6);
-                            let h_step = tmax / n_seg as f64;
-                            let emit_half = |pos: bool, bound: f64, this: &mut Self, terms: &mut Vec<(String, Range)>| -> Result<()> {
-                                if bound <= 1e-9 {
-                                    return Ok(());
-                                }
-                                let dir = if pos { 1.0 } else { -1.0 };
-                                for j in 0..n_seg {
-                                    let knot = j as f64 * h_step;
-                                    if knot >= bound - 1e-9 {
-                                        break;
-                                    }
-                                    let mag = if j == 0 { h_step } else { 2.0 * h_step };
-                                    let span = bound - knot;
-                                    let peak = scale * mag * span;
-                                    if peak < 1e-9 {
-                                        continue;
-                                    }
-                                    let slope = sign * scale * mag * dir;
-                                    let bias = -sign * scale * mag * knot;
-                                    let r = if sign > 0.0 {
-                                        Range { min: 0.0, max: peak as f32 }
-                                    } else {
-                                        Range { min: -(peak as f32), max: 0.0 }
-                                    };
-                                    let tname = this.fresh("mul_sq");
-                                    this.emit_dw_ramp(&tname, src_name, dims, slope, bias, r)?;
-                                    terms.push((tname, r));
-                                }
-                                Ok(())
-                            };
-                            emit_half(true, t_max, this, &mut terms)?;
-                            emit_half(false, -t_min, this, &mut terms)?;
-                            Ok(())
-                        };
-                        add_sq(&u_name, u_min, u_max, 1.0, self)?;
-                        add_sq(&v_name, v_min, v_max, -1.0, self)?;
-                        if terms.is_empty() {
-                            self.emit_dw_ramp(&format!("t{out}"), &na, dims, 0.0, 0.0, range)?;
-                        } else {
-                            self.emit_add_tree(terms, &format!("t{out}"), range, dims)?;
+                        if (hb, wb) != (oh, ow) {
+                            if (hb == 1 || hb == oh) && (wb == 1 || wb == ow) {
+                                let bname = self.fresh("bcast");
+                                writeln!(self.out.text, "broadcast name={bname} from={nb} size={oh},{ow}").unwrap();
+                                self.push_size((oh, ow, o));
+                                nb = bname;
+                            } else {
+                                fail!("dynamic MUL shapes ({ha}x{wa}x{da}) * ({hb}x{wb}x{db}) -> ({oh}x{ow}x{o}) are not supported");
+                            }
                         }
+                        let relu_arg = if matches!(act, 1 | 3) { " relu=1" } else { "" };
+                        writeln!(
+                            self.out.text,
+                            "mul name=t{out} from={na},{nb} out_range={}{relu_arg}",
+                            write_range(range),
+                        )
+                        .unwrap();
+                        self.push_size((oh, ow, o));
                         self.record(out, format!("t{out}"), range, ShapeKind::Image(oh, ow, o))
                     }
                     (false, false) => fail!("it reads a constant or a tensor that is made later"),
@@ -2685,71 +2599,35 @@ impl<'a> Writer<'a> {
                 }
                 self.record(out, format!("t{out}"), target, ShapeKind::Image(oh, ow, o))
             }
-            // LOGISTIC (14) and TANH (28): 4-ramp symmetric PWL on NPU
-            14 | 28 => {
+            // Native 64-segment cubic LUT unary ops:
+            // LOGISTIC (14), TANH (28), EXP (47), RSQRT (76), HARD_SWISH (117), GELU (135).
+            14 | 28 | 47 | 76 | 117 | 135 => {
                 if !self.ranges.contains_key(&first) {
                     fail!("it reads a constant or a tensor that is made later");
                 }
                 let dims = self.shapes[&first].image()?;
                 let (oh, ow, o) = self.tensor(out)?.image()?;
                 if (oh, ow, o) != dims {
-                    fail!("LOGISTIC/TANH cannot change image shape");
+                    fail!("unary LUT op cannot change image shape");
                 }
                 let target = made(self)?;
                 let from = self.name(first)?.to_string();
-                let ramps: [(f64, f64); 4] = if code == 14 {
-                    [(0.100461, 1.05), (0.088315, 2.25), (0.042989, 3.75), (0.005259, 5.80)]
-                } else {
-                    [(0.401843, 0.525), (0.353260, 1.125), (0.171866, 1.875), (0.021127, 2.90)]
+                let func = match code {
+                    14 => "sigmoid",
+                    28 => "tanh",
+                    47 => "exp",
+                    76 => "rsqrt",
+                    117 => "hard_swish",
+                    135 => "gelu",
+                    _ => unreachable!(),
                 };
-                let mut terms = Vec::with_capacity(4);
-                let mut sum_half = 0.0f64;
-                for &(a, t) in &ramps {
-                    let half = a * t;
-                    sum_half += half;
-                    let r = Range { min: -(half as f32), max: half as f32 };
-                    let rname = self.fresh("pwl");
-                    self.emit_dw_ramp(&rname, &from, dims, a, 0.0, r)?;
-                    terms.push((rname, r));
-                }
-                if code == 28 {
-                    self.emit_add_tree(terms, &format!("t{out}"), target, dims)?;
-                } else {
-                    let sname = self.fresh("sigsum");
-                    let srange = Range { min: -(sum_half as f32), max: sum_half as f32 };
-                    self.emit_add_tree(terms, &sname, srange, dims)?;
-                    self.emit_dw_ramp(&format!("t{out}"), &sname, dims, 1.0, 0.5, target)?;
-                }
-                self.record(out, format!("t{out}"), target, ShapeKind::Image(oh, ow, o))
-            }
-            // HARD_SWISH (117): 5-ramp exact-knot PWL on NPU
-            117 => {
-                let Some(&in_range) = self.ranges.get(&first) else {
-                    fail!("it reads a constant or a tensor that is made later");
-                };
-                let dims = self.shapes[&first].image()?;
-                let (oh, ow, o) = self.tensor(out)?.image()?;
-                if (oh, ow, o) != dims {
-                    fail!("HARD_SWISH cannot change image shape");
-                }
-                let target = made(self)?;
-                let from = self.name(first)?.to_string();
-                let tail_max = (f64::from(in_range.max) - 1.0).max(1.0);
-                let pieces: [(f64, f64, f64, f64); 5] = [
-                    (-1.0 / 3.0, -1.0, -1.0 / 3.0, 0.0),
-                    (1.0 / 3.0, 1.0 / 3.0, 0.0, 1.0 / 3.0),
-                    (2.0 / 3.0, 0.0, 0.0, 2.0 / 3.0),
-                    (1.0, -1.0, 0.0, tail_max),
-                    (1.0 / 3.0, -2.0 / 3.0, 0.0, 1.0 / 3.0),
-                ];
-                let mut terms = Vec::with_capacity(5);
-                for &(slope, bias, rmin, rmax) in &pieces {
-                    let r = Range { min: rmin as f32, max: rmax as f32 };
-                    let rname = self.fresh("hsw");
-                    self.emit_dw_ramp(&rname, &from, dims, slope, bias, r)?;
-                    terms.push((rname, r));
-                }
-                self.emit_add_tree(terms, &format!("t{out}"), target, dims)?;
+                writeln!(
+                    self.out.text,
+                    "lut name=t{out} from={from} fn={func} out_range={}",
+                    write_range(target),
+                )
+                .unwrap();
+                self.push_size(dims);
                 self.record(out, format!("t{out}"), target, ShapeKind::Image(oh, ow, o))
             }
             // QUANTIZE (114): 8-bit requantize -> copy with out_range (or alias if identical)

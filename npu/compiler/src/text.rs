@@ -6,7 +6,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use crate::few::{self, Few};
-use crate::graph::{Bias, Graph, Input, Layer, Op, Padding, Range, Weights};
+use crate::graph::{Bias, Graph, Input, Layer, LutFunc, Op, Padding, Range, Weights};
 use crate::lower::Lowered;
 use crate::plan::{Add, LayerPlan, ONE, Schedule};
 use crate::{Error, Result, fail};
@@ -256,10 +256,17 @@ fn plan(text: &str) -> Result<LayerPlan> {
         Some("few") => Schedule::Few,
         Some("few16") => Schedule::Few,
         Some("add") => Schedule::Add,
+        Some("mul") => Schedule::Mul,
         Some("single") => Schedule::Single,
-        _ => fail!("plan={text}: must start with A, B, C, D, few, few16, add or single"),
+        _ => fail!("plan={text}: must start with A, B, C, D, few, few16, add, mul or single"),
     };
     let n: Vec<u32> = w.filter_map(|x| x.parse().ok()).collect();
+    if schedule == Schedule::Mul {
+        if !n.is_empty() {
+            fail!("plan={text}: mul takes no numbers");
+        }
+        return Ok(LayerPlan { schedule, ..ONE });
+    }
     if schedule == Schedule::Add {
         let [a, e, nin, nout, w0, w1] = n[..] else {
             fail!("plan={text}: expected 6 numbers after add");
@@ -326,8 +333,12 @@ fn plan_text(p: &LayerPlan) -> String {
         Schedule::D => "D",
         Schedule::Few => "few",
         Schedule::Add => "add",
+        Schedule::Mul => "mul",
         Schedule::Single => "single",
     };
+    if p.schedule == Schedule::Mul {
+        return s.to_string();
+    }
     let LayerPlan { g, nt, yt, nx, q, r, nin, nw, nout, .. } = p;
     let (wide, round) = (u32::from(p.wide), u32::from(p.round));
     if let Some(Add { a, e, weights: [w0, w1] }) = p.add {
@@ -364,6 +375,39 @@ fn weights(f: &mut Fields, dir: &Path) -> Result<Weights> {
     Ok(Weights { data, range: f.range("weight_range")?, bias })
 }
 
+fn parse_lut_func(f: &mut Fields) -> Result<LutFunc> {
+    match f.take("fn")? {
+        "sigmoid" | "logistic" => Ok(LutFunc::Sigmoid),
+        "tanh" => Ok(LutFunc::Tanh),
+        "gelu" => Ok(LutFunc::Gelu),
+        "silu" | "swish" => Ok(LutFunc::Silu),
+        "hard_swish" | "hswish" => Ok(LutFunc::HardSwish),
+        "exp" => Ok(LutFunc::Exp),
+        "rsqrt" => {
+            let eps = if f.0.contains_key("eps") { f.list::<f32>("eps", 1)?[0] } else { 1e-6 };
+            Ok(LutFunc::Rsqrt { eps })
+        }
+        "recip" => {
+            let scale = if f.0.contains_key("scale") { f.list::<f32>("scale", 1)?[0] } else { 1.0 };
+            Ok(LutFunc::Recip { scale })
+        }
+        "square" => Ok(LutFunc::Square),
+        other => fail!("unknown lut fn={other}"),
+    }
+}
+
+fn opt_relu(f: &mut Fields) -> Result<bool> {
+    if f.0.contains_key("relu") {
+        let v = f.list::<u32>("relu", 1)?[0];
+        if v > 1 {
+            fail!("relu={v}: expected 0 or 1");
+        }
+        Ok(v == 1)
+    } else {
+        Ok(false)
+    }
+}
+
 fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Layer> {
     let op = match kind {
         "conv" => Op::Conv {
@@ -371,12 +415,31 @@ fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Lay
             weights: weights(f, dir)?,
             out: f.range("out_range")?,
         },
+        "conv_lut" => Op::ConvLut {
+            channels: f.list("channels", 1)?[0],
+            weights: weights(f, dir)?,
+            pre: f.range("pre_range")?,
+            func: parse_lut_func(f)?,
+            out: f.range("out_range")?,
+        },
         "depthwise" => Op::Depthwise { weights: weights(f, dir)?, out: f.range("out_range")? },
         "maxpool" => Op::MaxPool,
         "avgpool" => Op::AvgPool,
         "copy" if f.0.contains_key("out_range") => Op::Copy { out: Some(f.range("out_range")?) },
         "copy" => Op::Copy { out: None },
+        "relu" => Op::Relu { out: f.range("out_range")? },
         "add" => Op::Add { out: f.range("out_range")? },
+        "sub" => Op::Sub { out: f.range("out_range")?, relu: opt_relu(f)? },
+        "mul" => Op::Mul { out: f.range("out_range")?, relu: opt_relu(f)? },
+        "lut" => Op::Lut { func: parse_lut_func(f)?, out: f.range("out_range")? },
+        "broadcast" => {
+            let sz = f.list("size", 2)?;
+            Op::Broadcast { oh: sz[0], ow: sz[1] }
+        }
+        "reshape" => {
+            let sz = f.list("size", 2)?;
+            Op::Reshape { oh: sz[0], ow: sz[1] }
+        }
         "concat" => Op::Concat,
         "select" => {
             let text = f.take("channels")?;
@@ -393,7 +456,20 @@ fn layer(kind: &str, from: Vec<usize>, f: &mut Fields, dir: &Path) -> Result<Lay
         }
         _ => fail!("unknown operation {kind}"),
     };
-    if matches!(op, Op::Copy { .. } | Op::Add { .. } | Op::Concat | Op::Select { .. } | Op::Interleave { .. }) {
+    if matches!(
+        op,
+        Op::Copy { .. }
+            | Op::Relu { .. }
+            | Op::Add { .. }
+            | Op::Sub { .. }
+            | Op::Mul { .. }
+            | Op::Lut { .. }
+            | Op::Broadcast { .. }
+            | Op::Reshape { .. }
+            | Op::Concat
+            | Op::Select { .. }
+            | Op::Interleave { .. }
+    ) {
         return Ok(Layer { from, ..Layer::new(op, (1, 1), (1, 1), Padding::Valid) });
     }
     let (k, s) = (f.list("kernel", 2)?, f.list("stride", 2)?);
@@ -478,7 +554,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Parsed> {
                         })
                         .collect::<Result<_>>()?,
                     None if names.is_empty() => fail!("there is no input line"),
-                    None if matches!(kind, "add" | "concat" | "interleave") => fail!("from= is missing"),
+                    None if matches!(kind, "add" | "sub" | "mul" | "concat" | "interleave") => fail!("from= is missing"),
                     None => vec![names.len() - 1],
                 };
                 choices.push(match (f.0.remove("plan"), f.0.remove("form")) {

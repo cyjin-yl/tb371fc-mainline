@@ -373,6 +373,40 @@ On 2026-12-26, Wave 4 removed the three major remaining edge-model blockers: zer
 | **DeepLabv3 MobileNetV2 513x513** (`deeplabv3_mnv2_dm05_pascal_quant.tflite`, all 72/72 ops + CPU `ARG_MAX`) | 6 parts / **11 NPU units** (3-strip 513→129 stem + 2+3-strip 129→513 bilinear) / 98 NPU layers | **0 of 5,526,549** raw bytes (**0 / 2,105,352** `i64` `ARG_MAX` bytes on `dog` & `bird`) | **25.903 ms** | **98.57%** (`dog`) & **99.34%** (`bird`) pixel agreement vs LiteRT |
 | **Keras MobileNetV2 U-Net 256x256** (`keras_post_training_unet_mv2_256_quant.tflite`) | 13 parts / **15 NPU units** (2-strip 256→128 stem + 2-strip 128→256 interleave) / 344 layers | **0 of 196,608** bytes differ (`dog256.bin`) | **38.546 ms** | Bit-exact vs untiled full-width software reference |
 
+On 2026-12-26, Wave 5 added the NPU230 output-LUT subsystem to `npuc`: a clean-room piecewise-cubic output-LUT fitter and evaluator (`src/lut.rs`, up to 64 segments per channel, engine range `2c000000..2cfc0000`; see `docs/npu-isa-sweep.md` §2.2), TFLite `GELU` lowered through the documented EXP-minus-RSQRT decomposition, native elementwise `MUL`/`SUB` and fused ReLU (sweep §2.1, §2.3, §2.4), and a pure-NPU transformer block example (`examples/transformer.rs`) that works around the missing `BATCH_MATMUL` with per-head 1x1 `CONV_2D` + `MUL`. All hardware runs were on `/dev/accel/accel0` (Lenovo TB371FC, level 4, `debug_map_at=0`, SELinux Enforcing, 0 kernel errors): 12 single-input tests via `check` with the hash gate; 7 two-input tests via `run` + `reference` + `cmp -l` (the `check` subcommand panics on multi-input graphs at `src/main.rs:204`, so `run`/`reference` + system `cmp` is the workaround):
+
+| Wave-5 test (single input, `check`) | Hash | Bytes verified vs software | Time for one run |
+|---|---|---|---|
+| `w5_conv_lut_1x1` (Conv + output LUT) | `e87a13e584828f66` | **0 of 2,048** differ, `result: equal` | **0.350 ms** |
+| `w5_conv_lut_3x3` | `23c6275a93899ce6` | **0 of 2,048** differ | **0.224 ms** |
+| `w5_lut_exp` | `8e54c50115bf53ee` | **0 of 2,048** differ | **0.265 ms** |
+| `w5_lut_gelu` (EXP-minus-RSQRT) | `a57c74e4c65d2552` | **0 of 8,192** differ | **0.257 ms** (0.365 ms standalone) |
+| `w5_lut_hswish` | `78094ef4554760d7` | **0 of 2,048** differ | **0.268 ms** |
+| `w5_lut_recip` | `412f040d9589bab4` | **0 of 2,048** differ | **0.289 ms** |
+| `w5_lut_rsqrt` | `cbbd46541268b980` | **0 of 2,048** differ | **0.214 ms** |
+| `w5_lut_sigmoid` | `84edd180d7cd4d2a` | **0 of 2,048** differ | **0.212 ms** |
+| `w5_lut_silu` | `ee96cb50b17490f9` | **0 of 512** differ | **0.280 ms** |
+| `w5_lut_tanh` | `0807b3f169f7d753` | **0 of 2,048** differ | **0.226 ms** |
+| `w5_mul_self` (native `MUL`) | `6da515c085461efa` | **0 of 4,096** differ | **0.264 ms** |
+| `w5_relu_fusion` | `303fd9376e68bd0d` | **0 of 2,048** differ | **0.271 ms** |
+
+The SE-style GELU test (`w5_tflite_se_gelu`, unpinned, hash `922188fa1621b186`) also passed `check`: 24 of 2,048 bytes off by one, within tolerance.
+
+| Wave-5 test (two inputs, `run` vs `reference`) | Hash | Bytes differ (`cmp -l`) | Wall-clock upper bound per run |
+|---|---|---|---|
+| `w5_bcast_reshape` (2D broadcast + reshape) | `61e58bebde8695bd` | **0** | **≈13.5 ms** |
+| `w5_mul_large` (large elementwise `MUL`) | `3a7bea039b9f11db` | **0** | **≈8.5 ms** |
+| `w5_mul_relu` (`MUL` + fused ReLU) | `855e4d2ab3f2f68c` | **0** | **≈5.0 ms** |
+| `w5_mul_se` (Squeeze-and-Excitation `MUL`) | `ae2efcf856ef73e0` | **0** | **≈8.0 ms** |
+| `w5_mul_small` | `65466e0dc98e2690` | **0** | **≈5.0 ms** |
+| `w5_sub` (native `SUB`) | `a2b3cc6559b0970c` | **0** | **≈6.0 ms** |
+| `w5_sub_relu` (`SUB` + fused ReLU) | `4ac68677e986a040` | **0** | **≈8.5 ms** |
+
+The two-input times are wall-clock **upper bounds** (best of three 20-run loops; standalone `run` walls in the same order were ≈51.2 / 7.4 / 8.7 / 11.4 / 12.1 / 6.5 / 10.6 ms). They include host-side process and device-setup overhead and are not in-run NPU latencies.
+
+The pure-NPU transformer block (`examples/transformer.rs`; per-head 1x1 `CONV_2D` projections + native `MUL`/`SUB` + LUT) ran **0 of 2,048** bytes differ against software across its three parts (hashes `a8e8b2ba14f4cbbb`, `284bbb556649af3d`, `75ff899c6d0bc7fa`); part times were 0.827 / 2.032 / 1.771 ms, **4.629 ms** total.
+
+MobileNet v1 0.25 128x128: the compile pin `hash 2378003a666164a9` (29 layers / 115 blocks) reproduced exactly. Hardware verification ran through the forced sample plan `7affb555f9d28d63` (**0 of 1,001** bytes differ, `result: equal`, **1.797 ms**; the 2026-12-24 baseline was 1.699 ms). The auto-planned graph with the same pin stalls firmware with `status 0x2712` / `Remote I/O error (os error 121)`; a Wave-4 A/B comparison, a 4-row isolation matrix, and plan-geometry evidence show this is a pre-existing `plan_graph` auto-planner gap (the auto planner emits depthwise plans that underflow the input stream), not a Wave-5 regression. The planner fix is deferred to its own PR so the pinned hash stays stable; geometry evidence is in `docs/npu-network-format.md` ("Auto-plan underflow").
 ## One interface for Linux and Android
 
 Requirement (owner, 2026-12-23): Linux programs can use the NPU, and somebody who ports Android to this kernel can use the same driver.

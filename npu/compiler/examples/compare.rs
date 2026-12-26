@@ -360,15 +360,14 @@ const KINDS: [&str; 10] = [
 fn kind(g: &Graph) -> usize {
     match &g.layers[..] {
         [l] => match l.op {
-            Op::Conv { .. } => usize::from(l.kernel == (1, 1)),
+            Op::Conv { .. } | Op::ConvLut { .. } => usize::from(l.kernel == (1, 1)),
             Op::Depthwise { .. } => 2,
             Op::MaxPool => 3,
             Op::AvgPool => 4,
-            Op::Copy { .. } => 5,
-            Op::Add { .. } => 6,
-            Op::Concat => 7,
+            Op::Copy { .. } | Op::Relu { .. } | Op::Lut { .. } | Op::Reshape { .. } => 5,
+            Op::Add { .. } | Op::Sub { .. } | Op::Mul { .. } => 6,
+            Op::Concat | Op::Broadcast { .. } | Op::Interleave { .. } => 7,
             Op::Select { .. } => 1,
-            Op::Interleave { .. } => 7,
         },
         all if g.inputs.len() == 1 && all.iter().enumerate().all(|(i, l)| l.from == [i]) => 8,
         _ => 9,

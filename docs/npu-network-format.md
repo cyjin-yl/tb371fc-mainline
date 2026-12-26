@@ -636,6 +636,7 @@ with the ring if `nout*ow*yt` reaches 1024). Additionally, for `D > 1`, `nx > 1`
 `(y2 - 1)*sh + kh` (otherwise depthwise layers such as `64x64x96 -> 32x32x96` 3x3 stride-2, `128x128x32` 3x3
 stride-1, or `257x87x16` 3x3 stride-1 underflow their input stream and stall firmware with status `0x2712`).
 
+**Auto-plan underflow (Wave-5 finding).** The coverage guards above are necessary but not sufficient for `npuc`'s auto planner: on 2026-12-26 the auto-planned MobileNet v1 0.25 graph (auto hash `2378003a666164a9`) stalled firmware with `status 0x2712` / `Remote I/O error (os error 121)` (`the job failed`, `src/drm.rs:308`; dmesg `qcom-npu 9900000.npu: network 0x12XX1 failed: status 0x2712`, handles `0x12501`–`0x12a01`), while the forced sample plan (`7affb555f9d28d63`) ran bit-exact on the same network. A Wave-4 A/B comparison showed the identical stall before Wave 5, and a 4-row isolation matrix plus plan geometry localise it: the auto planner (`plan_graph` fallback in `src/network.rs:542`, `choose()` at `src/network.rs:509`) emits every depthwise layer as a `Single` schedule with `nx=1`, `nw=8`, `wide=false` (`yt` = 7, 6, 11, 8, 16, 8, 8, 8, 8, 8, 8, 4, 4), underflowing the input stream, while the sample plan mixes `yt`/`nx` strips (`yt=1, nx=2` at t33; `yt=2, nx=2` at t39; `yt=8, nx=3` at t45; `nx=16` at t57; `yt=4, nx=8` at t69/t75/t81) and does not. Pre-existing, not a Wave-5 regression; the planner fix is deferred to its own PR so the pinned hashes stay stable. Hardware verification of MobileNet v1 0.25 uses the sample plan.
 **Input depth-group slicing (for `D > 32` / `> 1,024` channels).** For a chunk reading `d <= 32` depth groups
 starting at `in_group` out of an intermediate tensor with `in_groups` total depth groups, setting the input
 transfer block address offset to `in_group * w * 32` bytes, `u[15] = w * in_groups` (and `u[13] = step * w * in_groups`,
@@ -1092,6 +1093,8 @@ real width to compute its padding. This is not necessary.
 Send only checked files to the NPU: a wrong address in a block can write to a wrong place.
 
 ## Not covered
+
+Several of these operations are now lowered natively by later waves of `npuc`; see `docs/npu-isa-sweep.md` §2.1–§2.5 and `npu/compiler/README.md` for current coverage (the list below reflects the original sample-derived page).
 
 * All other operations: resize, multiply, activation functions, concat in another direction.
 * Average pooling with padding and very large windows: 7x15, 15x15 and 31x3. The least common multiple of the counts is above 2^27 there,
