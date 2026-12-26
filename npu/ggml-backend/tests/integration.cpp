@@ -72,7 +72,7 @@ void exercise(ggml_backend_reg_t reg, ggml_backend_t npu, ggml_backend_t cpu, gg
     ggml_backend_t streams[] = {npu, cpu};
     auto *sched = ggml_backend_sched_new(streams, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, true);
     CHECK(ggml_backend_sched_alloc_graph(sched, g));
-    auto *want = m == 1 ? cpu : npu;
+    auto *want = m >= 16 && m <= 224 ? npu : cpu;
     CHECK(ggml_backend_sched_get_tensor_backend(sched, mm) == want);
     CHECK(ggml_backend_sched_get_tensor_backend(sched, out) == want);
     if (block)
@@ -88,7 +88,7 @@ void exercise(ggml_backend_reg_t reg, ggml_backend_t npu, ggml_backend_t cpu, gg
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / repeats;
     CHECK(counter("npuc_compilations") == plans);
     auto bytes = counter("npuc_checked_bytes") - before;
-    CHECK(bytes == ((verify && m != 1) ? size_t(2 * m * n * (block ? 3 : 1)) : 0));
+    CHECK(bytes == ((verify && want == npu) ? size_t(2 * m * n * (block ? 3 : 1)) : 0));
 
     auto *ref = ggml_init({4 << 20, nullptr, false});
     auto *rw = ggml_new_tensor_2d(ref, GGML_TYPE_F32, k, n);
@@ -206,6 +206,8 @@ int main(int argc, char **argv) {
         exercise(reg, npu, cpu, fmt, 32, verify, true);
         exercise(reg, npu, cpu, fmt, 1, verify, true);
     }
+    for (int m : {224, 225, 255, 256})
+        exercise(reg, npu, cpu, GGML_TYPE_Q8_0, m, verify, false);
     pointwise(npu, cpu);
     wide_activations(npu, cpu);
     ggml_backend_free(npu);

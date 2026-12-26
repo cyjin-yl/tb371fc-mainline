@@ -84,7 +84,7 @@ pub unsafe extern "C" fn npuc_compile_count(cache: *const NpucCache) -> u64 {
 }
 
 fn shape(m: u32, n: u32) -> Result<()> {
-    if !(16..=256).contains(&m) || !(32..=1024).contains(&n) || n % 32 != 0 {
+    if !(16..=224).contains(&m) || !(32..=1024).contains(&n) || n % 32 != 0 {
         fail!("unsupported matrix {m} by {n}");
     }
     Ok(())
@@ -375,19 +375,21 @@ impl NpucPlan {
         x: &[f32],
         y: &[f32],
         engine: Engine,
-    ) -> Result<(Vec<u8>, Vec<f32>, Vec<u8>)> {
+    ) -> Result<(Vec<u8>, Vec<f64>, Vec<u8>)> {
         let mut input = Vec::with_capacity(x.len());
         let mut factors = Vec::with_capacity(self.key.m as usize);
         let mut inputs = Vec::with_capacity(2);
         if self.key.op == LINEAR {
             for row in x.chunks_exact(self.key.k as usize) {
                 let s = step(row)?;
-                factors.push(s);
+                factors.push(f64::from(s));
                 input.extend(row.iter().map(|&v| quant(v, s)));
             }
         } else if !y.is_empty() {
-            let a = peak(x)?;
-            let b = peak(y)?;
+            // Peaks are finite f32 values but their sum or product can exceed f32::MAX.
+            // Keep the scale wide through dequantization, including zero output codes.
+            let a = f64::from(peak(x)?);
+            let b = f64::from(peak(y)?);
             let (sx, sy, factor) = if self.key.op == 2 {
                 (a, b, a * b)
             } else {
@@ -396,8 +398,8 @@ impl NpucPlan {
                 (r, r, r)
             };
             factors.push(factor);
-            let dx = (sx / 127.0).max(f32::MIN_POSITIVE);
-            let dy = (sy / 127.0).max(f32::MIN_POSITIVE);
+            let dx = ((sx / 127.0) as f32).max(f32::MIN_POSITIVE);
+            let dy = ((sy / 127.0) as f32).max(f32::MIN_POSITIVE);
             input.extend(x.iter().map(|&v| quant(v, dx)));
             inputs.push(y.iter().map(|&v| quant(v, dy)).collect());
         } else {
@@ -477,7 +479,7 @@ macro_rules! runner {
                 let dst = unsafe { slice::from_raw_parts_mut(out, count) };
                 for (i, (&v, d)) in bytes.iter().zip(dst).enumerate() {
                     let factor = if key.op == LINEAR {
-                        factors[i / key.n as usize] * p.channel_steps[i % key.n as usize]
+                        factors[i / key.n as usize] * f64::from(p.channel_steps[i % key.n as usize])
                     } else {
                         factors[0]
                     };
@@ -486,7 +488,7 @@ macro_rules! runner {
                     } else {
                         (i32::from(v) - q.zero) as f32 * q.scale
                     };
-                    *d = value * factor;
+                    *d = (f64::from(value) * factor) as f32;
                 }
                 if !raw.is_null() {
                     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), raw, count) }
@@ -504,6 +506,36 @@ runner!(npuc_run_graph, Engine::Graph);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finite_binary_results_with_peaks_above_f32_scale() {
+        let mut c = NpucCache::default();
+        for (op, a, b) in [(0, 3e38, -3e38), (1, 3e38, 3e38), (2, 1e20, 1e20)] {
+            let p = pointwise(&mut c, op, 16, 32, 1.0).unwrap();
+            let mut x = [a; 512];
+            let mut y = [b; 512];
+            if op == 2 {
+                x[0] = 0.0;
+                y[1..].fill(0.0);
+            }
+            let mut dst = [f32::NAN; 512];
+            let rc = unsafe {
+                npuc_run_reference(
+                    p,
+                    x.as_ptr(),
+                    512,
+                    y.as_ptr(),
+                    512,
+                    dst.as_mut_ptr(),
+                    512,
+                    ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(dst, [0.0; 512]);
+        }
+    }
+
     #[test]
     fn lru_refresh_and_scale_change() {
         let mut c = NpucCache::default();

@@ -41,7 +41,7 @@ bool supports(ggml_backend_dev_t, const ggml_tensor *t) {
     if (metadata(t->op))
         return true;
     const auto *a = t->src[0], *b = t->src[1];
-    if (!matrix(t) || !matrix(a) || t->type != GGML_TYPE_F32 || t->ne[1] < 16 || t->ne[1] > 256)
+    if (!matrix(t) || !matrix(a) || t->type != GGML_TYPE_F32 || t->ne[1] < 16 || t->ne[1] > 224)
         return false;
     if (t->op == GGML_OP_MUL_MAT) {
         if (t->src[2] || t->src[3])
