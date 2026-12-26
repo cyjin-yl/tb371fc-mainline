@@ -1,0 +1,65 @@
+From df95a5bc594485afc490c25e252d5f090aa6d8da Mon Sep 17 00:00:00 2001
+From: Orca side-project <side-project@localhost>
+Date: Sat, 26 Dec 2026 05:35:30 +0000
+Subject: [PATCH 2/2] vulkan: prefer shared reductions on Turnip Adreno 6xx
+
+Reuse the existing driver and generation check. Turnip implements
+subgroup arithmetic with a loop on A6xx. Masking this feature in the
+driver reduced nano decode time on Adreno 650 from 99 to 54 ms/token.
+---
+ src/ggml-vulkan/ggml-vulkan.cpp | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 27f2b93..af7bd66 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5096,10 +5096,7 @@ static bool ggml_vk_has_rebar(const vk::PhysicalDevice & physical_device) {
+ 
+ static void ggml_vk_device_start_keepalive(vk_device& device);
+ 
+-// Turnip on Adreno 6xx gives wrong results for the integer dot product (q8_1 matmul paths)
+-// https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17155
+-// TODO: remove once that is fixed in Mesa
+-static bool ggml_vk_integer_dot_broken(vk::DriverId driver_id, uint32_t device_id) {
++static bool ggml_vk_is_turnip_a6xx(vk::DriverId driver_id, uint32_t device_id) {
+     return driver_id == vk::DriverId::eMesaTurnip && (device_id >> 24) == 6;
+ }
+ 
+@@ -5361,8 +5358,11 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device->subgroup_arithmetic = false;
+         }
+ #endif
+-        // Workaround for subgroupAdd() returning wrong sums on Adreno after divergent code
+-        if (device->driver_id == vk::DriverId::eQualcommProprietary) {
++        // The proprietary driver can produce wrong sums after divergent code.
++        // Turnip on A6xx lowers subgroupAdd to a serial loop. Prefer the
++        // shared-memory reduction there (99 -> 54 ms/token on Adreno 650).
++        if (device->driver_id == vk::DriverId::eQualcommProprietary ||
++            ggml_vk_is_turnip_a6xx(device->driver_id, device->properties.deviceID)) {
+             device->subgroup_arithmetic = false;
+         }
+         device->subgroup_shuffle = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
+@@ -5401,7 +5401,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
+         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
+         device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
+-        if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID)) {
++        // Incorrect q8_1 integer dot product on Turnip. Remove when fixed:
++        // https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17155
++        if (ggml_vk_is_turnip_a6xx(device->driver_id, device->properties.deviceID)) {
+             device->integer_dot_product = false;
+         }
+ 
+@@ -6406,7 +6408,7 @@ static void ggml_vk_print_gpu_info(size_t idx) {
+                        && (shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated ||
+                            shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated)
+                        && shader_integer_dot_product_features.shaderIntegerDotProduct
+-                       && !ggml_vk_integer_dot_broken(driver_props.driverID, props2.properties.deviceID);
++                       && !ggml_vk_is_turnip_a6xx(driver_props.driverID, props2.properties.deviceID);
+ 
+     coopmat_support = coopmat_support
+ #if defined(VK_KHR_cooperative_matrix)
+-- 
+2.43.0
+
