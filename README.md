@@ -6,7 +6,7 @@ Shared board facts, cross-toolchain setup, real-device flashing rules, Fedora 45
 
 ## Kernel Base
 
-The upstream Linux tag is pinned in [`KERNEL_BASE`](KERNEL_BASE) (currently **`v7.3.10`**, tracking 7.3.y point releases and ready to rebase onto the 2026 LTS once named). Do **not** go below `v7.3.10`: kernels `7.3.4`–`7.3.9` freeze under memory load ([root cause](docs/hang-testing.md#the-cause)). Migration rationale from 6.12 is documented in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
+The upstream Linux tag is pinned in [`KERNEL_BASE`](KERNEL_BASE) (currently **`v7.3.11`**, tracking 7.3.y point releases and ready to rebase onto the 2026 LTS once named). Do **not** go below `v7.3.10`: kernels `7.3.4`–`7.3.9` freeze under memory load ([root cause](docs/hang-testing.md#the-cause)). Migration rationale from 6.12 is documented in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
 
 ## Goals & Engineering Rules
 

@@ -1,5 +1,7 @@
 # Handoff: current state
 
+The build base is [v7.3.11](../KERNEL_BASE). Stable commit `74eb0b0d4` replaces patch 0052 (FastRPC probe ordering). The image versions below describe the tablet.
+
 State of 2026-12-25, 13:00 (UTC+8). Read this first when you take over. How each point was reached is in the log, [hang-history.md](hang-history.md); how to debug is in [debugging.md](debugging.md).
 
 ## Who can take what
@@ -52,7 +54,7 @@ Each issue has the goal, what to read, a checklist and the rules. Tick a point t
 4. **Boot once with the keyboard off**, to see that the tablet-mode switch is right from the start.
 5. **Not tested for lack of hardware:** USB host (no OTG adapter), DisplayPort output (no display). USB 3 links at high speed only.
 6. **Performance variants** that have not been compared yet: [performance.md](performance.md).
-7. **Send upstream:** 0051, 0052, 0053, 0056 to 0059, and the `hexagonrpcd` patches.
+7. **Send upstream:** 0051, 0053, 0056 to 0059, and the `hexagonrpcd` patches.
 
 ## Microphone
 

@@ -9,13 +9,14 @@ with no mask: "reserved memory is beyond device's set DMA address range".
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
 ---
- drivers/misc/fastrpc.c |   12 +++++++-----
+ drivers/misc/fastrpc.c | 12 +++++++-----
  1 file changed, 7 insertions(+), 5 deletions(-)
 
 diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index d00ee81..e9a09ce 100644
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
-@@ -2737,9 +2737,6 @@
+@@ -2889,9 +2889,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
  		return -EINVAL;
  	}
  
@@ -25,7 +26,7 @@ diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
  	vmcount = of_property_read_variable_u32_array(rdev->of_node,
  				"qcom,vmids", &vmids[0], 0, FASTRPC_MAX_VMIDS);
  	if (vmcount < 0)
-@@ -2751,6 +2748,13 @@
+@@ -2903,6 +2900,13 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
  	if (!data)
  		return -ENOMEM;
  
@@ -39,12 +40,12 @@ diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
  	init_rwsem(&data->dma_rwsem);
  	mutex_init(&data->live_lock);
  	INIT_LIST_HEAD(&data->live_bufs);
-@@ -2778,8 +2782,6 @@
+@@ -2929,8 +2933,6 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
  	kref_init(&data->refcount);
  	atomic_set(&data->ctx_seq, 0);
  
 -	rdev->dma_mask = &data->dma_mask;
 -	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
  	INIT_LIST_HEAD(&data->users);
- 	INIT_LIST_HEAD(&data->invoke_interrupted_mmaps);
  	spin_lock_init(&data->lock);
+ 	idr_init(&data->ctx_idr);

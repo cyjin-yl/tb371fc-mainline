@@ -50,4 +50,4 @@ Facts measured on the tablet go into the `qemu-tb371fc` model, so that kernel bu
 
 ## UniXNU
 
-XNU on the tablet starts through kexec from this kernel, so it depends on a stable 7.3.10. The first goal on hardware is one line of XNU output on the screen. In QEMU the loader is past the Image4 stop and waits for a root device (UniXNU-tb371fc PR 169, merged 2026-12-22). For the first try on the tablet, use the smaller image from before that change: it already writes to the panel in QEMU, and it is private.
+XNU on the tablet starts through kexec from this kernel, so it depends on a stable build of [the current kernel](../KERNEL_BASE). The first goal on hardware is one line of XNU output on the screen. In QEMU the loader is past the Image4 stop and waits for a root device (UniXNU-tb371fc PR 169, merged 2026-12-22). For the first try on the tablet, use the smaller image from before that change: it already writes to the panel in QEMU, and it is private.
