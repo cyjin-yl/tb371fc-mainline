@@ -1,0 +1,137 @@
+From cc2b9822d92270587ee8613f026d97fa834b42cc Mon Sep 17 00:00:00 2001
+From: Orca side-project <side-project@localhost>
+Date: Sat, 26 Dec 2026 05:35:29 +0000
+Subject: [PATCH 1/2] vulkan: respect storageBuffer8BitAccess for quantized
+ dispatch
+
+Read Q4_0, Q8_0 and Q4_K rows through their aligned 16-bit views.
+Decline other byte-based operations before lazy pipeline compilation
+on devices without byte storage. Disable internal byte paths too.
+---
+ src/ggml-vulkan/ggml-vulkan-types.h           |  1 +
+ src/ggml-vulkan/ggml-vulkan.cpp               | 25 +++++++++++
+ .../vulkan-shaders/get_rows_quant.comp        | 43 +++++++++++++++++--
+ 3 files changed, 66 insertions(+), 3 deletions(-)
+
+diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
+index e85b470..c76ee58 100644
+--- a/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -789,6 +789,7 @@ struct vk_device_struct {
+     bool float_controls_rte_fp16;
+     bool float_controls_denorm_preserve_fp16;
+     bool subgroup_basic;
++    bool storage_buffer_8bit_access;
+     bool subgroup_arithmetic;
+     bool subgroup_shuffle;
+     bool subgroup_ballot;
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 85e89a4..27f2b93 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5647,6 +5647,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->pipeline_executable_properties_support = pipeline_executable_properties_support;
+ 
+         device->fp16 = device->fp16 && vk12_features.shaderFloat16;
++        device->storage_buffer_8bit_access = vk12_features.storageBuffer8BitAccess;
++        // The cooperative matrix 2 attention kernels use byte-addressed buffers.
++        coopmat2_support = coopmat2_support && device->storage_buffer_8bit_access;
++        device->integer_dot_product = device->integer_dot_product && device->storage_buffer_8bit_access;
+ 
+ #if defined(VK_KHR_shader_bfloat16)
+         device->bf16 = bfloat16_support && bfloat16_features.shaderBFloat16Type;
+@@ -18396,6 +18400,27 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+     };
+     // non-compute ops are never executed here; their size is bounded by the buffer allocation limit
+     const bool non_compute = ggml_op_is_empty(op->op);
++    if (!device->storage_buffer_8bit_access && !non_compute) {
++        // Quantized kernels (including dequantization and matrix-vector
++        // products) can read byte fields even when shaderInt8 is available.
++        // Only the explicitly packed row readers are safe here.
++        auto needs_bytes = [](ggml_type type) {
++            return ggml_is_quantized(type) || ggml_type_size(type) == 1;
++        };
++        if (needs_bytes(op->type)) {
++            return false;
++        }
++        for (int i = 0; i < GGML_MAX_SRC; ++i) {
++            if (!op->src[i] || !needs_bytes(op->src[i]->type)) {
++                continue;
++            }
++            const ggml_type type = op->src[i]->type;
++            if (op->op != GGML_OP_GET_ROWS || i != 0 ||
++                (type != GGML_TYPE_Q4_0 && type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q4_K)) {
++                return false;
++            }
++        }
++    }
+     for (int i = 0; i < GGML_MAX_SRC; i++) {
+         if (op->src[i] && !non_compute && !tensor_size_supported(ggml_nbytes(op->src[i]))) {
+             const bool fp8_m_split = i == 0 && op->op == GGML_OP_MUL_MAT && (device->coopmat_fp8_support || device->coopmat2_fp8_support) &&
+diff --git a/src/ggml-vulkan/vulkan-shaders/get_rows_quant.comp b/src/ggml-vulkan/vulkan-shaders/get_rows_quant.comp
+index 19af30a..366acc8 100644
+--- a/src/ggml-vulkan/vulkan-shaders/get_rows_quant.comp
++++ b/src/ggml-vulkan/vulkan-shaders/get_rows_quant.comp
+@@ -3,9 +3,48 @@
+ #extension GL_EXT_control_flow_attributes : enable
+ 
+ #include "types.glsl"
++// These formats have 16-bit-aligned blocks (18, 34 and 144 bytes). Use only
++// the packed view, including for the scale, so the shader needs no 8-bit SSBO.
++#if defined(DATA_A_Q4_0) || defined(DATA_A_Q8_0) || defined(DATA_A_Q4_K)
++#undef A_TYPE
++#define A_TYPE A_TYPE_PACKED16
++#include "generic_binary_head.glsl"
++
++#if defined(DATA_A_Q4_K)
++uint scale_byte(uint ib, uint i) {
++    return (uint(data_a[ib].scales[i / 2]) >> (8 * (i % 2))) & 255;
++}
++#endif
++
++vec2 read_pair(uint ib, uint iqs) {
++#if defined(DATA_A_Q4_0)
++    const uint q = uint(data_a[ib].qs[iqs / 2]) >> (8 * (iqs % 2));
++    return (vec2(q & 15, (q >> 4) & 15) - 8.0) * float(data_a[ib].d);
++#elif defined(DATA_A_Q8_0)
++    const int q = int(data_a[ib].qs[iqs / 2]);
++    return vec2(bitfieldExtract(q, 0, 8), bitfieldExtract(q, 8, 8)) * float(data_a[ib].d);
++#else
++    const uint group = iqs / 32;
++    const uint a = scale_byte(ib, group % 4);
++    const uint b = scale_byte(ib, group % 4 + 4);
++    const uint c = scale_byte(ib, group % 4 + 8);
++    const uint sc = group < 4 ? a & 63 : (c & 15) | ((a >> 6) << 4);
++    const uint mn = group < 4 ? b & 63 : (c >> 4) | ((b >> 6) << 4);
++    const uint q = uint(data_a[ib].qs[(group / 2) * 16 + (iqs % 32) / 2]) >> (4 * (group % 2));
++    const vec2 dm = vec2(data_a[ib].dm);
++    return vec2(q & 15, (q >> 8) & 15) * (dm.x * sc) - dm.y * mn;
++#endif
++}
++#else
+ #include "generic_binary_head.glsl"
+ #include "dequant_funcs.glsl"
+ 
++vec2 read_pair(uint ib, uint iqs) {
++    const vec2 dm = get_dm(ib, 0);
++    return dequantize(ib, iqs, 0) * dm.x + dm.y;
++}
++#endif
++
+ layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+ 
+ void main() {
+@@ -37,9 +76,7 @@ void main() {
+             const uint iybs = i00 - i00%QUANT_K; // dst block start index
+             const uint y_offset = QUANT_R == 1 ? 1 : QUANT_K/2;
+ 
+-            vec2 v = dequantize(ib, iqs, 0);
+-            const vec2 dm = get_dm(ib, 0);
+-            v = v * dm.x + dm.y;
++            const vec2 v = read_pair(ib, iqs);
+ 
+             data_d[d_offset + iybs + iqs           ] = D_TYPE(v.x);
+             data_d[d_offset + iybs + iqs + y_offset] = D_TYPE(v.y);
+-- 
+2.43.0
+

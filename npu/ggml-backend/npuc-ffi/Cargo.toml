@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 cyjin-yl
+# SPDX-License-Identifier: AGPL-3.0-only
+[package]
+name = "npuc-ffi"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+npuc = { path = "../../compiler" }
+
+[profile.release]
+overflow-checks = true
+
+[workspace]

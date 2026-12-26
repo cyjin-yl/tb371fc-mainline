@@ -69,3 +69,13 @@ SPDX-License-Identifier = "LGPL-2.1-or-later"
 path = "tools/asr/mesa/**"
 SPDX-FileCopyrightText = "2026 cyjin-yl, and the Mesa contributors"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "upstream-patches/ggml/*.patch"
+SPDX-FileCopyrightText = "2026 cyjin-yl, and the ggml contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "npu/ggml-backend/npuc-ffi/Cargo.lock"
+SPDX-FileCopyrightText = "2026 cyjin-yl"
+SPDX-License-Identifier = "AGPL-3.0-only"
