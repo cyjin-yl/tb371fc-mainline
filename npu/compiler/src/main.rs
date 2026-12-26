@@ -344,6 +344,17 @@ fn check_parts(
     Ok(())
 }
 
+fn trace_values(output: &[u8], width: u32, count: usize) -> Result<Vec<u16>> {
+    if output.len() != count * width as usize {
+        fail!("trace output has {} bytes, expected {count} values of width {width}", output.len());
+    }
+    Ok(if width == 2 {
+        output.chunks_exact(2).map(|v| u16::from_le_bytes([v[0], v[1]])).collect()
+    } else {
+        output.iter().map(|&x| x.into()).collect()
+    })
+}
+
 /// Compare the tensors that a run leaves behind with the software.
 fn trace(l: &Lowered, c: &Compiled, hash: &str, input: Vec<Vec<u8>>) -> Result<()> {
     let (want, bytes) = run_tensors(l, &c.plans, &input, Rounding::default())?;
@@ -383,7 +394,9 @@ fn trace(l: &Lowered, c: &Compiled, hash: &str, input: Vec<Vec<u8>>) -> Result<(
         }
         show(i, got);
     }
-    show(l.steps.len() - 1, output.iter().map(|&x| x.into()).collect());
+    let last = l.steps.len() - 1;
+    let to = l.steps[last].to;
+    show(last, trace_values(&output, bytes[to], want[to].len())?);
     Ok(())
 }
 
@@ -639,6 +652,26 @@ mod tests {
         let p = npuc::plan::choose(&s, true).unwrap();
         let z = npuc::plan::geometry(&s, &p).unwrap();
         assert!(z.my * z.rows >= (z.written - 1) * s.sh + s.kh);
+    }
+
+    #[test]
+    fn wide_relu_preserves_nonnegative_codes_and_clips_negative_values() {
+        for (range, expected) in [("0,1", [0, 1, 32768, 65535]), ("-1,3", [16384, 16384, 32768, 65535])] {
+            let text = format!("a16w8\ninput size=1,1,4 range={range}\nrelu out_range={range}");
+            let g = parse(&text, Path::new(".")).unwrap();
+            let (l, plans) = g.steps().unwrap();
+            let input = [0u16, 1, 32768, 65535].into_iter().flat_map(u16::to_le_bytes).collect();
+            let got = run_plans(&l, &plans, &[input], Rounding::default()).unwrap();
+            assert_eq!(trace_values(&got, 2, 4).unwrap(), expected);
+            assert!(trace_values(&got[..7], 2, 4).is_err());
+        }
+    }
+
+    #[test]
+    fn wide_lut_rejects_a_clamped_fit_at_a_steep_transition() {
+        let text = "a16w8\ninput size=1,1,5 range=-1000,1000\nlut fn=tanh out_range=-1,1";
+        let g = parse(text, Path::new(".")).unwrap();
+        assert!(g.compile().unwrap_err().to_string().contains("LUT error exceeds"));
     }
 
     #[test]

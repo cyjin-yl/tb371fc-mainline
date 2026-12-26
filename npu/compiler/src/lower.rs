@@ -925,6 +925,13 @@ pub(crate) fn lower_precision(graph: &Graph, a16: bool) -> Result<Lowered<'_>> {
     if a16 {
         for step in &mut w.out.steps {
             step.shape.bytes = 2;
+            // ReLU is an identity on nonnegative input. Leave the full signed
+            // intermediate range available for a lossless recentered copy.
+            if step.relu && step.shape.kind == Kind::Max
+                && w.out.tensors[step.from[0]].range.quant16()?.zero == 0
+            {
+                step.relu = false;
+            }
         }
     }
     Ok(w.out)

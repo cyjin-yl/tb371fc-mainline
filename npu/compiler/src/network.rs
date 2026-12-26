@@ -204,8 +204,7 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
             let Some((func, None)) = &step.lut else { fail!("lut step missing function") };
             if width == 2 {
                 let e1 = if input.zero == 32767 || input.zero == 32768 { 1 } else { 2 };
-                let dx = 1024.0 * f64::from(1 << (e1 - 1)) * si;
-                f.lut = Some(Box::new(lut::fit_16bit(func, dx, to)?));
+                f.lut = Some(Box::new(lut::fit_16bit(func, input, e1, to)?));
                 f.out = Output { zi: input.zero, zw: 0, zo: 32768, e1, e2: 0, m: 1 };
                 return Ok(f);
             }
@@ -213,7 +212,12 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
             f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, Some(input.zero))?));
             f.out = Output { zi: input.zero, zw: 0, zo: 128, e1: 0, e2: 8, m: 1 };
         }
-        _ if bytes != width || from != to => f.out = Output::new(si, input.zero, 0, to, out)?,
+        Kind::Max if width == 2 && from == to && !step.relu => {
+            // The first shift saturates to signed 16 bits, even for Copy.
+            f.out.zi = 32768;
+            f.out.zo = 32768;
+        }
+        _ if bytes != width || from != to || (width == 2 && step.relu) => f.out = Output::new(si, input.zero, 0, to, out)?,
         _ => {}
     }
     Ok(f)

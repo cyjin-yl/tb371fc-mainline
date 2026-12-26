@@ -256,11 +256,14 @@ fn fit_segment(samples: &[(f64, f64)]) -> LutSegment {
     LutSegment { c0, c1, c2: 0, c3: 0 }
 }
 
-pub(crate) fn fit_16bit(func: &LutFunc, dx: f64, out: Range) -> Result<[LutSegment; 64]> {
+pub(crate) fn fit_16bit(
+    func: &LutFunc, input: crate::quant::Quant, e1: u32, out: Range,
+) -> Result<[LutSegment; 64]> {
     if let LutFunc::Custom(segs) = func {
         validate(segs)?;
         return Ok(**segs);
     }
+    let dx = 1024.0 * f64::from(1 << (e1 - 1)) * f64::from(input.scale);
     let q = out.quant16()?;
     let mut table = [LutSegment { c0: 0, c1: 0, c2: 0, c3: 0 }; 64];
     for (k, slot) in table.iter_mut().enumerate() {
@@ -276,6 +279,18 @@ pub(crate) fn fit_16bit(func: &LutFunc, dx: f64, out: Range) -> Result<[LutSegme
         *slot = fit_segment(&samples);
     }
     validate(&table)?;
+    // Include the rounding of the input shift, saturation and coefficient
+    // truncation. Bound the total error to 1/1024 of the output range.
+    for code in 0..=65535 {
+        let offset = code - input.zero;
+        let x = f64::from(offset) * f64::from(input.scale);
+        let ideal = (eval_func(func, x) / f64::from(q.scale) + f64::from(q.zero)).round().clamp(0.0, 65535.0);
+        let u = ((i64::from(offset) + (1 << (e1 - 1))) >> e1) * 2;
+        let got = eval_fixed_16(&table, u);
+        if !ideal.is_finite() || got.abs_diff(ideal as u16) > 64 {
+            fail!("A16W8 LUT error exceeds 64 codes at input {code}: got {got}, expected {ideal}");
+        }
+    }
     Ok(table)
 }
 
