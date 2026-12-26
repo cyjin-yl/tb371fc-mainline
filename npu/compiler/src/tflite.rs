@@ -2616,7 +2616,8 @@ impl<'a> Writer<'a> {
                     14 => "sigmoid",
                     28 => "tanh",
                     47 => "exp",
-                    76 => "rsqrt",
+                    // TFLite RSQRT has no additive epsilon, unlike the text format's default.
+                    76 => "rsqrt eps=0",
                     117 => "hard_swish",
                     135 => "gelu",
                     _ => unreachable!(),

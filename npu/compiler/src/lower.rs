@@ -456,7 +456,46 @@ impl<'a> Lower<'a> {
     }
 
     fn copy(&mut self, from: usize, to: usize, group: u32, scatter: Option<Scatter>) -> Result<()> {
-        self.step(Cow::Owned(copy()), vec![from], to, group, scatter)
+        let d = self.out.tensors[from].size.2;
+        if up(d, 32) <= COPY_GROUPS {
+            return self.step(Cow::Owned(copy()), vec![from], to, group, scatter);
+        }
+        // Only intermediate buffers can be addressed at a group offset. At a network
+        // boundary the identity gather can also perform the copy's range conversion.
+        if matches!(self.out.tensors[from].place, Place::Input(_))
+            || self.out.tensors[to].place == Place::Output
+        {
+            let g = gather(&(0..d).collect::<Vec<_>>(), d, self.out.tensors[to].range);
+            return self.step(Cow::Owned(g), vec![from], to, group, scatter);
+        }
+        self.channel_chunks(&copy(), from, to, group, scatter, COPY_GROUPS)
+    }
+
+    fn channel_chunks(
+        &mut self,
+        layer: &Layer,
+        from: usize,
+        to: usize,
+        group: u32,
+        scatter: Option<Scatter>,
+        limit: u32,
+    ) -> Result<()> {
+        let d = self.out.tensors[from].size.2;
+        let step_c = limit * 32;
+        for c0 in (0..d).step_by(step_c as usize) {
+            let c1 = (c0 + step_c).min(d);
+            let chunk = slice_layer_channels(layer, c0 as usize, c1 as usize, d as usize);
+            self.step_slice(
+                Cow::Owned(chunk),
+                vec![from],
+                to,
+                c0 / 32,
+                Some(c1 - c0),
+                group + c0 / 32,
+                scatter,
+            )?;
+        }
+        Ok(())
     }
 
     /// Broadcast a 1-wide or 1-high tensor to `target` along one axis using verified `Copy` + `Scatter`.
@@ -506,6 +545,8 @@ impl<'a> Lower<'a> {
     }
 }
 
+const COPY_GROUPS: u32 = 64;
+
 /// Maximum hardware depth groups per step for channel-preserving ops that must be chunked.
 fn max_depth_groups(l: &Layer, in_size: (u32, u32, u32)) -> Result<Option<u32>> {
     Ok(match &l.op {
@@ -515,7 +556,7 @@ fn max_depth_groups(l: &Layer, in_size: (u32, u32, u32)) -> Result<Option<u32>> 
             let sh = l.shape(in_size)?;
             Some(if sh.kind == Kind::Average { 64 } else { 32 })
         }
-        Op::Copy { .. } | Op::Relu { .. } => Some(64),
+        Op::Copy { .. } | Op::Relu { .. } => Some(COPY_GROUPS),
         _ => None,
     })
 }
@@ -818,8 +859,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                         let m = r.min.abs().max(r.max.abs());
                         let sym = Range { min: -m, max: m };
                         let to = w.tensor(Input { size: w.out.tensors[from[idx]].size, range: sym }, false);
-                        let cp = Layer::new(Op::Copy { out: Some(sym) }, (1, 1), (1, 1), Padding::Valid);
-                        w.step(Cow::Owned(cp), vec![from[idx]], to, 0, None)?;
+                        w.copy(from[idx], to, 0, None)?;
                         from[idx] = to;
                     }
                 }
@@ -838,17 +878,11 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 }
             }
             let in_size = w.out.tensors[from[0]].size;
-            let d = in_size.2;
-            let chunks = max_depth_groups(l, in_size)?.filter(|&limit| up(d, 32) > limit);
+            let chunks = max_depth_groups(l, in_size)?.filter(|&limit| up(in_size.2, 32) > limit);
             // Group slicing needs an intermediate tensor on both sides of the producer.
             if chunks.is_some() && matches!(w.out.tensors[from[0]].place, Place::Input(_)) {
                 let mid = w.tensor(sizes[l.from[0]], false);
-                if up(d, 32) <= 64 {
-                    w.copy(from[0], mid, 0, None)?;
-                } else {
-                    let g = gather(&(0..d).collect::<Vec<_>>(), d, sizes[l.from[0]].range);
-                    w.step(Cow::Owned(g), vec![from[0]], mid, 0, None)?;
-                }
+                w.copy(from[0], mid, 0, None)?;
                 from[0] = mid;
             }
             let target_idx = first + fused_relu_of[i].unwrap_or(i);
@@ -865,20 +899,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
             };
             let start = w.out.steps.len();
             if let Some(limit) = chunks {
-                let step_c = limit * 32;
-                for c0 in (0..d).step_by(step_c as usize) {
-                    let c1 = (c0 + step_c).min(d);
-                    let chunk = slice_layer_channels(l, c0 as usize, c1 as usize, d as usize);
-                    w.step_slice(
-                        Cow::Owned(chunk),
-                        vec![from[0]],
-                        to,
-                        c0 / 32,
-                        Some(c1 - c0),
-                        group + c0 / 32,
-                        scatter,
-                    )?;
-                }
+                w.channel_chunks(l, from[0], to, group, scatter, limit)?;
             } else {
                 w.step(Cow::Borrowed(l), from, to, group, scatter)?;
             }
@@ -889,12 +910,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
             }
             if chunks.is_some() && last {
                 let out = w.tensor(sizes[target_idx], true);
-                if up(d, 32) <= 64 {
-                    w.copy(to, out, 0, None)?;
-                } else {
-                    let g = gather(&(0..d).collect::<Vec<_>>(), d, sizes[target_idx].range);
-                    w.step(Cow::Owned(g), vec![to], out, 0, None)?;
-                }
+                w.copy(to, out, 0, None)?;
                 return Ok(out);
             }
             Ok(to)

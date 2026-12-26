@@ -2625,6 +2625,36 @@ fn wave4_p2_reference_layers_dir_on_striped_graph_errors() {
 }
 
 #[test]
+fn wave5_recenter_wide_unsigned_mul() {
+    let range = Range { min: 0.0, max: 1.0 };
+    for d in [2048, 2080] {
+        let size = (1, 32, d);
+        let g = Graph {
+            inputs: vec![Input { size, range }; 2],
+            layers: vec![Layer {
+                op: Op::Mul { out: range, relu: false },
+                from: vec![0, 1],
+                kernel: (1, 1),
+                stride: (1, 1),
+                padding: Padding::Valid,
+            }],
+        };
+        let c = compile(&g).unwrap();
+        check(&c).unwrap();
+        let n = (32 * d) as usize;
+        let a: Vec<_> = (0..n).map(|i| (i % 256) as u8).collect();
+        let b: Vec<_> = (0..n).map(|i| if i % 3 == 0 { 0 } else { 255 }).collect();
+        let inputs = [a, b];
+        let got = run_plans(&lower(&g).unwrap(), &c.plans, &inputs, Rounding::default()).unwrap();
+        assert_eq!(got.len(), n);
+        for (i, y) in got.into_iter().enumerate() {
+            let expected = if inputs[1][i] == 0 { 0 } else { inputs[0][i] };
+            assert!(y.abs_diff(expected) <= 1, "channel {}: {y} vs {expected}", i % d as usize);
+        }
+    }
+}
+
+#[test]
 fn wave5_relu_on_every_channel_chunk() {
     let signed = Range { min: -1.0, max: 1.0 };
     let narrower = Range { min: -0.25, max: 0.75 };
@@ -2880,8 +2910,9 @@ fn wave5_tflite_gelu_exp_rsqrt_native_mul_sub() {
     let cases: &[(i32, &str, f32, i64, f32, i64, fn(f64) -> f64)] = &[
         (135, "gelu", 12.0 / 255.0, 128, 7.0 / 255.0, 36, |x| 0.5 * x * (1.0 + npuc::lut::erf(x * std::f64::consts::FRAC_1_SQRT_2))),
         (47, "exp", 10.0 / 255.0, 255, 1.0 / 255.0, 0, |x| x.exp()),
-        (76, "rsqrt", 16.0 / 255.0, 0, 8.0 / 255.0, 0, |x| 1.0 / (x.max(0.0) + 1e-6).sqrt()),
-        (76, "rsqrt", 16.0 / 255.0, 0, 1.0 / 255.0, 0, |x| 1.0 / (x.max(0.0) + 1e-6).sqrt()),
+        (76, "rsqrt", 16.0 / 255.0, 0, 8.0 / 255.0, 0, |x| 1.0 / x.sqrt()),
+        (76, "rsqrt", 16.0 / 255.0, 0, 1.0 / 255.0, 0, |x| 1.0 / x.sqrt()),
+        (76, "rsqrt", 1e-8, 0, 2048.0 / 255.0, 0, |x| 1.0 / x.sqrt()),
     ];
     let inp: Vec<u8> = (0..1024).map(|i| (i & 255) as u8).collect();
     for &(code, name, si, zi, so, zo, f) in cases {
