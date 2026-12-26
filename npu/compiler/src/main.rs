@@ -441,6 +441,9 @@ fn main_() -> Result<()> {
             let mut last_out = 0;
             for p in parsed.parts()? {
                 if let Some(strips) = &p.strips {
+                    if !layers.is_empty() {
+                        fail!("reference: LAYERS-DIR is not supported on strip-tiled graphs");
+                    }
                     let (oh, ow, od) = p.out_size;
                     let mut out = vec![0u8; oh as usize * ow as usize * od as usize];
                     for st in strips {

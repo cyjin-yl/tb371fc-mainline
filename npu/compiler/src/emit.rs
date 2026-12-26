@@ -2,7 +2,8 @@
 //! Code, transfer blocks and commands of one layer.
 
 use crate::few;
-use crate::graph::{Kind, Shape, Weights};
+use crate::graph::{Kind, LutSegment, Shape, Weights};
+use crate::lut;
 use crate::lower::Scatter;
 use crate::plan::{Geometry, LayerPlan, Schedule, add_slots};
 use crate::quant::{Output, Quant};
@@ -18,6 +19,8 @@ pub struct Factors {
     pub second: Option<Output>,
     /// Average pooling with padding: one weight for each output place.
     pub means: Vec<u8>,
+    /// Optional 64-segment cubic LUT table (standalone `Kind::Lut` or fused `ConvLut`).
+    pub lut: Option<Box<[LutSegment; 64]>>,
 }
 
 /// Everything the emitter needs to know about a layer.
@@ -34,6 +37,8 @@ pub struct Job<'a> {
     pub groups: u32,
     /// Optional spatial scatter placement into the output tensor.
     pub scatter: Option<Scatter>,
+    /// Hardware ReLU clamp (`bit 31` of final SHIFT instruction).
+    pub relu: bool,
 }
 
 /// One layer of the file. The form for few channels has two for one operation.
@@ -53,6 +58,8 @@ pub struct Piece {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Input,
+    /// Second direct DRAM input (DMA ch 2) for native elementwise `Mul`.
+    Input2,
     Weights,
     Bias,
     Output,
@@ -141,7 +148,21 @@ impl Code {
     }
 
     pub fn shift(&mut self, x: u32, e2: u32, place: u32) {
-        self.op(0x5100_0000, 0x7_0000 | x << 10 | e2 << 5, 0, place);
+        self.shift_relu(x, e2, place, false);
+    }
+
+    pub fn shift_relu(&mut self, x: u32, e2: u32, place: u32, relu: bool) {
+        let head = if relu { 0xd100_0000 } else { 0x5100_0000 };
+        self.op(head, 0x7_0000 | x << 10 | e2 << 5, 0, place);
+    }
+
+    pub fn lut_segments(&mut self, table: &[LutSegment; 64]) -> Result<()> {
+        lut::validate(table)?;
+        for (k, &seg) in table.iter().enumerate() {
+            let (w0, w1) = lut::pack_segment(seg);
+            self.op(w0, w1, 0, 0x2c00_0000 | ((k as u32) << 18));
+        }
+        Ok(())
     }
 
     pub fn quant(&mut self, o: &Output, k: u32) {
@@ -185,7 +206,8 @@ pub fn pieces(j: &Job) -> Result<Vec<Piece>> {
         Kind::Depthwise => (depthwise(j), DEPTHWISE),
         Kind::Max | Kind::Average => (pool(j), if j.shape.kind == Kind::Max { POOL } else { AVERAGE }),
         Kind::AveragePadded => (average_padded(j), AVERAGE_PADDED),
-        Kind::Add => return Ok(vec![add(j)?]),
+        Kind::Add | Kind::Sub => return Ok(vec![add(j)?]),
+        Kind::Mul | Kind::Lut => return Ok(vec![mul_or_lut(j)?]),
     };
     let written = match j.scatter {
         Some(sc) => {
@@ -389,20 +411,39 @@ fn conv(j: &Job) -> Result<Vec<u32>> {
     }
     c.op(0x8000_0029, 0x7fff_ff82, mm | 0x6_18fd, 0x2700_0028);
     c.op(0x8000_0069, 0x7fff_ff82, mm | 0x4_58fd, 0x2704_0018);
-    if single {
-        c.op(0x5505_0021, 0xaafa_ffc0, 0x10_90bf, 0x2800_0000);
-        c.shift(j.f.out.e1, j.f.out.e2, 0x2820_0000);
-        c.op(0x0154_1400, 0xfeab_ebff, 0x4012, 0x2900_0000);
-        c.op(0x5505_0069, 0xaafa_ffc0, 0xbf, 0x2a00_0000);
+    if let Some(table) = j.f.lut.as_deref() {
+        if single {
+            c.op(0x5505_0021, 0xaafa_ffc0, 0x15_50bf, 0x2800_0000);
+            c.op(0x5780_0000, 0x7_0000 | j.f.out.e1 << 10 | 8 << 5, 0, 0x2820_0000);
+            c.op(0x0154_1400, 0xfeab_ebff, 0x4012, 0x2900_0000);
+            c.op(0x5505_0069, 0xaafa_ffc0, 0xbf, 0x2a00_0000);
+        } else {
+            c.op(0x5505_0061, 0xaafa_ffc0, 0x10_11bf, 0x2800_0000);
+            c.op(0x0800_0000, 0x0001_0000, 0, 0x2820_0000);
+            c.op(0x5505_0029, 0xaafa_ffc0, 0x15_50bf, 0x2804_0000);
+            c.op(0x5780_0000, 0x7_0000 | j.f.out.e1 << 10 | 8 << 5, 0, 0x2824_0000);
+            c.op(0x0154_1401, 0xfeab_ebff, if few { 0x4012 } else { 0x12 }, 0x2900_0000);
+            c.op(0x0154_1400, 0xfeab_ebff, 0x5036, 0x2904_0000);
+        }
+        c.lut_segments(table)?;
+        let q_lut = Output { zo: 128, m: 1, ..j.f.out };
+        c.quant(&q_lut, if schedule == Schedule::B { 0x1311 } else { 0x111 });
     } else {
-        c.op(0x5505_0061, 0xaafa_ffc0, 0x10_11bf, 0x2800_0000);
-        c.op(0x0800_0000, 0x0001_0000, 0, 0x2820_0000);
-        c.op(0x5505_0029, 0xaafa_ffc0, 0x14_90bf, 0x2804_0000);
-        c.shift(j.f.out.e1, j.f.out.e2, 0x2824_0000);
-        c.op(0x0154_1401, 0xfeab_ebff, if few { 0x4012 } else { 0x12 }, 0x2900_0000);
-        c.op(0x0154_1400, 0xfeab_ebff, 0x5036, 0x2904_0000);
+        if single {
+            c.op(0x5505_0021, 0xaafa_ffc0, 0x10_90bf, 0x2800_0000);
+            c.shift_relu(j.f.out.e1, j.f.out.e2, 0x2820_0000, j.relu);
+            c.op(0x0154_1400, 0xfeab_ebff, 0x4012, 0x2900_0000);
+            c.op(0x5505_0069, 0xaafa_ffc0, 0xbf, 0x2a00_0000);
+        } else {
+            c.op(0x5505_0061, 0xaafa_ffc0, 0x10_11bf, 0x2800_0000);
+            c.op(0x0800_0000, 0x0001_0000, 0, 0x2820_0000);
+            c.op(0x5505_0029, 0xaafa_ffc0, 0x14_90bf, 0x2804_0000);
+            c.shift_relu(j.f.out.e1, j.f.out.e2, 0x2824_0000, j.relu);
+            c.op(0x0154_1401, 0xfeab_ebff, if few { 0x4012 } else { 0x12 }, 0x2900_0000);
+            c.op(0x0154_1400, 0xfeab_ebff, 0x5036, 0x2904_0000);
+        }
+        c.quant(&j.f.out, if schedule == Schedule::B { 0x1311 } else { 0x111 });
     }
-    c.quant(&j.f.out, if schedule == Schedule::B { 0x1311 } else { 0x111 });
     c.op(u32::MAX, 0, 0, 0x2b08_0000);
     c.finish()
 }
@@ -502,7 +543,7 @@ fn depthwise(j: &Job) -> Result<Vec<u32>> {
     c.op(0x2_8021, 0xfffd_7f80, either(0x146_18ff, one(0x946_18ff, 0xd46_18ff)), 0x2700_0008);
     c.op(0x2_8061, 0xfffd_7f80, either(0xc6_10ff, one(0x8c6_10ff, 0xcc6_10ff)), 0x2704_0008);
     c.op(0x5_0021, 0xfffa_ff80, either(0x30_80ff, 0x10_80ff), 0x2800_0000);
-    c.shift(j.f.out.e1 + either(0, one(4, 5)), j.f.out.e2, 0x2820_0000);
+    c.shift_relu(j.f.out.e1 + either(0, one(4, 5)), j.f.out.e2, 0x2820_0000, j.relu);
     c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
     c.op(0x5_0061, 0xfffa_ff80, 0xff, 0x2a00_0000);
     c.quant(&j.f.out, 0x1111);
@@ -570,7 +611,7 @@ fn pool(j: &Job) -> Result<Vec<u32>> {
         c.op(0x2_8021, 0xfffd_7f80, either(0x10c4_20ff, 0x14c4_20ff), 0x2700_0008);
         c.op(0x2_8061, 0xfffd_7f80, either(0x1044_20ff, 0x1444_20ff), 0x2704_0008);
         c.op(0x5_0021, 0xfffa_ff80, either(0x80ff, 0xc0ff), 0x2800_0000);
-        let first = if wide { 0x5100_0000 } else { 0x1100_0000 };
+        let first = (if wide { 0x5100_0000 } else { 0x1100_0000 }) | if j.relu { 0x8000_0000 } else { 0 };
         c.op(first, 0x7_0000 | j.f.out.e1 << 10 | j.f.out.e2 << 5, 0, 0x2820_0000);
     }
     c.op(0x1400, 0xffff_ebfe, 0x4013, 0x2900_0000);
@@ -726,9 +767,10 @@ fn add(j: &Job) -> Result<Piece> {
     c.op(0x7a1, 0xffff_ff80, 0x10ff, 0x2500_0000);
     c.op(0xa1, 0xffff_ff00, 0xd0ff, 0x2600_0000);
     c.op(0xa1, 0xffff_ff00, 0x146_18ff, 0x2700_0008);
-    c.op(0xe1, 0xffff_ff00, 0xc6_10ff, 0x2704_0008);
+    let sub_bit = if j.shape.kind == Kind::Sub { 0x0100_0000 } else { 0 };
+    c.op(0xe1, 0xffff_ff00, 0xc6_10ff | sub_bit, 0x2704_0008);
     c.op(0x121, 0xffff_fe80, (2 * e - 1) << 20 | 0x80ff, 0x2800_0000);
-    c.shift(out.e1, out.e2, 0x2820_0000);
+    c.shift_relu(out.e1, out.e2, 0x2820_0000, j.relu);
     c.op(4, 0xffff_fffa, 0x4003, 0x2900_0000);
     c.op(0x161, 0xffff_fe80, 0xff, 0x2a00_0000);
     c.quant(out, 0x111);
@@ -763,6 +805,121 @@ fn add(j: &Job) -> Result<Piece> {
             Block { role: Role::Output, channel: 5, words: u },
         ],
         commands: ADD,
+        written: room,
+        room,
+    })
+}
+
+/// Native 8-bit elementwise multiply (20 ins) or standalone 8-bit 64-segment cubic LUT (84 ins).
+fn mul_or_lut(j: &Job) -> Result<Piece> {
+    let s = &j.shape;
+    let is_lut = s.kind == Kind::Lut;
+    let slots = crate::plan::mul_slots(s);
+    let b = slots / 32;
+    let p0_in = hl((32 * b) % 1024, 32);
+    let p0_out = hl((32 * b) % 2048, 32);
+
+    let mut c = Code::new();
+    c.level(0, 0, Loop {
+        n: [1, b, 1, 1],
+        e: 0,
+        ctl: 0x4740_0000,
+        s0: 32,
+        s1: 0,
+        p: [p0_in, 0, X80],
+        ..Default::default()
+    });
+    c.level(1, 0, Loop {
+        n: [1, b, 1, 1],
+        e: 0,
+        ctl: 0x47c0_0000,
+        s0: 32,
+        s1: 1,
+        p: [p0_in, 0, X80],
+        ..Default::default()
+    });
+    c.level(3, 0, Loop {
+        n: [1, b, 1, 1],
+        e: 16,
+        ctl: 0xc700_0000,
+        s0: 32,
+        s1: 0,
+        p: [p0_out, 0, X80],
+        ..Default::default()
+    });
+    c.op(0x7a1, 0xffff_ff80, 0x10_00ff, 0x2400_0000);
+    c.op(0x7a1, 0xffff_ff80, 0x10_00ff, 0x2500_0000);
+    c.op(0xa1, 0xffff_ff00, 0x0446_10ff, 0x2700_0008);
+    c.op(0xe1, 0xffff_ff00, 0x0446_10ff, 0x2704_0008);
+    if is_lut {
+        let Some(table) = j.f.lut.as_deref() else { fail!("lut step missing 64-segment table") };
+        c.op(0x121, 0xffff_fe80, 0x01f1_80ff, 0x2800_0000);
+        c.op(0x173f_ff80, 0x0007_0100, 0, 0x2820_0000);
+        c.op(4, 0xffff_fffa, 0x4003, 0x2900_0000);
+        c.op(0x161, 0xffff_fe80, 0xff, 0x2a00_0000);
+        c.lut_segments(table)?;
+        let zi = j.f.input.zero;
+        c.op(
+            (zi.wrapping_neg() as u32 & 0xffff) << 16 | 0x1011,
+            0x0200_0000 | ((zi.wrapping_neg() >> 16) as u32 & 1),
+            0x0008_000a,
+            0x2b00_0000,
+        );
+    } else {
+        c.op(0x121, 0xffff_fe80, 0x01f0_c0ff, 0x2800_0000);
+        let sh0 = if j.relu { 0x9100_0000 } else { 0x1100_0000 };
+        c.op(sh0, 0x7_0000 | j.f.out.e1 << 10 | j.f.out.e2 << 5, 0, 0x2820_0000);
+        c.op(4, 0xffff_fffa, 0x4003, 0x2900_0000);
+        c.op(0x161, 0xffff_fe80, 0xff, 0x2a00_0000);
+        c.quant(&j.f.out, 0x1011);
+    }
+    c.op(u32::MAX, 0, 0, 0x2b08_0000);
+
+    let make_in = |step_chunks: bool| {
+        let mut blk = vec![0u32; 30];
+        blk[0] = 0x78;
+        blk[2] = 0x8601;
+        blk[7] = u32::MAX;
+        if step_chunks && b > 1 {
+            (blk[9], blk[10]) = (0x20, 0x20);
+        }
+        blk[16] = pair(31);
+        blk[18] = b - 1;
+        blk[29] = 7;
+        blk
+    };
+    let in_a = make_in(true);
+    let in_b = if is_lut {
+        // Standalone 8-bit LUT multiplies by constant 0x80 (1024 bytes = 32 slots, repeated b times).
+        make_in(false)
+    } else {
+        make_in(true)
+    };
+    let mut u = vec![0u32; 22];
+    u[0] = 0x58;
+    u[2] = 0x8601;
+    u[5] = u32::MAX;
+    if b > 1 {
+        u[6] = 0x20;
+    }
+    (u[10], u[17]) = (pair(31), pair(31));
+    u[12] = b - 1;
+    u[18] = 0x1000_0000;
+    u[19] = 7;
+    let room = slots as usize * 32;
+    let second = if is_lut {
+        Block { role: Role::Weights, channel: 2, words: in_b }
+    } else {
+        Block { role: Role::Input2, channel: 2, words: in_b }
+    };
+    Ok(Piece {
+        code: c.finish()?,
+        blocks: vec![
+            Block { role: Role::Input, channel: 0, words: in_a },
+            second,
+            Block { role: Role::Output, channel: 5, words: u },
+        ],
+        commands: MUL,
         written: room,
         room,
     })
@@ -985,7 +1142,7 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
             c[22] = parts - 1;
             vec![block(Role::Input, 0, i), block(Role::Weights, 1, c), output]
         }
-        Kind::Max | Kind::Add => vec![block(Role::Input, 1, i), output],
+        Kind::Max | Kind::Add | Kind::Sub | Kind::Mul | Kind::Lut => vec![block(Role::Input, 1, i), output],
     })
 }
 
@@ -1010,6 +1167,10 @@ const AVERAGE_PADDED: &[u32] = &[
 /// Also for the first layer of the form for few channels.
 pub(crate) const ADD: &[u32] = &[
     0x10404, 0x20408, 0x100404, 0x408, 0x40404, 0x10408, 0x50408, 0x402, 0x80404, 0x800404, 0x20404,
+];
+/// Native elementwise Mul and standalone 8-bit cubic LUT (`B(0) B(2) B(5)`).
+const MUL: &[u32] = &[
+    0x10404, 0x408, 0x20408, 0x50408, 0x402, 0x40404, 0x100404, 0x800404, 0x20404,
 ];
 
 /// Commands of a layer as words, and how many commands they are.

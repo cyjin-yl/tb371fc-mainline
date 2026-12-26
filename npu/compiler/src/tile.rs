@@ -95,7 +95,7 @@ fn output_x_align(graph: &Graph) -> u32 {
         let in_a = l.from.iter().fold(1u32, |acc, &t| lcm(acc, align[t]));
         align[n_in + i] = match l.op {
             Op::Interleave { sx, .. } => in_a.saturating_mul(sx).max(1),
-            Op::Copy { .. } | Op::Add { .. } | Op::Concat | Op::Select { .. } => in_a,
+            Op::Copy { .. } | Op::Relu { .. } | Op::Add { .. } | Op::Sub { .. } | Op::Mul { .. } | Op::Lut { .. } | Op::Concat | Op::Select { .. } => in_a,
             _ => 1,
         };
     }
@@ -128,16 +128,39 @@ fn build_strip(graph: &Graph, all_sizes: &[Input], out_l: u32, out_r: u32) -> Re
         let l = &graph.layers[i];
         let mut reqs: Vec<(usize, u32, u32)> = Vec::with_capacity(l.from.len());
         let (new_op, new_pad) = match &l.op {
-            Op::Copy { .. } | Op::Add { .. } | Op::Concat | Op::Select { .. } => {
+            Op::Copy { .. }
+            | Op::Relu { .. }
+            | Op::Add { .. }
+            | Op::Sub { .. }
+            | Op::Mul { .. }
+            | Op::Lut { .. }
+            | Op::Concat
+            | Op::Select { .. } => {
                 for &t in &l.from {
                     reqs.push((t, ox_l, ox_r));
                 }
                 (l.op.clone(), l.padding)
             }
-            Op::Conv { .. } | Op::Depthwise { .. } | Op::MaxPool | Op::AvgPool => {
+            Op::Broadcast { oh, .. } => {
+                let t = l.from[0];
+                let (_, w_in, _) = all_sizes[t].size;
+                if w_in == 1 {
+                    reqs.push((t, 0, 1));
+                } else {
+                    reqs.push((t, ox_l, ox_r));
+                }
+                (Op::Broadcast { oh: *oh, ow: ox_r - ox_l }, l.padding)
+            }
+            Op::Reshape { .. } => {
+                fail!("spatial reshape cannot be strip-tiled");
+            }
+            Op::Conv { .. } | Op::ConvLut { .. } | Op::Depthwise { .. } | Op::MaxPool | Op::AvgPool => {
                 let t = l.from[0];
                 let (h, w_in, d) = all_sizes[t].size;
                 let sh = l.shape((h, w_in, d))?;
+                if sh.kind == crate::graph::Kind::AveragePadded {
+                    fail!("padded AvgPool cannot be strip-tiled because boundary window counts change quantization");
+                }
                 let (top, bottom) = match l.padding {
                     Padding::Explicit { top, bottom, .. } => (top, bottom),
                     Padding::Same => {

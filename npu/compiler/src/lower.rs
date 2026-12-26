@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use crate::graph::{Bias, Graph, Input, Kind, Layer, MAX_SIDE, Op, Padding, Range, Shape, Weights};
+use crate::graph::{Bias, Graph, Input, Kind, Layer, LutFunc, MAX_SIDE, Op, Padding, Range, Shape, Weights};
 use crate::{Error, Result, fail, up};
 
 /// Where a tensor is.
@@ -23,6 +23,8 @@ pub struct Tensor {
     pub size: (u32, u32, u32),
     pub range: Range,
     pub place: Place,
+    /// Zero-copy spatial reshape alias pointing to the underlying tensor (`d <= 32`).
+    pub alias: Option<usize>,
 }
 
 /// Spatial scatter placement into a joint output tensor:
@@ -51,6 +53,10 @@ pub struct Step<'a> {
     pub group: u32,
     /// Optional spatial scatter placement into `to`.
     pub scatter: Option<Scatter>,
+    /// Optional 64-segment cubic LUT function (`None` pre-range for standalone `Lut`, `Some(pre)` for `ConvLut`).
+    pub lut: Option<(LutFunc, Option<Range>)>,
+    /// Hardware ReLU clamp (`bit 31` of final SHIFT instruction).
+    pub relu: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -60,8 +66,16 @@ pub struct Lowered<'a> {
 }
 
 impl Lowered<'_> {
+    /// Follow zero-copy reshape aliases to the underlying storage tensor.
+    pub fn resolve(&self, mut tensor: usize) -> usize {
+        while let Some(root) = self.tensors[tensor].alias {
+            tensor = root;
+        }
+        tensor
+    }
+
     pub fn readers(&self, tensor: usize) -> impl Iterator<Item = &Step<'_>> {
-        self.steps.iter().filter(move |s| s.from.contains(&tensor))
+        self.steps.iter().filter(move |s| s.from.iter().any(|&t| self.resolve(t) == tensor))
     }
 
     /// The same with one more copy at the end. The layer before it can then have extra
@@ -69,10 +83,23 @@ impl Lowered<'_> {
     pub fn with_copy(mut self) -> Result<Self> {
         let Some(last) = self.steps.last() else { fail!("there is no step") };
         let (layer, from, to) = (last.layer, last.to, self.tensors.len());
-        self.tensors.push(self.tensors[from]);
+        let mut t = self.tensors[from];
+        t.alias = None;
+        self.tensors.push(t);
         self.tensors[from].place = Place::Between;
         let shape = copy().shape(self.tensors[from].size)?;
-        self.steps.push(Step { layer, shape, weights: None, from: vec![from], to, in_group: 0, group: 0, scatter: None });
+        self.steps.push(Step {
+            layer,
+            shape,
+            weights: None,
+            from: vec![from],
+            to,
+            in_group: 0,
+            group: 0,
+            scatter: None,
+            lut: None,
+            relu: false,
+        });
         Ok(self)
     }
 }
@@ -113,8 +140,17 @@ impl Joint {
                 && match graph.layers[from].op {
                     Op::Conv { .. } | Op::Depthwise { .. } | Op::Select { .. } => true,
                     Op::MaxPool | Op::AvgPool | Op::Copy { .. } => sizes[t].range == range,
-                    // They do not write rows.
-                    Op::Add { .. } | Op::Concat | Op::Interleave { .. } => false,
+                    // They do not write rows or have fixed/special output stages.
+                    Op::Add { .. }
+                    | Op::Sub { .. }
+                    | Op::Mul { .. }
+                    | Op::Lut { .. }
+                    | Op::ConvLut { .. }
+                    | Op::Relu { .. }
+                    | Op::Broadcast { .. }
+                    | Op::Reshape { .. }
+                    | Op::Concat
+                    | Op::Interleave { .. } => false,
                 }
         });
         let direct = direct.collect();
@@ -125,7 +161,7 @@ impl Joint {
         *self.tensor.get_or_insert_with(|| {
             let (h, w) = self.size;
             let size = (h, w, self.all * 32);
-            tensors.push(Tensor { size, range: self.range, place: Place::Between });
+            tensors.push(Tensor { size, range: self.range, place: Place::Between, alias: None });
             tensors.len() - 1
         })
     }
@@ -188,7 +224,16 @@ impl InterleaveJoint {
                     Op::MaxPool | Op::AvgPool | Op::Copy { .. } => {
                         sizes[t].range == range && (sx == 1 || w_sub <= 193)
                     }
-                    Op::Add { .. } | Op::Concat | Op::Interleave { .. } => false,
+                    Op::Add { .. }
+                    | Op::Sub { .. }
+                    | Op::Mul { .. }
+                    | Op::Lut { .. }
+                    | Op::ConvLut { .. }
+                    | Op::Relu { .. }
+                    | Op::Broadcast { .. }
+                    | Op::Reshape { .. }
+                    | Op::Concat
+                    | Op::Interleave { .. } => false,
                 }
             })
             .collect();
@@ -197,7 +242,7 @@ impl InterleaveJoint {
 
     fn tensor(&mut self, tensors: &mut Vec<Tensor>) -> usize {
         *self.tensor.get_or_insert_with(|| {
-            tensors.push(Tensor { size: self.size, range: self.range, place: Place::Between });
+            tensors.push(Tensor { size: self.size, range: self.range, place: Place::Between, alias: None });
             tensors.len() - 1
         })
     }
@@ -233,7 +278,7 @@ pub fn sizes(graph: &Graph) -> Result<Vec<Input>> {
     for (i, l) in graph.layers.iter().enumerate() {
         let one = || -> Result<Input> {
             let count = match l.op {
-                Op::Add { .. } => 2..=2,
+                Op::Add { .. } | Op::Sub { .. } | Op::Mul { .. } => 2..=2,
                 Op::Concat => 2..=usize::MAX,
                 Op::Interleave { sy, sx, .. } => {
                     let n = (sy as usize).saturating_mul(sx as usize);
@@ -259,11 +304,43 @@ pub fn sizes(graph: &Graph) -> Result<Vec<Input>> {
                     }
                     return Ok(Input { size, range });
                 }
-                Op::Add { .. } if all[l.from[1]].size != (h, w, d) => {
-                    fail!("the inputs of an add must have the same size");
+                Op::Add { .. } | Op::Sub { .. } | Op::Mul { .. }
+                    if all[l.from[1]].size != (h, w, d) =>
+                {
+                    fail!("the inputs of an elementwise op must have the same size");
                 }
-                Op::Conv { out, .. } | Op::Depthwise { out, .. } | Op::Add { out } => range = *out,
+                Op::Conv { out, .. }
+                | Op::ConvLut { out, .. }
+                | Op::Depthwise { out, .. }
+                | Op::Add { out }
+                | Op::Sub { out, .. }
+                | Op::Mul { out, .. }
+                | Op::Lut { out, .. }
+                | Op::Relu { out } => range = *out,
                 Op::Copy { out } => range = out.unwrap_or(range),
+                Op::Broadcast { oh, ow } => {
+                    let (oh, ow) = (*oh, *ow);
+                    if oh == 0 || ow == 0 || oh > MAX_SIDE || ow > MAX_SIDE {
+                        fail!("broadcast size {oh}x{ow} is not in 1 to {MAX_SIDE}");
+                    }
+                    if (h != 1 && h != oh) || (w != 1 && w != ow) || oh < h || ow < w {
+                        fail!("broadcast ({h},{w}) -> ({oh},{ow}) is not supported");
+                    }
+                    return Ok(Input { size: (oh, ow, d), range });
+                }
+                Op::Reshape { oh, ow } => {
+                    let (oh, ow) = (*oh, *ow);
+                    if oh == 0 || ow == 0 || oh > MAX_SIDE || ow > MAX_SIDE {
+                        fail!("reshape size {oh}x{ow} is not in 1 to {MAX_SIDE}");
+                    }
+                    if u64::from(h) * u64::from(w) != u64::from(oh) * u64::from(ow) {
+                        fail!("reshape ({h},{w}) -> ({oh},{ow}) changes element count");
+                    }
+                    if up(d, 32) != 1 {
+                        fail!("zero-copy spatial reshape requires <= 32 channels, got {d}");
+                    }
+                    return Ok(Input { size: (oh, ow, d), range });
+                }
                 Op::Select { channels } => {
                     if channels.is_empty() || channels.len() > MAX_SIDE as usize {
                         fail!("select needs 1 to {MAX_SIDE} channels");
@@ -316,7 +393,7 @@ struct Lower<'a> {
 impl<'a> Lower<'a> {
     fn tensor(&mut self, t: Input, last: bool) -> usize {
         let place = if last { Place::Output } else { Place::Between };
-        self.out.tensors.push(Tensor { size: t.size, range: t.range, place });
+        self.out.tensors.push(Tensor { size: t.size, range: t.range, place, alias: None });
         self.out.tensors.len() - 1
     }
 
@@ -347,21 +424,128 @@ impl<'a> Lower<'a> {
             sz.2 = d;
         }
         let shape = l.shape(sz)?;
+        let (lut, relu) = match &l.op {
+            Op::Lut { func, .. } => (Some((func.clone(), None)), false),
+            Op::ConvLut { func, pre, .. } => (Some((func.clone(), Some(*pre))), false),
+            Op::Relu { .. } => (None, true),
+            Op::Sub { relu, .. } | Op::Mul { relu, .. } => (None, *relu),
+            _ => (None, false),
+        };
         let weights = match l {
             Cow::Borrowed(l) => l.op.weights().map(Cow::Borrowed),
             Cow::Owned(l) => match l.op {
-                Op::Conv { weights, .. } | Op::Depthwise { weights, .. } => Some(Cow::Owned(weights)),
+                Op::Conv { weights, .. }
+                | Op::ConvLut { weights, .. }
+                | Op::Depthwise { weights, .. } => Some(Cow::Owned(weights)),
                 _ => None,
             },
         };
-        self.out.steps.push(Step { layer: self.layer, shape, weights, from, to, in_group, group, scatter });
+        self.out.steps.push(Step {
+            layer: self.layer,
+            shape,
+            weights,
+            from,
+            to,
+            in_group,
+            group,
+            scatter,
+            lut,
+            relu,
+        });
         Ok(())
     }
 
     fn copy(&mut self, from: usize, to: usize, group: u32, scatter: Option<Scatter>) -> Result<()> {
-        self.step(Cow::Owned(copy()), vec![from], to, group, scatter)
+        let d = self.out.tensors[from].size.2;
+        if up(d, 32) <= COPY_GROUPS {
+            return self.step(Cow::Owned(copy()), vec![from], to, group, scatter);
+        }
+        // Only intermediate buffers can be addressed at a group offset. At a network
+        // boundary the identity gather can also perform the copy's range conversion.
+        if matches!(self.out.tensors[from].place, Place::Input(_))
+            || self.out.tensors[to].place == Place::Output
+        {
+            let g = gather(&(0..d).collect::<Vec<_>>(), d, self.out.tensors[to].range);
+            return self.step(Cow::Owned(g), vec![from], to, group, scatter);
+        }
+        self.channel_chunks(&copy(), from, to, group, scatter, COPY_GROUPS)
+    }
+
+    fn channel_chunks(
+        &mut self,
+        layer: &Layer,
+        from: usize,
+        to: usize,
+        group: u32,
+        scatter: Option<Scatter>,
+        limit: u32,
+    ) -> Result<()> {
+        let d = self.out.tensors[from].size.2;
+        let step_c = limit * 32;
+        for c0 in (0..d).step_by(step_c as usize) {
+            let c1 = (c0 + step_c).min(d);
+            let chunk = slice_layer_channels(layer, c0 as usize, c1 as usize, d as usize);
+            self.step_slice(
+                Cow::Owned(chunk),
+                vec![from],
+                to,
+                c0 / 32,
+                Some(c1 - c0),
+                group + c0 / 32,
+                scatter,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Broadcast a 1-wide or 1-high tensor to `target` along one axis using verified `Copy` + `Scatter`.
+    fn broadcast_1d(&mut self, src: usize, target: u32, vertical: bool) -> Result<usize> {
+        let range = self.out.tensors[src].range;
+        let (h, w, d) = self.out.tensors[src].size;
+        if target == 1 {
+            return Ok(src);
+        }
+        let mut cache: HashMap<u32, usize> = HashMap::new();
+        cache.insert(1, src);
+        fn build(
+            this: &mut Lower<'_>,
+            cache: &mut HashMap<u32, usize>,
+            base: (u32, u32, u32),
+            range: Range,
+            n: u32,
+            vertical: bool,
+        ) -> Result<usize> {
+            if let Some(&t) = cache.get(&n) {
+                return Ok(t);
+            }
+            let (bh, bw, bd) = base;
+            let (parts, stride) = if n.is_multiple_of(2) {
+                let a = build(this, cache, base, range, n / 2, vertical)?;
+                (vec![a, a], 2)
+            } else if n.is_multiple_of(3) {
+                let a = build(this, cache, base, range, n / 3, vertical)?;
+                (vec![a, a, a], 3)
+            } else {
+                let a = build(this, cache, base, range, n.div_ceil(2), vertical)?;
+                let b = build(this, cache, base, range, n / 2, vertical)?;
+                (vec![a, b], 2)
+            };
+            let (sy, sx, oh, ow) = if vertical { (stride, 1, n, bw) } else { (1, stride, bh, n) };
+            let to = this.tensor(Input { size: (oh, ow, bd), range }, false);
+            for (k, p) in parts.into_iter().enumerate() {
+                let py = (k as u32) / sx;
+                let px = (k as u32) % sx;
+                let sc = Scatter { sy, sx, py, px, target_w: ow };
+                this.copy(p, to, 0, Some(sc))?;
+            }
+            cache.insert(n, to);
+            Ok(to)
+        }
+        build(self, &mut cache, (h, w, d), range, target, vertical)
     }
 }
+
+const COPY_GROUPS: u32 = 64;
 
 /// Maximum hardware depth groups per step for channel-preserving ops that must be chunked.
 fn max_depth_groups(l: &Layer, in_size: (u32, u32, u32)) -> Result<Option<u32>> {
@@ -372,7 +556,7 @@ fn max_depth_groups(l: &Layer, in_size: (u32, u32, u32)) -> Result<Option<u32>> 
             let sh = l.shape(in_size)?;
             Some(if sh.kind == Kind::Average { 64 } else { 32 })
         }
-        Op::Copy { .. } => Some(64),
+        Op::Copy { .. } | Op::Relu { .. } => Some(COPY_GROUPS),
         _ => None,
     })
 }
@@ -399,6 +583,7 @@ fn slice_layer_channels(l: &Layer, c0: usize, c1: usize, total_d: usize) -> Laye
         Op::MaxPool => Op::MaxPool,
         Op::AvgPool => Op::AvgPool,
         Op::Copy { out } => Op::Copy { out: *out },
+        Op::Relu { out } => Op::Relu { out: *out },
         _ => unreachable!("only channel-preserving ops are chunked"),
     };
     Layer { op, from: vec![], kernel: l.kernel, stride: l.stride, padding: l.padding }
@@ -449,7 +634,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
         .inputs
         .iter()
         .enumerate()
-        .map(|(i, t)| Tensor { size: t.size, range: t.range, place: Place::Input(i) })
+        .map(|(i, t)| Tensor { size: t.size, range: t.range, place: Place::Input(i), alias: None })
         .collect();
     // Detect Concat whose sole reader is a Select so both fuse into one gather 1x1 Conv.
     let mut concat_to_select = vec![false; graph.layers.len()];
@@ -465,13 +650,96 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
     }
     let mut fused_concat: HashMap<usize, (usize, u32, Range, Vec<u32>)> = HashMap::new();
 
+    // Detect single-reader producer -> Op::Relu that can fuse via hardware SHIFT bit 31 (0 extra ins).
+    let mut fused_relu_of: Vec<Option<usize>> = vec![None; graph.layers.len()];
+    let mut skip_relu: Vec<bool> = vec![false; graph.layers.len()];
+    for (ri, rl) in graph.layers.iter().enumerate() {
+        let Op::Relu { out: r_out } = rl.op else { continue };
+        let src = rl.from[0];
+        let Some(pi) = src.checked_sub(first) else { continue };
+        if readers[src] != 1 || into[src].is_some() {
+            continue;
+        }
+        let pl = &graph.layers[pi];
+        let can_fuse = match pl.op {
+            Op::Conv { .. } => {
+                // Avoid disturbing `form=few` on a first conv with <16 input channels.
+                !(pl.from[0] < first && sizes[pl.from[0]].size.2 < 16)
+            }
+            Op::Depthwise { .. }
+            | Op::Add { .. }
+            | Op::Sub { .. }
+            | Op::Mul { .. }
+            | Op::Copy { .. } => true,
+            _ => false,
+        };
+        if can_fuse && r_out.max <= sizes[src].range.max + 1e-6 {
+            fused_relu_of[pi] = Some(ri);
+            skip_relu[ri] = true;
+        }
+    }
+
     // The tensor of the file for each one of the graph.
     let mut now: Vec<usize> = (0..first).collect();
     let mut w = Lower { out: Lowered { steps: vec![], tensors }, layer: 0 };
     for (i, l) in graph.layers.iter().enumerate() {
-        let last = i + 1 == graph.layers.len();
+        let last = i + 1 == graph.layers.len()
+            || fused_relu_of[i].is_some_and(|ri| ri + 1 == graph.layers.len());
         w.layer = i;
         let mut one = || -> Result<usize> {
+            if skip_relu[i] {
+                return Ok(now[l.from[0]]);
+            }
+            if let Op::ConvLut { channels, ref weights, pre, ref func, out } = l.op {
+                let (h, wid, d) = w.out.tensors[now[l.from[0]]].size;
+                if l.kernel == (1, 1) && up(d, 32) == 1 {
+                    // Schedule C/D (k*dn == 1) has no stage-1 2804 instruction; lower cleanly to Conv + Lut.
+                    let conv_layer = Layer {
+                        op: Op::Conv { channels, weights: weights.clone(), out: pre },
+                        from: vec![],
+                        kernel: l.kernel,
+                        stride: l.stride,
+                        padding: l.padding,
+                    };
+                    let mid_sh = conv_layer.shape((h, wid, d))?;
+                    let mid = w.tensor(Input { size: (mid_sh.oh, mid_sh.ow, channels), range: pre }, false);
+                    w.step(Cow::Owned(conv_layer), vec![now[l.from[0]]], mid, 0, None)?;
+                    let lut_layer = Layer::new(Op::Lut { func: func.clone(), out }, (1, 1), (1, 1), Padding::Valid);
+                    let to = w.tensor(sizes[first + i], last);
+                    w.step(Cow::Owned(lut_layer), vec![mid], to, 0, None)?;
+                    return Ok(to);
+                }
+            }
+            if let Op::Reshape { oh, ow } = l.op {
+                let root = w.out.resolve(now[l.from[0]]);
+                let d = w.out.tensors[root].size.2;
+                let range = w.out.tensors[root].range;
+                let place = w.out.tensors[root].place;
+                let alias_t = w.out.tensors.len();
+                w.out.tensors.push(Tensor { size: (oh, ow, d), range, place, alias: Some(root) });
+                if last {
+                    let out_t = w.tensor(sizes[first + i], true);
+                    w.copy(alias_t, out_t, 0, None)?;
+                    return Ok(out_t);
+                }
+                return Ok(alias_t);
+            }
+            if let Op::Broadcast { oh, ow } = l.op {
+                let mut cur = now[l.from[0]];
+                let (h, wid, _) = w.out.tensors[cur].size;
+                if wid == 1 && ow > 1 {
+                    cur = w.broadcast_1d(cur, ow, false)?;
+                }
+                if h == 1 && oh > 1 {
+                    cur = w.broadcast_1d(cur, oh, true)?;
+                }
+                if cur == now[l.from[0]] || last {
+                    let out_t = w.tensor(sizes[first + i], last);
+                    w.copy(cur, out_t, 0, None)?;
+                    return Ok(out_t);
+                }
+                return Ok(cur);
+            }
             if let Some(j) = &mut joints[i] {
                 let joint = j.tensor(&mut w.out.tensors);
                 for (k, &t) in l.from.iter().enumerate() {
@@ -555,7 +823,7 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                 return Ok(to);
             }
             let mut from: Vec<usize> = l.from.iter().map(|&t| now[t]).collect();
-            if matches!(l.op, Op::Add { .. }) {
+            if matches!(l.op, Op::Add { .. } | Op::Sub { .. }) {
                 // Both must be in the buffer for tensors between layers.
                 for (t, &g) in from.iter_mut().zip(&l.from) {
                     if matches!(w.out.tensors[*t].place, Place::Input(_)) {
@@ -564,75 +832,62 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                         *t = to;
                     }
                 }
-                if from[0] == from[1] {
+                // Self-add/sub needs two distinct places in memory; Sub also needs B allocated after A
+                // so hardware bit 24 negates the second operand (B) rather than A.
+                let need_copy_b = w.out.resolve(from[0]) == w.out.resolve(from[1])
+                    || (matches!(l.op, Op::Sub { .. }) && w.out.resolve(from[1]) < w.out.resolve(from[0]));
+                if need_copy_b {
                     let to = w.tensor(sizes[l.from[1]], false);
                     w.copy(from[1], to, 0, None)?;
                     from[1] = to;
                 }
-            }
-            let in_size = w.out.tensors[from[0]].size;
-            if let Some(limit) = max_depth_groups(l, in_size)? {
-                let d = in_size.2;
-                if up(d, 32) > limit {
-                    // Zero-copy input group slicing requires the source tensor in Intermediate memory.
-                    if matches!(w.out.tensors[from[0]].place, Place::Input(_)) {
-                        if up(d, 32) <= 64 {
-                            let mid = w.tensor(sizes[l.from[0]], false);
-                            w.copy(from[0], mid, 0, None)?;
-                            from[0] = mid;
-                        } else {
-                            let all_c: Vec<u32> = (0..d).collect();
-                            let mid = w.tensor(sizes[l.from[0]], false);
-                            let g_layer = gather(&all_c, d, sizes[l.from[0]].range);
-                            w.step(Cow::Owned(g_layer), vec![from[0]], mid, 0, None)?;
-                            from[0] = mid;
-                        }
-                    }
-                    let (target_to, base_group, scatter, need_final) = match into[first + i] {
-                        None if last => (w.tensor(sizes[first + i], false), 0, None, true),
-                        None => (w.tensor(sizes[first + i], false), 0, None, false),
-                        Some(Into::Concat(c, k)) => {
-                            let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
-                            (j.tensor(&mut w.out.tensors), j.groups[k], None, false)
-                        }
-                        Some(Into::Interleave(c, k)) => {
-                            let Some(ij): &mut Option<InterleaveJoint> = &mut ileaves[c] else { fail!("no interleave") };
-                            (ij.tensor(&mut w.out.tensors), 0, Some(ij.scatter_for(k)), false)
-                        }
+            } else if matches!(l.op, Op::Mul { .. } | Op::Lut { .. }) {
+                // Native Mul computes `(a - zA) * (b - zB)` in a signed 16-bit lane ([-32768, 32767])
+                // without an `e1` pre-shift. If both operands are asymmetric such that max_a * max_b > 32767
+                // (e.g. unsigned [0, 4] * [0, 4]), re-center the wider-offset operand to symmetric [-M, M]
+                // (`max_offset <= 128`, guaranteeing `128 * 255 = 32640 <= 32767`).
+                if matches!(l.op, Op::Mul { .. }) {
+                    let max_off = |r: Range| -> Result<i64> {
+                        let z = r.quant()?.zero;
+                        Ok(i64::from(z.abs().max((255 - z).abs())))
                     };
-                    let step_c = limit * 32;
-                    let mut c0 = 0u32;
-                    while c0 < d {
-                        let c1 = (c0 + step_c).min(d);
-                        let in_g = c0 / 32;
-                        let chunk = slice_layer_channels(l, c0 as usize, c1 as usize, d as usize);
-                        w.step_slice(
-                            Cow::Owned(chunk),
-                            vec![from[0]],
-                            target_to,
-                            in_g,
-                            Some(c1 - c0),
-                            base_group + in_g,
-                            scatter,
-                        )?;
-                        c0 = c1;
+                    let ma = max_off(w.out.tensors[from[0]].range)?;
+                    let mb = max_off(w.out.tensors[from[1]].range)?;
+                    if ma * mb > 32767 {
+                        let idx = if mb >= ma { 1 } else { 0 };
+                        let r = w.out.tensors[from[idx]].range;
+                        let m = r.min.abs().max(r.max.abs());
+                        let sym = Range { min: -m, max: m };
+                        let to = w.tensor(Input { size: w.out.tensors[from[idx]].size, range: sym }, false);
+                        w.copy(from[idx], to, 0, None)?;
+                        from[idx] = to;
                     }
-                    if need_final {
-                        let out_t = w.tensor(sizes[first + i], true);
-                        if up(d, 32) <= 64 {
-                            w.copy(target_to, out_t, 0, None)?;
-                        } else {
-                            let all_c: Vec<u32> = (0..d).collect();
-                            let g_layer = gather(&all_c, d, sizes[first + i].range);
-                            w.step(Cow::Owned(g_layer), vec![target_to], out_t, 0, None)?;
+                }
+                // Mul and standalone 8-bit Lut read 32-slot chunks; if an input is a network input whose
+                // slot count is not a multiple of 32, copy it to intermediate memory (which reserves room).
+                for (t, &g) in from.iter_mut().zip(&l.from) {
+                    if matches!(w.out.tensors[*t].place, Place::Input(_)) {
+                        let (h, wid, d) = w.out.tensors[*t].size;
+                        let slots = h * wid * up(d, 32);
+                        if !slots.is_multiple_of(32) {
+                            let to = w.tensor(sizes[g], false);
+                            w.copy(*t, to, 0, None)?;
+                            *t = to;
                         }
-                        return Ok(out_t);
                     }
-                    return Ok(target_to);
                 }
             }
-            let (to, group, scatter) = match into[first + i] {
-                None => (w.tensor(sizes[first + i], last), 0, None),
+            let in_size = w.out.tensors[from[0]].size;
+            let chunks = max_depth_groups(l, in_size)?.filter(|&limit| up(in_size.2, 32) > limit);
+            // Group slicing needs an intermediate tensor on both sides of the producer.
+            if chunks.is_some() && matches!(w.out.tensors[from[0]].place, Place::Input(_)) {
+                let mid = w.tensor(sizes[l.from[0]], false);
+                w.copy(from[0], mid, 0, None)?;
+                from[0] = mid;
+            }
+            let target_idx = first + fused_relu_of[i].unwrap_or(i);
+            let (to, group, scatter) = match into[target_idx] {
+                None => (w.tensor(sizes[target_idx], last && chunks.is_none()), 0, None),
                 Some(Into::Concat(c, k)) => {
                     let Some(j): &mut Option<Joint> = &mut joints[c] else { fail!("no concat") };
                     (j.tensor(&mut w.out.tensors), j.groups[k], None)
@@ -642,11 +897,26 @@ pub fn lower(graph: &Graph) -> Result<Lowered<'_>> {
                     (ij.tensor(&mut w.out.tensors), 0, Some(ij.scatter_for(k)))
                 }
             };
-            w.step(Cow::Borrowed(l), from, to, group, scatter)?;
+            let start = w.out.steps.len();
+            if let Some(limit) = chunks {
+                w.channel_chunks(l, from[0], to, group, scatter, limit)?;
+            } else {
+                w.step(Cow::Borrowed(l), from, to, group, scatter)?;
+            }
+            if fused_relu_of[i].is_some() {
+                for step in &mut w.out.steps[start..] {
+                    step.relu = true;
+                }
+            }
+            if chunks.is_some() && last {
+                let out = w.tensor(sizes[target_idx], true);
+                w.copy(to, out, 0, None)?;
+                return Ok(out);
+            }
             Ok(to)
         };
         now.push(one().map_err(|e| Error(format!("layer {i}: {e}")))?);
     }
-    debug_assert!(w.out.steps.iter().all(|s| s.shape.kind != Kind::Add || s.from.len() == 2));
+    debug_assert!(w.out.steps.iter().all(|s| !matches!(s.shape.kind, Kind::Add | Kind::Sub | Kind::Mul) || s.from.len() == 2));
     Ok(w.out)
 }

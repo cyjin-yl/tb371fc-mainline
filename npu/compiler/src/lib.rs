@@ -12,6 +12,7 @@ pub mod emit;
 pub mod few;
 pub mod graph;
 pub mod lower;
+pub mod lut;
 pub mod network;
 pub mod plan;
 pub mod quant;
@@ -22,7 +23,7 @@ pub mod tflite;
 pub mod tile;
 mod uapi;
 
-pub use graph::{Bias, Graph, Input, Layer, Op, Padding, Range};
+pub use graph::{Bias, Graph, Input, Layer, LutFunc, LutSegment, Op, Padding, Range};
 pub use lower::{Lowered, lower};
 pub use network::{Compiled, compile, compile_with};
 pub use plan::{LayerPlan, Schedule};

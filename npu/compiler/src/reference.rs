@@ -4,6 +4,7 @@
 use crate::emit::Factors;
 use crate::graph::{Graph, Kind, Range, Shape};
 use crate::lower::{Lowered, lower};
+use crate::lut;
 use crate::network::{add_weights, at_step, factors};
 use crate::plan::LayerPlan;
 use crate::quant::{self, Output};
@@ -28,9 +29,13 @@ fn shift(x: i64, by: u32, round: bool) -> i64 {
     if round && by > 0 { (x + (1 << (by - 1))) >> by } else { x >> by }
 }
 
-fn output(sum: i64, o: &Output, r: Rounding, most: i64) -> i64 {
+fn output(sum: i64, o: &Output, r: Rounding, most: i64, relu: bool) -> i64 {
     let x = shift(sum, o.e1, r.first).clamp(-32768, 32767);
-    (shift(x * i64::from(o.m), o.e2, r.second) + i64::from(o.zo)).clamp(0, most)
+    let mut y = shift(x * i64::from(o.m), o.e2, r.second);
+    if relu && y < 0 {
+        y = 0;
+    }
+    (y + i64::from(o.zo)).clamp(0, most)
 }
 
 /// Run the graph on NHWC bytes. For the choices that change results see [`run_plans`].
@@ -87,17 +92,21 @@ pub fn run_tensors(
             None => vec![0; n],
         });
     }
-    let expected = l.tensors.iter().filter(|t| matches!(t.place, crate::lower::Place::Input(_)));
+    let expected = l
+        .tensors
+        .iter()
+        .filter(|t| t.alias.is_none() && matches!(t.place, crate::lower::Place::Input(_)));
     if expected.clone().count() != inputs.len() {
         fail!("{} inputs, expected {}", inputs.len(), expected.count());
     }
     for (i, step) in l.steps.iter().enumerate() {
         let plan = plans.get(i);
-        let f = factors(l, i, plan, bytes[step.from[0]]).map_err(|e| at_step(l, i, e))?;
+        let src_bytes = bytes[l.resolve(step.from[0])];
+        let f = factors(l, i, plan, src_bytes).map_err(|e| at_step(l, i, e))?;
         if raw(plan) {
             bytes[step.to] = 2;
         }
-        let result = one(l, i, &f, plan, rounding, &data, bytes[step.from[0]]).map_err(|e| at_step(l, i, e))?;
+        let result = one(l, i, &f, plan, rounding, &data, src_bytes).map_err(|e| at_step(l, i, e))?;
         // A part of a concat is only some of the channels; scatter places pixels on a strided grid.
         let (o, all) = (step.shape.o as usize, l.tensors[step.to].size.2 as usize);
         let first = step.group as usize * 32;
@@ -173,24 +182,31 @@ fn one(
 ) -> Result<Vec<u16>> {
     let step = &l.steps[i];
     let s = step.shape;
+    let src0 = l.resolve(step.from[0]);
     let in_d = l.tensors[step.from[0]].size.2 as usize;
     let sliced: Vec<u16>;
     let data: &[u16] = if step.in_group != 0 || s.d as usize != in_d {
         let first = step.in_group as usize * 32;
         let take = s.d as usize;
-        sliced = all[step.from[0]]
+        sliced = all[src0]
             .chunks(in_d)
             .flat_map(|px| &px[first..first + take])
             .copied()
             .collect();
         &sliced
     } else {
-        &all[step.from[0]][..]
+        &all[src0][..]
     };
     let most = if raw(plan) || f.second.is_some() { 65535 } else { 255 };
-    let finish = |sum: i64| {
-        let first = output(sum, &f.out, r, most);
-        f.second.map_or(first, |b| output(first - i64::from(b.zi), &b, r, 255)) as u16
+    let relu = step.relu;
+    let finish = |sum: i64| -> u16 {
+        if let Some(table) = f.lut.as_deref() {
+            // Fused Conv+LUT (0x57800000): K = 2, so u_lut = 2 * (sum >> e1).
+            let u = (shift(sum, f.out.e1, r.first) * 2).clamp(-32768, 32767) as i16;
+            return u16::from(lut::eval_fixed_8(table, u));
+        }
+        let first = output(sum, &f.out, r, most, relu);
+        f.second.map_or(first, |b| output(first - i64::from(b.zi), &b, r, 255, false)) as u16
     };
     let zi = i64::from(f.out.zi);
     if let Some(w) = &step.weights {
@@ -199,16 +215,36 @@ fn one(
     }
     let d = s.d as usize;
     Ok(match s.kind {
-        Kind::Add => {
+        Kind::Add | Kind::Sub => {
             let weights = plan.and_then(|p| p.add).map_or_else(|| add_weights(l, i), |a| Ok(a.weights))?;
+            let signs = if s.kind == Kind::Sub { [1i64, -1i64] } else { [1i64, 1i64] };
             let mut sums = vec![0i64; data.len()];
-            for (&t, w) in step.from.iter().zip(weights) {
+            for ((&t, w), sign) in step.from.iter().zip(weights).zip(signs) {
                 let zero = l.tensors[t].range.quant()?.zero;
-                for (sum, &x) in sums.iter_mut().zip(&all[t]) {
-                    *sum += (i64::from(x) - i64::from(zero)) * i64::from(w);
+                let rt = l.resolve(t);
+                for (sum, &x) in sums.iter_mut().zip(&all[rt]) {
+                    *sum += sign * (i64::from(x) - i64::from(zero)) * i64::from(w);
                 }
             }
             sums.into_iter().map(finish).collect()
+        }
+        Kind::Mul => {
+            let src1 = l.resolve(step.from[1]);
+            let zw = i64::from(f.out.zw);
+            data.iter()
+                .zip(&all[src1])
+                .map(|(&a, &b)| finish((i64::from(a) - zi) * (i64::from(b) - zw)))
+                .collect()
+        }
+        Kind::Lut => {
+            let Some(table) = f.lut.as_deref() else { fail!("lut step missing table") };
+            let z_in = i64::from(f.input.zero);
+            data.iter()
+                .map(|&x| {
+                    let u_q22 = lut::standalone_q22(i64::from(x) - z_in);
+                    u16::from(lut::eval_fixed_8_q22(table, u_q22))
+                })
+                .collect()
         }
         Kind::Max => {
             let best = |y, x, c| {
@@ -216,8 +252,8 @@ fn one(
                 window(&s, y, x, |_, p| best = best.max(data[p * d + c]));
                 i64::from(best)
             };
-            // The same range: the values stay as they are.
-            let same = f.out == Output::same(f.input);
+            // The same range without ReLU: the values stay as they are.
+            let same = !relu && f.out == Output::same(f.input);
             points(&s, |y, x, c| {
                 let v = best(y, x, c);
                 if same { v as u16 } else { finish(v - zi) }
