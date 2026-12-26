@@ -68,6 +68,8 @@ pub fn run_layers(
         layers.resize(s.layer + 1, vec![]);
         if bytes[s.to] == 1 {
             layers[s.layer] = data[s.to].iter().map(|&x| x as u8).collect();
+        } else if s.shape.bytes == 2 {
+            layers[s.layer] = data[s.to].iter().flat_map(|x| x.to_le_bytes()).collect();
         }
     }
     Ok(layers)
@@ -82,12 +84,14 @@ pub fn run_tensors(
 ) -> Result<(Vec<Vec<u16>>, Vec<u32>)> {
     // Tensors as `[y][x][channel]`; 16 bits hold every value there is.
     let mut data: Vec<Vec<u16>> = Vec::new();
-    let mut bytes = vec![1; l.tensors.len()];
+    let width = l.steps.first().map_or(1, |s| s.shape.bytes);
+    let mut bytes = vec![width; l.tensors.len()];
     for (i, t) in l.tensors.iter().enumerate() {
         let (h, w, d) = t.size;
         let n = h as usize * w as usize * d as usize;
         data.push(match inputs.get(i) {
-            Some(x) if x.len() != n => fail!("input {i} has {} bytes, expected {h}x{w}x{d}", x.len()),
+            Some(x) if x.len() != n * width as usize => fail!("input {i} has {} bytes, expected {h}x{w}x{d}", x.len()),
+            Some(x) if width == 2 => x.chunks_exact(2).map(|v| u16::from_le_bytes([v[0], v[1]])).collect(),
             Some(x) => x.iter().map(|&x| x.into()).collect(),
             None => vec![0; n],
         });
@@ -197,7 +201,7 @@ fn one(
     } else {
         &all[src0][..]
     };
-    let most = if raw(plan) || f.second.is_some() { 65535 } else { 255 };
+    let most = if s.bytes == 2 || raw(plan) || f.second.is_some() { 65535 } else { 255 };
     let relu = step.relu;
     let finish = |sum: i64| -> u16 {
         if let Some(table) = f.lut.as_deref() {
@@ -220,7 +224,7 @@ fn one(
             let signs = if s.kind == Kind::Sub { [1i64, -1i64] } else { [1i64, 1i64] };
             let mut sums = vec![0i64; data.len()];
             for ((&t, w), sign) in step.from.iter().zip(weights).zip(signs) {
-                let zero = l.tensors[t].range.quant()?.zero;
+                let zero = l.tensors[t].range.activation(s.bytes)?.zero;
                 let rt = l.resolve(t);
                 for (sum, &x) in sums.iter_mut().zip(&all[rt]) {
                     *sum += sign * (i64::from(x) - i64::from(zero)) * i64::from(w);
@@ -241,6 +245,10 @@ fn one(
             let z_in = i64::from(f.input.zero);
             data.iter()
                 .map(|&x| {
+                    if s.bytes == 2 {
+                        let u = shift(i64::from(x) - z_in, f.out.e1, r.first) * 2;
+                        return lut::eval_fixed_16(table, u);
+                    }
                     let u_q22 = lut::standalone_q22(i64::from(x) - z_in);
                     u16::from(lut::eval_fixed_8_q22(table, u_q22))
                 })

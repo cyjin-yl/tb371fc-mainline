@@ -122,10 +122,13 @@ impl Block {
     }
 
     /// Slots from the address on that an input block reads.
-    fn input(&self) -> Result<u64> {
+    fn input(&self, joint: bool) -> Result<u64> {
         let u = &self.0;
         let kind = u[2] as u32;
-        if kind == 0x88601 {
+        if joint {
+            if !matches!(kind, 0x88601 | 0x38601) || self.pair(16)? != u[17] {
+                fail!("check: invalid joint input block");
+            }
             // Add/Sub: `m` parts of `a` slots; the second tensor is checked by the caller.
             return Ok(u[18] * u[17] + self.pair(16)?);
         }
@@ -154,7 +157,16 @@ impl Block {
         }
         // Where the last group of a point ends, and what is left of a row for the columns.
         let depth = (groups - 1) * u[9] + slots;
-        let width = if point == 1 && groups > 1 { u[9] } else { u[15] / point.max(1) };
+        let wide = kind & 0x30000 == 0x30000;
+        if wide && (slots != 2 || point < 2 || !point.is_multiple_of(2)) {
+            fail!("check: 16-bit input needs two slots per point");
+        }
+        if wide && u.len() >= 35 && self.pair(34)? != 2 * self.pair(19)? {
+            fail!("check: 16-bit input row disagrees with its window");
+        }
+        let width = if groups > 1 && (point == 1 || wide && point == 2) {
+            u[9] / point
+        } else { u[15] / point.max(1) };
         let columns =
             self.parts((u[20] + 1, self.pair(19)?), (u[12], u[11]), (left, right), (point, width))?;
         // The rows are limited by the size of the tensor only.
@@ -163,7 +175,7 @@ impl Block {
     }
 
     fn constants(&self) -> Result<u64> {
-        if !matches!(self.0[2] as u32, 0x38401 | 0x8601 | 0x8a601 | 0xa601 | 0x8401 | 0x88401) {
+        if !matches!(self.0[2] as u32, 0x38401 | 0x88601 | 0x8601 | 0x8a601 | 0xa601 | 0x8401 | 0x88401) {
             fail!("check: unknown kind of constant block {:#x}", self.0[2]);
         }
         Ok(self.0[22] * self.0[13] + self.0[18] * self.0[9] + self.pair(16)?)
@@ -172,8 +184,14 @@ impl Block {
     /// Number of each slot from the address on that is written, as count and step of loops.
     fn output(&self) -> Result<[(u64, u64); 6]> {
         let u = &self.0;
-        if !matches!(u[2] as u32, 0xa209 | 0x9a09 | 0xa609 | 0xa601 | 0x38609 | 0x8609 | 0x8601 | 0x38601) {
+        if !matches!(u[2] as u32, 0x3a209 | 0x3a609 | 0x3a601 | 0xa209 | 0x9a09 | 0xa609 | 0xa601 | 0x38609 | 0x8609 | 0x8601 | 0x38601) {
             fail!("check: unknown kind of output block {:#x}", u[2]);
+        }
+        if matches!(u[2], 0x3a209 | 0x3a609 | 0x3a601) {
+            let row = self.pair(10)?;
+            if !row.is_multiple_of(2) || self.pair(17)? != row * self.pair(13)? * self.pair(15)? {
+                fail!("check: inconsistent 16-bit output tile");
+            }
         }
         // Count and step of each loop. The columns of a part are next to each other.
         Ok([
@@ -326,7 +344,7 @@ fn one(
             }
             // The format for few channels describes whole slots of 32 columns: a row can run into the
             // next one, which is written later, and the last one into the room after the tensor.
-            let runs_over = block.0[2] == 0x38609 && loops[1].0 * loops[1].1 > loops[4].1;
+            let runs_over = block.0[2] == 0x38609 && loops[1].0 > 1 && loops[1].0 * loops[1].1 > loops[4].1;
             let most = u64::from(region.size / 32) * if runs_over { 32 } else { 1 };
             // Go through all of them: each slot must be written once.
             let (map, real_slots, writers) = written
@@ -357,7 +375,7 @@ fn one(
                 }
                 starts.push(second);
             }
-            block.input()?
+            block.input(region.second.is_some())?
         }
         (what, n) => fail!("check: a block of {n} words for {what:?}"),
     };

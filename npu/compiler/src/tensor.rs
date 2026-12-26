@@ -7,15 +7,21 @@
 pub enum Form {
     /// `[y][group of 32 channels][x][32 channels]`
     Groups,
+    /// Same group order with two little-endian bytes per channel.
+    Groups16,
     /// `[channel][rows][slots * 32 columns]` for few channels. Everything that is
     /// not the image has the value `fill`; the image starts at `top` and `left`.
     Planes { rows: u32, slots: u32, top: u32, left: u32, fill: u8 },
 }
 
 impl Form {
+    pub(crate) fn bytes(self) -> usize {
+        if self == Form::Groups16 { 2 } else { 1 }
+    }
+
     pub fn size(&self, h: u32, w: u32, d: u32) -> usize {
         match *self {
-            Form::Groups => size(h, w, d),
+            Form::Groups | Form::Groups16 => size(h, w, d) * self.bytes(),
             Form::Planes { rows, slots, .. } => d as usize * rows as usize * slots as usize * 32,
         }
     }
@@ -23,7 +29,7 @@ impl Form {
     /// Panics if `nhwc` has not `h * w * d` bytes.
     pub fn from_nhwc(&self, nhwc: &[u8], h: u32, w: u32, d: u32) -> Vec<u8> {
         let Form::Planes { rows, slots, top, left, fill } = *self else {
-            return from_nhwc(nhwc, h, w, d);
+            return grouped(nhwc, h, w, d, self.bytes());
         };
         assert_eq!(nhwc.len(), h as usize * w as usize * d as usize);
         let mut out = vec![fill; self.size(h, w, d)];
@@ -62,15 +68,23 @@ fn each(h: u32, w: u32, d: u32, mut f: impl FnMut(usize, usize, usize)) {
 
 /// Panics if `nhwc` has not `h * w * d` bytes.
 pub fn from_nhwc(nhwc: &[u8], h: u32, w: u32, d: u32) -> Vec<u8> {
-    assert_eq!(nhwc.len(), h as usize * w as usize * d as usize);
-    let mut out = vec![0; size(h, w, d)];
-    each(h, w, d, |a, b, n| out[b..b + n].copy_from_slice(&nhwc[a..a + n]));
+    grouped(nhwc, h, w, d, 1)
+}
+
+fn grouped(nhwc: &[u8], h: u32, w: u32, d: u32, bytes: usize) -> Vec<u8> {
+    assert_eq!(nhwc.len(), h as usize * w as usize * d as usize * bytes);
+    let mut out = vec![0; size(h, w, d) * bytes];
+    each(h, w, d, |a, b, n| out[b * bytes..(b + n) * bytes].copy_from_slice(&nhwc[a * bytes..(a + n) * bytes]));
     out
 }
 
 /// Panics if `npu` has fewer than `size(h, w, d)` bytes.
 pub fn to_nhwc(npu: &[u8], h: u32, w: u32, d: u32) -> Vec<u8> {
-    let mut out = vec![0; h as usize * w as usize * d as usize];
-    each(h, w, d, |a, b, n| out[a..a + n].copy_from_slice(&npu[b..b + n]));
+    unpack(npu, h, w, d, 1)
+}
+
+pub(crate) fn unpack(npu: &[u8], h: u32, w: u32, d: u32, bytes: usize) -> Vec<u8> {
+    let mut out = vec![0; h as usize * w as usize * d as usize * bytes];
+    each(h, w, d, |a, b, n| out[a * bytes..(a + n) * bytes].copy_from_slice(&npu[b * bytes..(b + n) * bytes]));
     out
 }
