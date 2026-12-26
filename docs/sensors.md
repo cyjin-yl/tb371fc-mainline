@@ -148,7 +148,7 @@ cc -O2 -Wall -D_GNU_SOURCE -Iinclude -o hexagonrpcd hexagonrpcd/*.c libhexagonrp
 
 ## Tests on the tablet
 
-**Only with 0051 and 0052 in the running kernel.** Then undo the mask that protects the tablet until that time: `sudo systemctl unmask hexagonrpcd-sdsp iio-sensor-proxy`.
+**Only with 0051 and the probe ordering fix (0052 or v7.3.11 and later) in the running kernel.** Then undo the mask that protects the tablet until that time: `sudo systemctl unmask hexagonrpcd-sdsp iio-sensor-proxy`.
 
 `D` is the directory from `extract-sensors.sh`, `B` is the built `tb-sensors`, `H` our hexagonrpc package. Stop at the first step that fails. Steps 1 to 5 change nothing about the lid or power. Steps 1 and 2 have worked on the tablet; repeat step 2 with the new kernel.
 

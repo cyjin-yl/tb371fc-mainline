@@ -5,7 +5,7 @@ Shared hardware facts, the toolchain, device-testing rules and pitfalls are in [
 
 ## Base
 
-The kernel base is pinned in [`KERNEL_BASE`](KERNEL_BASE). It is now **v7.3.10**. Do not go below it: 7.3.4 to 7.3.9 freeze under memory load ([why](docs/hang-testing.md#the-cause)). On 2026-12-18, 7.4 is at rc7, and the 2026 LTS is most likely 7.4, so the series will be rebased to whichever release is announced as LTS. The reasons are in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
+The kernel base is pinned in [`KERNEL_BASE`](KERNEL_BASE). It is now **v7.3.11**. Keep v7.3.10 as the minimum: 7.3.4 to 7.3.9 freeze under memory load ([why](docs/hang-testing.md#the-cause)). On 2026-12-18, 7.4 is at rc7, and the 2026 LTS is most likely 7.4, so the series will be rebased to whichever release is announced as LTS. The reasons are in [docs/migration-from-6.12.md](docs/migration-from-6.12.md).
 
 ## Goal
 

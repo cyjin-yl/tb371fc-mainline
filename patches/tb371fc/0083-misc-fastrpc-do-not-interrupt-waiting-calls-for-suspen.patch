@@ -1,19 +1,18 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Dec 2026 18:00:00 +0000
 Subject: [PATCH] misc: fastrpc: do not interrupt waiting calls for suspend
 
 A server such as hexagonrpcd always has one call open in which it waits
-for the next request of the DSP. The freezer interrupts it at every system
-suspend. The ioctl returns -ERESTARTSYS, its context stays with the DSP,
-and after resume the system call starts again and sends the same request a
-second time. The sensor DSP of the Lenovo TB371FC then crashes at every
+for the next request of the DSP. Before upstream added interrupted-call tracking,
+the freezer interrupted it at every system suspend and the restarted
+system call sent the same request a second time. The sensor DSP of the Lenovo TB371FC then crashed at every
 resume, as soon as the tasks run again:
 
   Restarting tasks: Starting
   PDM: service 'sensor_process' crash: 'EX:sensor_process:0x1:frpc_dsp:...'
   remoteproc remoteproc0: crash detected in slpi: type fatal error
 
+Even with interrupted-call tracking, avoid a restart on suspend.
 Wait in a freezable state. The task is then frozen where it sleeps, and
 goes on waiting for the same answer after resume. An answer that arrives
 in between is not lost, it completes the wait.
@@ -26,14 +25,15 @@ Claude-Session: https://claude.ai/code/session_016M13J1pNT4QhHQpAWsQDx6
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/misc/fastrpc.c b/drivers/misc/fastrpc.c
+index e9a09ce..5e4b214 100644
 --- a/drivers/misc/fastrpc.c
 +++ b/drivers/misc/fastrpc.c
-@@ -1459,7 +1459,9 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
+@@ -1517,7 +1517,9 @@ static inline int fastrpc_wait_for_response(struct fastrpc_invoke_ctx *ctx,
  		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
  			err = -ETIMEDOUT;
  	} else {
 -		err = wait_for_completion_interruptible(&ctx->work);
-+		/* A restarted call would reach the DSP twice */
++		/* Keep the same wait across suspend */
 +		err = wait_for_completion_state(&ctx->work,
 +						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
  	}
