@@ -161,6 +161,36 @@ void pointwise(ggml_backend_t npu, ggml_backend_t cpu) {
     ggml_free(ctx);
 }
 
+// Shape-based scheduling cannot see the activation range. Reuse a graph with
+// in-place output so the fallback must preserve unread inputs.
+void wide_activations(ggml_backend_t npu, ggml_backend_t cpu) {
+    constexpr int m = 32;
+    for (auto unary : {ggml_relu_inplace, ggml_gelu_inplace, ggml_silu_inplace}) {
+        auto *ctx = ggml_init({4 << 20, nullptr, true});
+        auto *x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, m);
+        auto *out = unary(ctx, x);
+        auto *g = ggml_new_graph(ctx);
+        ggml_build_forward_expand(g, out);
+        auto *buf = ggml_backend_alloc_ctx_tensors(ctx, cpu);
+        CHECK(buf && x->data == out->data && ggml_backend_supports_op(npu, out));
+        auto *p = static_cast<float *>(x->data);
+        for (float peak : {70000.0f, std::nextafter(65536.0f, 70000.0f)}) {
+            std::fill_n(p, m * n, -1.0f);
+            p[0] = peak;
+            p[m * n - 1] = -peak;
+            CHECK(ggml_backend_graph_compute(npu, g) == GGML_STATUS_SUCCESS);
+            CHECK(p[0] == peak && p[m * n - 1] == 0.0f);
+            const float expected = unary == ggml_relu_inplace   ? 0.0f
+                                   : unary == ggml_gelu_inplace ? -0.158808f
+                                                                : -0.268941f;
+            CHECK(std::abs(p[1] - expected) < 1e-5f);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    std::puts("wide in-place RELU GELU SILU passed");
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2 || (argc == 3 && !std::strcmp(argv[2], "verify")));
     const bool verify = argc == 3;
@@ -177,6 +207,7 @@ int main(int argc, char **argv) {
         exercise(reg, npu, cpu, fmt, 1, verify, true);
     }
     pointwise(npu, cpu);
+    wide_activations(npu, cpu);
     ggml_backend_free(npu);
     ggml_backend_free(cpu);
     ggml_backend_unload(reg);

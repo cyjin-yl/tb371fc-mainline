@@ -61,6 +61,20 @@ bool supports(ggml_backend_dev_t, const ggml_tensor *t) {
            b->type == GGML_TYPE_F32 && ggml_are_same_shape(b, t);
 }
 
+// The scheduler sees the shape before it knows the input values. Preserve
+// the whole row distribution in F32 when a tensor exceeds the compiler range.
+void host_activation(ggml_unary_op op, const float *x, float *out, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const float v = x[i];
+        if (op == GGML_UNARY_OP_RELU)
+            out[i] = std::max(v, 0.0f);
+        else if (op == GGML_UNARY_OP_SILU)
+            out[i] = v / (1.0f + std::exp(-v));
+        else
+            out[i] = 0.5f * v * (1.0f + std::tanh(0.79788456f * v * (1.0f + 0.044715f * v * v)));
+    }
+}
+
 bool execute(Stream &s, ggml_tensor *t) {
     const auto *a = t->src[0], *b = t->src[1];
     const uint32_t m = t->ne[1], n = t->ne[0];
@@ -82,10 +96,15 @@ bool execute(Stream &s, ggml_tensor *t) {
                           : op == GGML_UNARY_OP_SILU ? NPUC_SILU
                                                      : NPUC_RELU;
         float peak = 0.125f;
-        for (size_t i = 0; i < nx; ++i)
+        for (size_t i = 0; i < nx; ++i) {
+            if (!std::isfinite(x[i]) || std::abs(x[i]) > 65536.0f) {
+                host_activation(op, x, static_cast<float *>(t->data), nx);
+                return true;
+            }
             peak = std::max(peak, std::abs(x[i]));
-        // Cache ranges at quarter-octave intervals instead of rounding up by as much as 2x.
-        const float radius = std::exp2(std::ceil(std::log2(peak) * 4) / 4);
+        }
+        // Roundoff in log2 can otherwise put a peak just above a bucket outside its range.
+        const float radius = std::max(peak, std::exp2(std::ceil(std::log2(peak) * 4) / 4));
         plan = npuc_compile_lut_activation(s.cache, kind, m, n, radius);
     } else {
         const auto op = t->op == GGML_OP_ADD ? NPUC_ADD : t->op == GGML_OP_SUB ? NPUC_SUB : NPUC_MUL;
