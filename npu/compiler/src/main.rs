@@ -655,6 +655,20 @@ mod tests {
     }
 
     #[test]
+    fn wide_maxpool_padding_cannot_win_over_a_negative_input() {
+        let g = parse("a16w8\ninput size=1,1,1 range=-1,1\nmaxpool kernel=3,3 stride=1,1 padding=same", Path::new(".")).unwrap();
+        let (l, plans) = g.steps().unwrap();
+        let input = 10000u16.to_le_bytes();
+        let got = run_plans(&l, &plans, &[input.to_vec()], Rounding::default()).unwrap();
+        assert_eq!(got, input);
+        let c = g.compile().unwrap();
+        let r = c.relocations.iter().find(|r| matches!(r.buffer, npuc::network::Buffer::Input(_))).unwrap();
+        // Word 31 of the input block is the device padding code.
+        let pad = c.at(r.chunk, r.place) + (31 - 4) * 4;
+        assert_eq!(&c.file[pad..pad + 4], &0u32.to_le_bytes());
+    }
+
+    #[test]
     fn wide_relu_preserves_nonnegative_codes_and_clips_negative_values() {
         for (range, expected) in [("0,1", [0, 1, 32768, 65535]), ("-1,3", [16384, 16384, 32768, 65535])] {
             let text = format!("a16w8\ninput size=1,1,4 range={range}\nrelu out_range={range}");

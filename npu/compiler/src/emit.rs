@@ -1057,7 +1057,7 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
     i[29] = p.nin - 1;
     if s.kind != Kind::Max {
         let zi = j.f.out.zi as u32;
-        i[31] = (zi | zi << 8) & 0xffff;
+        i[31] = if j.output_bytes == 2 { zi & 0xffff } else { (zi | zi << 8) & 0xffff };
     }
     (i[32], i[33]) = (w * together, w * together);
     i[34] = pair(z.window - 1);
@@ -1070,7 +1070,6 @@ fn blocks(j: &Job) -> Result<Vec<Block>> {
         for k in 9..=15 { i[k] *= 2; }
         i[16] = pair(1);
         i[17] = 2;
-        i[31] = j.f.out.zi as u32 & 0xffff;
         i[32] *= 2;
         i[33] *= 2;
         i[34] = pair(2 * z.window - 1);

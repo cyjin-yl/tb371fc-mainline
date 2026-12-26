@@ -638,7 +638,7 @@ stride-1, or `257x87x16` 3x3 stride-1 underflow their input stream and stall fir
 
 **Depthwise stream coverage (Wave 6).** For the 64×64×16, stride-2, 3×3 depthwise layer the old `yt=6` produces six output parts. The last row needs `(36-1)*2+3 = 73` rows but the five 14-row DMA parts supply 70. The single-group, single-strip exception let this pass. Automatic planning now requires `my*Y >= (ny*yt-1)*sh+kh` for every depthwise candidate. With `yt=5`, six 12-row parts supply 72 rows and 35 output rows require 71. Forced short plans can be compiled offline for comparison. The device loader refuses them.
 
-The old automatic plan for MobileNet v1 0.25 (128×128) still encodes as `2378003a666164a9` when forced. The earlier sample plan was `7affb555f9d28d63`. The corrected automatic plan `aa462e5c01a7e3bd` ran in 1.957 ms on an all-zero input with 0 of 1,001 raw bytes different and no firmware stall.
+The old automatic plan for MobileNet v1 0.25 (128×128) still encodes as `2378003a666164a9` when forced. The earlier sample plan was `7affb555f9d28d63`. The corrected automatic plan `aa462e5c01a7e3bd` ran in 1.974 ms on an all-zero input with 0 of 1,001 raw bytes different and no firmware stall.
 **Input depth-group slicing (for `D > 32` / `> 1,024` channels).** For a chunk reading `d <= 32` depth groups
 starting at `in_group` out of an intermediate tensor with `in_groups` total depth groups, setting the input
 transfer block address offset to `in_group * w * 32` bytes, `u[15] = w * in_groups` (and `u[13] = step * w * in_groups`,
@@ -1072,10 +1072,10 @@ The LUT input is signed Q22. Take the upper 16 bits of its within-segment fracti
 
 | Blocks | Activation | File hash | First-step cosine | Max abs error | Bytes checked over 20 steps | ms/step | tokens/s |
 |---:|---|---|---:|---:|---:|---:|---:|
-| 1 | A8W8 | `d2b0d89ff7f8e34d` | 0.999902308 | 0.022271752 | 1,920 | 1.157602 | 863.855 |
-| 1 | A16W8 | `c1812ad97a3a86e0` | 1.000000000 | 0.000093699 | 3,840 | 1.239435 | 806.819 |
-| 2 | A8W8 | `f469dae5dba70f51` | 0.999894679 | 0.022452176 | 3,200 | 1.886634 | 530.044 |
-| 2 | A16W8 | `d06a5eb9d5c4c248` | 0.999999881 | 0.000120461 | 6,400 | 1.870579 | 534.594 |
+| 1 | A8W8 | `d2b0d89ff7f8e34d` | 0.999902308 | 0.022271752 | 1,920 | 1.290352 | 774.982 |
+| 1 | A16W8 | `3f02402f45d59560` | 1.000000000 | 0.000093699 | 3,840 | 1.981525 | 504.662 |
+| 2 | A8W8 | `f469dae5dba70f51` | 0.999894679 | 0.022452176 | 3,200 | 2.239510 | 446.526 |
+| 2 | A16W8 | `5c66708a0a7de948` | 0.999999881 | 0.000120461 | 6,400 | 2.612186 | 382.821 |
 
 Each step runs one file (31 or 56 NPU layers). Latency includes NHWC packing, submission, wait, readback and state transfer. It excludes compilation, loading, output poisoning and reference evaluation. The host feeds the 32-channel result back as the next embedding and replaces each block's cached K and V. All bytes including the cache matched the software NPU reference. Accuracy compares the first output embedding against independent FP32 arithmetic with the same deterministic projections. The cosine rounds to nine decimal places. This measures a two-token sliding window with synthetic embeddings and no vocabulary projection or sampling.
 
