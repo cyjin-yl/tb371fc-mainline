@@ -6,6 +6,7 @@ use crate::emit::{self, ADDRESS_WORD, Factors, GAP_WORD, Job, Piece, Role};
 use crate::few;
 use crate::graph::{Graph, Kind, Shape};
 use crate::lower::{Lowered, Place, lower};
+use crate::lut;
 use crate::plan::{self, Geometry, LayerPlan, Schedule};
 use crate::quant::{self, Means, Output};
 use crate::tensor::Form;
@@ -132,14 +133,31 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
     let si = f64::from(input.scale);
     let few = plan.and_then(|p| p.few);
     let mut f =
-        Factors { input, out: Output::same(input), second: None, means: vec![] };
+        Factors { input, out: Output::same(input), second: None, means: vec![], lut: None };
     if let Some(w) = &step.weights {
         let zw = w.range.quant()?;
         if !(0..=255).contains(&zw.zero) {
             fail!("the weight range must include 0");
         }
         let unit = si * f64::from(zw.scale);
-        if let Some(few) = few {
+        if let Some((func, Some(pre))) = &step.lut {
+            if few.is_some() {
+                fail!("fused conv+lut is not supported with form=few");
+            }
+            // 0x57800000 applies a 2x pre-scale (K = 0x800000 = 2 * 2^22), so u_lut = 2 * (sum >> e1)
+            // and each LUT segment spans dx = 512 * 2^e1 * unit.
+            let largest = f64::from(pre.min.abs().max(pre.max.abs())) / unit;
+            let mut e1 = 1u32;
+            while (largest / f64::from(1u32 << (e1 - 1))).floor() > 32767.0 {
+                e1 += 1;
+                if e1 > 26 {
+                    fail!("conv+lut pre-activation range is too large for input and weight ranges");
+                }
+            }
+            let dx = 512.0 * f64::from(1u32 << e1) * unit;
+            f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, None)?));
+            f.out = Output { zi: input.zero, zw: zw.zero, zo: 128, e1, e2: 8, m: 1 };
+        } else if let Some(few) = few {
             let middle = to.quant16()?;
             f.out = Output::new(unit, input.zero, zw.zero, to, middle)?;
             if !few.raw {
@@ -156,7 +174,7 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
             let m = Means::new(&step.shape, input)?;
             (f.out, f.means) = (m.out, m.weights);
         }
-        Kind::Add => {
+        Kind::Add | Kind::Sub => {
             let scales = [from.quant()?.scale, l.tensors[step.from[1]].range.quant()?.scale];
             let w = match plan.and_then(|p| p.add) {
                 Some(a) => a.weights,
@@ -169,6 +187,17 @@ pub(crate) fn factors(l: &Lowered, i: usize, plan: Option<&LayerPlan>, bytes: u3
             }
             let unit = f64::from(scales[0].max(scales[1])) / f64::from(w[0].max(w[1]));
             f.out = Output::new(unit, 0, 0, to, out)?;
+        }
+        Kind::Mul => {
+            let qb = l.tensors[step.from[1]].range.quant()?;
+            let unit = si * f64::from(qb.scale);
+            f.out = Output::new_mul(unit, input.zero, qb.zero, out)?;
+        }
+        Kind::Lut => {
+            let Some((func, None)) = &step.lut else { fail!("lut step missing function") };
+            let dx = 8.0 * si;
+            f.lut = Some(Box::new(lut::fit_8bit(func, dx, to, Some(input.zero))?));
+            f.out = Output { zi: input.zero, zw: 0, zo: 128, e1: 0, e2: 8, m: 1 };
         }
         _ if bytes == 2 || from != to => f.out = Output::new(si, input.zero, 0, to, out)?,
         _ => {}
@@ -200,13 +229,29 @@ impl Memory {
         Memory(l.tensors.iter().map(one).collect())
     }
 
+    fn entry(&self, l: &Lowered, t: usize) -> Result<(u32, u32)> {
+        let root = l.resolve(t);
+        let Some((stride, bytes)) = self.0[root] else { fail!("a tensor is read too early") };
+        if root != t {
+            if bytes != 1 || stride != l.tensors[root].size.1 {
+                fail!("zero-copy spatial reshape requires 8-bit exact-width source tensor");
+            }
+            Ok((l.tensors[t].size.1, 1))
+        } else {
+            Ok((stride, bytes))
+        }
+    }
+
     /// The shape of step `i` with this memory.
     pub fn shape(&self, l: &Lowered, i: usize) -> Result<Shape> {
         let s = &l.steps[i];
-        let Some((stride, bytes)) = self.0[s.from[0]] else { fail!("a tensor is read too early") };
-        if s.from.iter().any(|&t| self.0[t] != self.0[s.from[0]]) {
-            fail!("the inputs of an add have rows of different length in memory");
+        let first = self.entry(l, s.from[0])?;
+        for &t in &s.from[1..] {
+            if self.entry(l, t)? != first {
+                fail!("the inputs of an elementwise op have rows of different length in memory");
+            }
         }
+        let (stride, bytes) = first;
         Ok(Shape { stride, bytes, ..s.shape })
     }
 
@@ -247,14 +292,25 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
         if step.scatter.is_some() {
             fail!("the form for few channels cannot write a scattered output");
         }
-        let t = step.from[0];
+        if step.relu || step.lut.is_some() {
+            fail!("the form for few channels does not support fused relu or lut");
+        }
+        let t = l.resolve(step.from[0]);
+        // The runner packs planes using the original network input dimensions.
+        if l.tensors[t].size != l.tensors[step.from[0]].size {
+            fail!("form=few cannot pack a spatially reshaped input");
+        }
         if !matches!(l.tensors[t].place, Place::Input(_)) || l.readers(t).count() > 1 {
             fail!("the form for few channels must be the only one that reads an input of the network");
         }
     }
+    let in_groups = up(l.tensors[step.from[0]].size.2, 32);
+    // Wave-4 P2 fix #2: fail closed on 16-bit depth-group slicing until 16-bit chunking is verified.
+    if shape.bytes == 2 && (step.in_group != 0 || in_groups > shape.groups_in()) {
+        fail!("16-bit tensors do not support >1024-channel depth-group slicing");
+    }
     memory.write(l, i, &plan, &geo)?;
     let f = factors(l, i, Some(&plan), shape.bytes)?;
-    let in_groups = up(l.tensors[step.from[0]].size.2, 32);
     let groups = up(l.tensors[step.to].size.2, 32);
     let (out_h, out_w) = match step.scatter {
         Some(sc) => ((geo.written - 1) * sc.sy + sc.py + 1, sc.target_w),
@@ -265,7 +321,7 @@ pub fn job<'a>(l: &'a Lowered, memory: &mut Memory, i: usize, plan: LayerPlan) -
             fail!("a tensor is larger than {} MiB", MAX_TENSOR >> 20);
         }
     }
-    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, in_groups, groups, scatter: step.scatter })
+    Ok(Job { shape, weights: step.weights.as_deref(), plan, geo, f, in_groups, groups, scatter: step.scatter, relu: step.relu })
 }
 
 /// Code and transfer blocks of a layer.
@@ -278,13 +334,19 @@ pub fn code(j: &Job) -> Result<Vec<Parts>> {
     Ok(emit::pieces(j)?.into_iter().map(one).collect())
 }
 
-/// Constants of the two inputs of an add; `swap`: the second one is first in memory.
+/// Constants of the two inputs of an add or sub; `swap`: the second one is first in memory.
 fn add_constants(l: &Lowered, i: usize, weights: [u32; 2], swap: bool) -> Result<(Vec<u8>, Vec<u8>)> {
     let step = &l.steps[i];
-    let mut zero = 0i64;
-    for (t, w) in step.from.iter().zip(weights) {
-        zero -= i64::from(l.tensors[*t].range.quant()?.zero) * i64::from(w);
-    }
+    let za = i64::from(l.tensors[step.from[0]].range.quant()?.zero);
+    let zb = i64::from(l.tensors[step.from[1]].range.quant()?.zero);
+    let zero = if step.shape.kind == Kind::Sub {
+        if swap {
+            fail!("native sub requires first operand to precede second operand in memory");
+        }
+        zb * i64::from(weights[1]) - za * i64::from(weights[0])
+    } else {
+        -(za * i64::from(weights[0]) + zb * i64::from(weights[1]))
+    };
     let Ok(zero) = i32::try_from(zero) else { fail!("the zero points are too large") };
     let mut bias = zero.to_le_bytes().repeat(32);
     bias.resize(256, 0);
@@ -320,6 +382,7 @@ fn constants(j: &Job) -> Result<(Vec<u8>, Vec<u8>)> {
         return Ok((vec![], match s.kind {
             Kind::Average => one,
             Kind::AveragePadded => mean_table(j),
+            Kind::Lut => vec![0x80u8; 1024],
             _ => vec![],
         }));
     };
@@ -406,7 +469,8 @@ impl Between {
 }
 
 /// The lowest free place for each tensor, in the order in which they are written.
-fn find_places(tensors: &[Between]) -> Vec<usize> {
+/// `after` holds `(a, b)` pairs with `a < b` that require `places[b] >= places[a] + room[a]` (for `Sub`).
+fn find_places(tensors: &[Between], after: &[(usize, usize)]) -> Vec<usize> {
     let mut places: Vec<usize> = Vec::new();
     for (i, t) in tensors.iter().enumerate() {
         let mut used: Vec<(usize, usize)> = (0..i)
@@ -414,7 +478,12 @@ fn find_places(tensors: &[Between]) -> Vec<usize> {
             .map(|k| (places[k], places[k] + tensors[k].room))
             .collect();
         used.sort_unstable();
-        let mut at = 0usize;
+        let mut at = after
+            .iter()
+            .filter(|&&(_, b)| b == i)
+            .map(|&(a, _)| (places[a] + tensors[a].room).next_multiple_of(1024))
+            .max()
+            .unwrap_or(0);
         for (from, to) in used {
             if at + t.room > from {
                 at = at.max(to.next_multiple_of(1024));
@@ -443,8 +512,11 @@ fn check_places(places: &[usize], tensors: &[Between]) -> Result<()> {
 /// The plan that [`compile`] takes for step `i`.
 pub fn choose(l: &Lowered, memory: &Memory, i: usize) -> Result<LayerPlan> {
     let shape = memory.shape(l, i)?;
-    if shape.kind == Kind::Add {
+    if matches!(shape.kind, Kind::Add | Kind::Sub) {
         return add_plan(l, i);
+    }
+    if matches!(shape.kind, Kind::Mul | Kind::Lut) {
+        return plan::choose_mul(&shape);
     }
     // Only the operations that read rows know what to do with extra columns.
     let to = l.steps[i].to;
@@ -452,9 +524,15 @@ pub fn choose(l: &Lowered, memory: &Memory, i: usize) -> Result<LayerPlan> {
     let exact = scatter.is_some()
         || l.tensors[to].place == Place::Output
         || l.steps.iter().filter(|s| s.to == to).count() > 1
-        || l.readers(to).any(|s| s.shape.kind == Kind::Add);
+        || l.tensors.iter().any(|t| t.alias == Some(to))
+        || l.readers(to).any(|s| matches!(s.shape.kind, Kind::Add | Kind::Sub | Kind::Mul | Kind::Lut));
     let single_col = scatter.is_some_and(|sc| sc.sx > 1);
-    plan::choose_with(&shape, exact, single_col)
+    if l.steps[i].lut.is_some() && shape.kind == Kind::Conv {
+        // Fused Conv+LUT uses verified 2804 (0x1550bf) in Schedule A/B; avoid Schedule C/D (k*dn == 1).
+        plan::choose_conv_ab(&shape, exact, single_col)
+    } else {
+        plan::choose_with(&shape, exact, single_col)
+    }
 }
 
 /// Compile with the choices of [`choose`].
@@ -592,27 +670,40 @@ pub fn compile_order(
     // for each layer of the file the ones that it reads and writes.
     let mut between: Vec<Between> = Vec::new();
     let mut number: Vec<Option<usize>> = vec![None; l.tensors.len()];
-    let mut uses: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+    let mut uses: Vec<(Option<usize>, Option<usize>, Option<usize>)> = Vec::new();
+    let mut sub_order: Vec<(usize, usize)> = Vec::new();
     for (i, step) in l.steps.iter().enumerate() {
         let mut one = || -> Result<()> {
             let j = job(l, &mut memory, i, plans[i])?;
             let new = emit::pieces(&j)?;
             let count = new.len();
-            let mut from = number[step.from[0]];
+            let mut from = number[l.resolve(step.from[0])];
+            let from2 = step.from.get(1).and_then(|&t| number[l.resolve(t)]);
+            if step.shape.kind == Kind::Sub {
+                if let (Some(a), Some(b)) = (from, from2) {
+                    if a < b {
+                        sub_order.push((a, b));
+                    }
+                }
+            }
             for (k, piece) in new.into_iter().enumerate() {
                 let at = pieces.len();
                 if k == 0 {
-                    for n in step.from.iter().filter_map(|&t| number[t]) {
+                    for n in step.from.iter().filter_map(|&t| number[l.resolve(t)]) {
                         between[n].to = at;
                         if let Some(a) = &j.plan.add {
                             let read = plan::add_slots(&j.shape, a) as usize * 32;
+                            between[n].room = between[n].room.max(read);
+                        } else if matches!(j.shape.kind, Kind::Mul | Kind::Lut) {
+                            let read = plan::mul_slots(&j.shape) as usize * 32;
                             between[n].room = between[n].room.max(read);
                         }
                     }
                 } else if let Some(n) = from {
                     between[n].to = at;
                 }
-                let real = if k + 1 < count || j.shape.kind == Kind::Add {
+                let flat_out = matches!(j.shape.kind, Kind::Add | Kind::Sub | Kind::Mul | Kind::Lut);
+                let real = if k + 1 < count || flat_out {
                     piece.written
                 } else if let Some(sc) = step.scatter {
                     let b = if j.plan.few.is_some_and(|f| f.raw) { 2 } else { 1 };
@@ -638,7 +729,7 @@ pub fn compile_order(
                     number[step.to] = Some(between.len() - 1);
                     number[step.to]
                 };
-                uses.push((from, to));
+                uses.push((from, if k == 0 { from2 } else { None }, to));
                 from = to;
                 pieces.push((i, piece));
             }
@@ -652,7 +743,7 @@ pub fn compile_order(
         fail!("{count} layers in the file, the largest known number is {MAX_LAYERS}");
     }
     let places = match choices.places {
-        None => find_places(&between),
+        None => find_places(&between, &sub_order),
         Some(p) => p.to_vec(),
     };
     check_places(&places, &between)?;
@@ -672,22 +763,25 @@ pub fn compile_order(
     let left = left.collect();
     let intermediate_size = ends.max().unwrap_or(0).next_multiple_of(4096);
 
-    // An add reads both tensors from the address of the first one in memory.
+    // Add and Sub read both tensors from the address of the first one in memory.
     let mut swapped = vec![false; l.steps.len()];
     for (at, (i, piece)) in pieces.iter_mut().enumerate() {
         let step = &l.steps[*i];
-        if step.shape.kind != Kind::Add {
+        if !matches!(step.shape.kind, Kind::Add | Kind::Sub) {
             continue;
         }
-        let (Some(a), Some(b)) = (number[step.from[0]], number[step.from[1]]) else {
-            fail!("the inputs of an add must be tensors between layers");
+        let (Some(a), Some(b)) = (number[l.resolve(step.from[0])], number[l.resolve(step.from[1])]) else {
+            fail!("the inputs of an add/sub must be tensors between layers");
         };
         let gap = places[a].abs_diff(places[b]);
         if gap < piece.room || gap % 32 != 0 {
-            fail!("the inputs of an add are too close to each other in memory");
+            fail!("the inputs of an add/sub are too close to each other in memory");
         }
         piece.blocks[0].words[GAP_WORD] = gap as u32 / 32;
         swapped[*i] = places[b] < places[a];
+        if step.shape.kind == Kind::Sub && swapped[*i] {
+            fail!("native sub requires first operand to precede second operand in memory");
+        }
         uses[at].0 = Some(if swapped[*i] { b } else { a });
     }
 
@@ -715,16 +809,20 @@ pub fn compile_order(
     }
     data.resize(data.len().next_multiple_of(4096), 0);
 
-    let input_count = l.tensors.iter().filter(|t| matches!(t.place, Place::Input(_))).count();
+    let input_count = l
+        .tensors
+        .iter()
+        .filter(|t| t.alias.is_none() && matches!(t.place, Place::Input(_)))
+        .count();
     let mut input_forms = vec![Form::Groups; input_count];
     for (s, j) in l.steps.iter().zip(&jobs) {
-        if let (Place::Input(i), Schedule::Few) = (l.tensors[s.from[0]].place, j.plan.schedule) {
+        if let (Place::Input(i), Schedule::Few) = (l.tensors[l.resolve(s.from[0])].place, j.plan.schedule) {
             input_forms[i] = few::form(j)?;
         }
     }
     let output_size = pieces[count - 1].1.room;
     let last_job = &jobs[pieces[count - 1].0];
-    let output_real = if last_job.shape.kind == Kind::Add {
+    let output_real = if matches!(last_job.shape.kind, Kind::Add | Kind::Sub | Kind::Mul | Kind::Lut) {
         pieces[count - 1].1.written
     } else {
         (last_job.shape.oh * last_job.geo.ox * last_job.groups * 32) as usize
@@ -767,20 +865,25 @@ pub fn compile_order(
                 offsets.push((b.channel, offset));
                 let mut writes = None;
                 let (buffer, value) = match (b.role, uses[i]) {
-                    (Role::Input, (Some(n), _)) => {
-                        let in_slice = if number[s.from[0]] == Some(n) {
+                    (Role::Input, (Some(n), _, _)) => {
+                        let in_slice = if number[l.resolve(s.from[0])] == Some(n) {
                             s.in_group * jobs[*step].shape.stride * 32
                         } else {
                             0
                         };
                         (Buffer::Intermediate, places[n] as u32 + in_slice)
                     }
-                    (Role::Input, _) => match l.tensors[s.from[0]].place {
+                    (Role::Input, _) => match l.tensors[l.resolve(s.from[0])].place {
                         Place::Input(n) => (Buffer::Input(n), 0),
                         _ => fail!("a tensor is read too early"),
                     },
-                    (Role::Output, (_, None)) => (Buffer::Output, 0),
-                    (Role::Output, (_, Some(n))) => {
+                    (Role::Input2, (_, Some(n), _)) => (Buffer::Intermediate, places[n] as u32),
+                    (Role::Input2, _) => match l.tensors[l.resolve(s.from[1])].place {
+                        Place::Input(n) => (Buffer::Input(n), 0),
+                        _ => fail!("a tensor is read too early"),
+                    },
+                    (Role::Output, (_, _, None)) => (Buffer::Output, 0),
+                    (Role::Output, (_, _, Some(n))) => {
                         let slice = if number[s.to] == Some(n) { slice } else { 0 };
                         writes = Some((n, slice));
                         (Buffer::Intermediate, places[n] as u32 + slice)
@@ -791,16 +894,30 @@ pub fn compile_order(
                 let place = blocks_at + offset + ADDRESS_WORD as u32 * 4;
                 relocations.push(Relocation { buffer, chunk: number_of_chunk, place, value, writes });
                 let (what, start, size) = match b.role {
-                    // An add reads whole parts; there is room for them after the tensor.
+                    // Add/Sub/Mul/Lut read whole chunks; there is room for them after the tensor.
                     Role::Input => match uses[i].0 {
-                        Some(n) if s.shape.kind == Kind::Add => {
-                            let room = s.from.iter().filter_map(|&t| number[t]).map(|k| between[k].room as u32).min().unwrap_or(between[n].room as u32);
+                        Some(n) if matches!(s.shape.kind, Kind::Add | Kind::Sub) => {
+                            let room = s.from.iter().filter_map(|&t| number[l.resolve(t)]).map(|k| between[k].room as u32).min().unwrap_or(between[n].room as u32);
                             (Use::Read, value, room)
+                        }
+                        Some(n) if matches!(s.shape.kind, Kind::Mul | Kind::Lut) => {
+                            (Use::Read, places[n] as u32, between[n].room as u32)
                         }
                         Some(n) => (Use::Read, places[n] as u32, between[n].written as u32),
                         None => {
-                            let (h, w, d) = l.tensors[s.from[0]].size;
-                            (Use::Read, 0, input_forms[s.from[0]].size(h, w, d) as u32)
+                            let root = l.resolve(s.from[0]);
+                            let (h, w, d) = l.tensors[root].size;
+                            let Place::Input(idx) = l.tensors[root].place else { fail!("expected input") };
+                            (Use::Read, 0, input_forms[idx].size(h, w, d) as u32)
+                        }
+                    },
+                    Role::Input2 => match uses[i].1 {
+                        Some(n) => (Use::Read, places[n] as u32, between[n].room as u32),
+                        None => {
+                            let root = l.resolve(s.from[1]);
+                            let (h, w, d) = l.tensors[root].size;
+                            let Place::Input(idx) = l.tensors[root].place else { fail!("expected input") };
+                            (Use::Read, 0, input_forms[idx].size(h, w, d) as u32)
                         }
                     },
                     Role::Output => {
@@ -812,8 +929,8 @@ pub fn compile_order(
                     Role::Bias => (Use::Constant, data_at[*step][0].0, data_at[*step][0].1),
                     Role::Weights => (Use::Constant, data_at[*step][1].0, data_at[*step][1].1),
                 };
-                let second = (b.role == Role::Input && s.shape.kind == Kind::Add)
-                    .then(|| s.from.iter().filter_map(|&t| number[t]).map(|n| places[n] as u32).max())
+                let second = (b.role == Role::Input && matches!(s.shape.kind, Kind::Add | Kind::Sub))
+                    .then(|| s.from.iter().filter_map(|&t| number[l.resolve(t)]).map(|n| places[n] as u32).max())
                     .flatten();
                 regions.push(Region { what, start, size, second });
                 block_words.extend(&b.words);
@@ -859,7 +976,7 @@ pub fn compile_order(
     let mut table: Vec<u8> = Vec::new();
     let mut records = 0u32;
     let inputs = l.tensors.iter().filter_map(|t| match t.place {
-        Place::Input(i) => Some(Buffer::Input(i)),
+        Place::Input(i) if t.alias.is_none() => Some(Buffer::Input(i)),
         _ => None,
     });
     let inputs: Vec<Buffer> = inputs.collect();

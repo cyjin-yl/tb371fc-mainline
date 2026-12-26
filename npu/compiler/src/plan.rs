@@ -17,8 +17,10 @@ pub enum Schedule {
     D,
     /// Two layers for a first convolution with few input channels.
     Few,
-    /// Add works on a list of slots.
+    /// Add and Sub work on a list of slots.
     Add,
+    /// Mul and standalone 8-bit Lut work on 32-slot chunks.
+    Mul,
     /// The other operations have only one.
     Single,
 }
@@ -193,11 +195,16 @@ pub fn check(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
     if p.schedule == Schedule::Few {
         return few::check(s, p);
     }
-    if p.few.is_some() || p.add.is_some() != (s.kind == Kind::Add) {
+    let is_add_sub = matches!(s.kind, Kind::Add | Kind::Sub);
+    let is_mul_lut = matches!(s.kind, Kind::Mul | Kind::Lut);
+    if p.few.is_some() || p.add.is_some() != is_add_sub || (p.schedule == Schedule::Mul) != is_mul_lut {
         fail!("the plan is for another operation");
     }
     if let Some(a) = &p.add {
         return check_add(s, p, a);
+    }
+    if is_mul_lut {
+        return check_mul(s, p);
     }
     within("the width of the input", s.w, 224)?;
     let z = geometry(s, p)?;
@@ -334,7 +341,34 @@ fn check_add(s: &Shape, p: &LayerPlan, add: &Add) -> Result<Geometry> {
     Ok(Geometry::whole(s.stride, s.h))
 }
 
-/// Slots that an add writes, and reads of each input. Can be more than the tensor has.
+fn check_mul(s: &Shape, p: &LayerPlan) -> Result<Geometry> {
+    if *p != (LayerPlan { schedule: Schedule::Mul, ..ONE }) {
+        fail!("a mul/lut has no such choice");
+    }
+    if s.bytes != 1 {
+        fail!("this operation cannot read 16 bit values");
+    }
+    let slots = s.h * s.groups_in() * s.stride;
+    let chunks = up(slots, 32);
+    if chunks == 0 || chunks >= 1 << 16 {
+        fail!("mul/lut needs {chunks} 32-slot chunks, expected 1 to 65535");
+    }
+    Ok(Geometry::whole(s.stride, s.h))
+}
+
+/// Slots that a mul or standalone 8-bit lut reads and writes (multiple of 32 slots).
+pub(crate) fn mul_slots(s: &Shape) -> u32 {
+    (s.h * s.groups_in() * s.stride).next_multiple_of(32)
+}
+
+/// Choose the fixed plan for native elementwise Mul or standalone 8-bit Lut.
+pub fn choose_mul(s: &Shape) -> Result<LayerPlan> {
+    let p = LayerPlan { schedule: Schedule::Mul, ..ONE };
+    check(s, &p)?;
+    Ok(p)
+}
+
+/// Slots that an add or sub writes, and reads of each input. Can be more than the tensor has.
 pub(crate) fn add_slots(s: &Shape, a: &Add) -> u32 {
     (s.h * s.groups_in() * s.stride).next_multiple_of(a.a)
 }
@@ -482,12 +516,24 @@ pub fn choose(s: &Shape, exact: bool) -> Result<LayerPlan> {
     choose_with(s, exact, false)
 }
 
+/// Choose a Schedule A or B plan for fused Conv+LUT (which uses 2804 = 0x1550bf).
+pub fn choose_conv_ab(s: &Shape, exact: bool, single_col: bool) -> Result<LayerPlan> {
+    choose_filtered(s, exact, single_col, true)
+}
+
 /// Like [`choose`], optionally forcing `ow = 1` (`nx = s.ow`) for strided x-scatter output blocks.
 pub fn choose_with(s: &Shape, exact: bool, single_col: bool) -> Result<LayerPlan> {
+    choose_filtered(s, exact, single_col, false)
+}
+
+fn choose_filtered(s: &Shape, exact: bool, single_col: bool, ab_only: bool) -> Result<LayerPlan> {
     let conv = s.kind == Kind::Conv;
     // The best plan with one part in x, and with more: (work, cost, plan).
     let mut best: [Option<(u64, u64, LayerPlan)>; 2] = [None; 2];
     shapes(s, exact, single_col, &mut |p, z| {
+        if ab_only && !matches!(p.schedule, Schedule::A | Schedule::B) {
+            return;
+        }
         // All 29 samples with one group of channels on both sides have schedule C.
         if p.schedule == Schedule::D && s.groups_out() == 1 {
             return;

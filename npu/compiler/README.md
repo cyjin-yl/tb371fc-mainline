@@ -179,6 +179,40 @@ All 7 targeted Wave-4 micro-tests (`w4_dw_1152`, `w4_dw_1280_s2`, `w4_mp_1088`, 
 
 Hardware bring-up of U-Net 256 and DeepLabv3 513 also extended the Depthwise input-row coverage constraint in `src/plan.rs` to single-group (`D = 1`) stride-1 `ny > 1` layers (`my * Y >= (ny * yt - 1) * sh + kh`, preventing firmware `status 0x2712`). MobileNet v1 0.25 128x128 remains bit-identical to baseline (`hash 2378003a666164a9`).
 
+### Wave 5: output-LUT engine, native MUL/SUB/ReLU, and a pure-NPU transformer block (2026-12-26)
+
+Wave 5 adds a clean-room piecewise-cubic output-LUT subsystem (`src/lut.rs`): per-channel fitters and evaluators for up to 64 cubic segments, targeting the NPU230 LUT engine (`2c000000..2cfc0000`, `docs/npu-isa-sweep.md` §2.2). Each segment is packed into a 64-bit word (`18 + 16 + 15 + 15` bits): `C0` in [-131072, 131071], `C1` in [-32768, 32767], `C2` and `C3` in [-16384, 16383]. TFLite `GELU` is lowered through the documented EXP-minus-RSQRT decomposition, and native elementwise `MUL`/`SUB` with fused ReLU land through `src/plan.rs` (sweep §2.1, §2.3, §2.4). In `src/network.rs`, `choose()` (:509) routes `Kind::Lut` to `plan::choose_mul` (`src/plan.rs:365`) and LUT+Conv fusions to `plan::choose_conv_ab` (`src/plan.rs:520`). `examples/transformer.rs` demonstrates a pure-NPU transformer block that works around the missing `BATCH_MATMUL` with per-head 1x1 `CONV_2D` + `MUL`.
+
+All 12 single-input Wave-5 tests ran bit-exact on `/dev/accel/accel0` via `check` with the hash gate; the 7 two-input tests ran bit-exact via `run` + `reference` + `cmp -l` (the `check` subcommand panics on multi-input graphs at `src/main.rs:204`; workaround: `run` + `reference` + system `cmp -l`). Single-input times are in-run `check` milliseconds; two-input times are wall-clock **upper bounds** (best of three 20-run loops; standalone `run` walls ≈51.2 / 7.4 / 8.7 / 11.4 / 12.1 / 6.5 / 10.6 ms in the same order), not in-run NPU latencies:
+
+| Wave-5 test (single input, `check`) | Hash | Bytes verified vs software | Time for one run |
+|---|---|---|---|
+| `w5_conv_lut_1x1` (Conv + output LUT) | `e87a13e584828f66` | **0 of 2,048** differ, `result: equal` | **0.350 ms** |
+| `w5_conv_lut_3x3` | `23c6275a93899ce6` | **0 of 2,048** differ | **0.224 ms** |
+| `w5_lut_exp` | `8e54c50115bf53ee` | **0 of 2,048** differ | **0.265 ms** |
+| `w5_lut_gelu` (EXP-minus-RSQRT) | `a57c74e4c65d2552` | **0 of 8,192** differ | **0.257 ms** (0.365 ms standalone) |
+| `w5_lut_hswish` | `78094ef4554760d7` | **0 of 2,048** differ | **0.268 ms** |
+| `w5_lut_recip` | `412f040d9589bab4` | **0 of 2,048** differ | **0.289 ms** |
+| `w5_lut_rsqrt` | `cbbd46541268b980` | **0 of 2,048** differ | **0.214 ms** |
+| `w5_lut_sigmoid` | `84edd180d7cd4d2a` | **0 of 2,048** differ | **0.212 ms** |
+| `w5_lut_silu` | `ee96cb50b17490f9` | **0 of 512** differ | **0.280 ms** |
+| `w5_lut_tanh` | `0807b3f169f7d753` | **0 of 2,048** differ | **0.226 ms** |
+| `w5_mul_self` (native `MUL`) | `6da515c085461efa` | **0 of 4,096** differ | **0.264 ms** |
+| `w5_relu_fusion` | `303fd9376e68bd0d` | **0 of 2,048** differ | **0.271 ms** |
+
+| Wave-5 test (two inputs, `run` vs `reference`) | Hash | Bytes differ (`cmp -l`) | Wall-clock upper bound per run |
+|---|---|---|---|
+| `w5_bcast_reshape` (2D broadcast + reshape) | `61e58bebde8695bd` | **0** | **≈13.5 ms** |
+| `w5_mul_large` (large elementwise `MUL`) | `3a7bea039b9f11db` | **0** | **≈8.5 ms** |
+| `w5_mul_relu` (`MUL` + fused ReLU) | `855e4d2ab3f2f68c` | **0** | **≈5.0 ms** |
+| `w5_mul_se` (Squeeze-and-Excitation `MUL`) | `ae2efcf856ef73e0` | **0** | **≈8.0 ms** |
+| `w5_mul_small` | `65466e0dc98e2690` | **0** | **≈5.0 ms** |
+| `w5_sub` (native `SUB`) | `a2b3cc6559b0970c` | **0** | **≈6.0 ms** |
+| `w5_sub_relu` (`SUB` + fused ReLU) | `4ac68677e986a040` | **0** | **≈8.5 ms** |
+
+The pure-NPU transformer block ran **0 of 2,048** bytes differ against software across its three parts (hashes `a8e8b2ba14f4cbbb`, `284bbb556649af3d`, `75ff899c6d0bc7fa`); part times 0.827 / 2.032 / 1.771 ms, **4.629 ms** total. The SE-style GELU test (`w5_tflite_se_gelu`, unpinned, hash `922188fa1621b186`) passed `check` with 24 of 2,048 bytes off by one, within tolerance.
+
+MobileNet v1 0.25 128x128 remains bit-identical at the compile pin (`hash 2378003a666164a9`). Its auto-planned graph stalls firmware with `status 0x2712` (`Remote I/O error (os error 121)`): the `plan_graph` fallback auto-planner (`src/network.rs:542`) emits depthwise layers that underflow the input stream, while the forced sample plan (`7affb555f9d28d63`) runs bit-exact (0 of 1,001 bytes differ, 1.797 ms). Pre-existing (identical in the Wave-4 A/B); the planner fix is deferred to its own PR so the pin stays stable. Evidence: `docs/npu-network-format.md` ("Auto-plan underflow").
 Remaining gaps for object detection / transformer models: fractional non-integer `RESIZE_*` ratios, `TRANSPOSE` / `GATHER` / `BATCH_MATMUL` / `DEQUANTIZE`, multi-output detection heads (e.g. SSD / EfficientDet post-processing), and non-depth `CONCAT`.
 
 ## Supported
