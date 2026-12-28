@@ -161,13 +161,54 @@ pub fn argmax(data: &[u8], channels: u32) -> Result<Vec<u32>> {
 /// Softmax of the bytes of a tensor in each point, as real numbers.
 pub fn softmax(data: &[u8], channels: u32, range: Range, beta: f32) -> Result<Vec<f32>> {
     let scale = f64::from(range.quant()?.scale) * f64::from(beta);
-    let point = |x: &[u8]| {
-        let most = x.iter().copied().max().unwrap_or(0);
-        let e: Vec<f64> = x.iter().map(|&v| (-f64::from(most - v) * scale).exp()).collect();
-        let sum: f64 = e.iter().sum();
-        e.into_iter().map(move |v| (v / sum) as f32).collect::<Vec<_>>()
-    };
-    Ok(data.chunks(channels as usize).flat_map(point).collect())
+    if channels == 0 {
+        fail!("softmax: expected at least one channel");
+    }
+    let exp = |delta: u8| (-f64::from(delta) * scale).exp();
+    // For binary masks the signed difference determines both probabilities.
+    // Amortize 256 exponentials and 512 divisions over at least 512 pixels.
+    // Divide both terms independently to preserve very small probabilities.
+    if channels == 2 && data.len() >= 1024 && data.len().is_multiple_of(2) && scale.is_finite() {
+        let mut pairs = [[0.0f32; 2]; 511];
+        for delta in 0..=255 {
+            let e = exp(delta as u8);
+            let sum = 1.0 + e;
+            let (hi, lo) = ((1.0 / sum) as f32, (e / sum) as f32);
+            pairs[255 + delta] = [hi, lo];
+            pairs[255 - delta] = [lo, hi];
+        }
+        let rows = data.as_chunks::<2>().0.iter()
+            .map(|&[a, b]| pairs[255 + usize::from(a) - usize::from(b)]);
+        return Ok(rows.collect::<Vec<_>>().into_flattened());
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut weights = [0.0; 256];
+    // A byte differs from its row maximum by at most 255. Reuse those exact
+    // exponentials across all points, keeping the original f64 reduction order.
+    if data.len() >= weights.len() {
+        for (delta, weight) in weights.iter_mut().enumerate() {
+            *weight = exp(delta as u8);
+        }
+        for row in data.chunks(channels as usize) {
+            let max = row.iter().copied().max().unwrap();
+            // The maximum is from this row, so the subtraction cannot wrap.
+            let terms = row.iter().map(|&v| weights[usize::from(max.wrapping_sub(v))]);
+            let sum: f64 = terms.clone().sum();
+            out.extend(terms.map(|v| (v / sum) as f32));
+        }
+    } else {
+        // A small tensor fits in the scratch array. Compute only the terms used.
+        for row in data.chunks(channels as usize) {
+            let max = row.iter().copied().max().unwrap();
+            let terms = &mut weights[..row.len()];
+            for (term, &v) in terms.iter_mut().zip(row) {
+                *term = exp(max - v);
+            }
+            let sum: f64 = terms.iter().sum();
+            out.extend(terms.iter().map(|v| (v / sum) as f32));
+        }
+    }
+    Ok(out)
 }
 
 /// The result is 16 bit values.
@@ -391,6 +432,37 @@ fn weighted_wide(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn softmax_matches_scalar_bits() {
+        let range = Range { min: -8.0, max: 8.0 };
+        let check = |data: &[u8], channels: u32, beta: f32| {
+            let scale = f64::from(range.quant().unwrap().scale) * f64::from(beta);
+            let result = softmax(data, channels, range, beta).unwrap();
+            assert_eq!(result.len(), data.len());
+            let channels = channels as usize;
+            for (row, got) in data.chunks(channels).zip(result.chunks(channels)) {
+                let max = row.iter().copied().max().unwrap();
+                let exp = |&v: &u8| (-f64::from(max - v) * scale).exp();
+                let sum: f64 = row.iter().map(exp).sum();
+                for (v, &p) in row.iter().zip(got) {
+                    let want = (exp(v) / sum) as f32;
+                    assert_eq!(p.to_bits(), want.to_bits());
+                }
+            }
+        };
+        // Include every binary pair, ties and probabilities rounding very close to zero.
+        let pairs: Vec<_> = (0..=u16::MAX).flat_map(u16::to_le_bytes).collect();
+        for beta in [0.125, 1.0, 4.0, 128.0] {
+            check(&pairs, 2, beta);
+        }
+        for n in [0, 1, 255, 256, 1023, 1024, 1025, 10_010] {
+            for channels in [1, 2, 3, 21, 1001] {
+                check(&pairs[..n], channels, 1.75);
+            }
+        }
+        assert!(softmax(&pairs, 0, range, 1.0).is_err());
+    }
 
     #[test]
     fn byte_conv_matches_wide_before_scaling() {

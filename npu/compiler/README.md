@@ -64,13 +64,15 @@ concat from=sum,small
 - Weight files are bytes: `[kh][kw][in][out]`, for depthwise `[kh][kw][channel]`. File names are relative to the graph.
 - Bias files are little endian `f32`. With `bias_range=MIN,MAX` they are `i32`, and the full integer range stands for that range (as in the stock interface).
 - With `bias_raw=1` they are `i32` in steps of input scale times weight scale, as in TFLite.
-- `softmax beta=1` can be the last line. It runs on the CPU, and the output file has `f32` instead of bytes.
+- `softmax beta=1` can be the last line. It runs on the CPU, and the output file has `f32` instead of bytes. For large tensors the CPU reuses exponentials indexed by the difference from each point's maximum. For two-channel masks with at least 512 pixels it reuses both probabilities for each signed difference.
 - `form=few` on a first convolution with 1 to 15 input channels takes the form with planes as input, 3 bytes instead of 32 for each point of an RGB image. It rounds twice (16 bits, then 8 bits), so some results differ by 1 from the normal form; `reference` does the same. Without it the normal form is used.
 - `form=few16` is the same with one layer less: the depthwise convolution or max pooling that follows reads the 16 bit values itself.
 - `places at=N,...` fixes the places of the tensors between layers in the intermediate buffer, in the order in which they are written.
 - `plan=...` fixes the free decisions of a layer (`compile` prints them; with `/` between them if the layer needs several steps, such as the copies of a concat). Without it the compiler takes the plan with the fewest parts.
 
 As a library: `npuc::compile(&Graph)`, `npuc::lower` (graph to layers of the file), `npuc::reference::run`, `npuc::drm::Device`.
+
+Run `cargo run --release --example softmax` in `npu/compiler` for median CPU post-processing times on deterministic byte tensors. Each row reports points × channels and microseconds per tensor, including table setup and output allocation. Model execution and file I/O are excluded.
 
 ### Long networks
 
