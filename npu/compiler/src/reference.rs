@@ -309,6 +309,53 @@ fn weighted(
     finish: &dyn Fn(i64) -> u16,
 ) -> Vec<u16> {
     let (d, oc) = (s.d as usize, s.o as usize);
+    // Accumulate across contiguous output channels. With byte inputs and
+    // zero points, 32768 * 255 * 255 < i32::MAX even for all equal signs.
+    // A preceding layer can leave 16-bit values, so check the actual data.
+    // Keep the possibly full-range bias out of this bound until widening.
+    if s.kind != Kind::Conv
+        || d == 0
+        || oc == 0
+        || bias.len() != oc
+        || u64::from(s.kh) * u64::from(s.kw) > 32768 / u64::from(s.d)
+        || !(0..=255).contains(&o.zi)
+        || !(0..=255).contains(&o.zw)
+        || !data.iter().all(|&v| v <= 255)
+    {
+        return weighted_wide(data, s, weights, bias, o, finish);
+    }
+
+    let mut out = Vec::with_capacity((s.oh * s.ow) as usize * oc);
+    let mut sums = vec![0i32; oc];
+    for y in 0..s.oh {
+        for x in 0..s.ow {
+            sums.fill(0);
+            window(s, y, x, |k, p| {
+                let row = &data[p * d..(p + 1) * d];
+                let w = &weights[k * d * oc..(k + 1) * d * oc];
+                for (&v, channel) in row.iter().zip(w.chunks_exact(oc)) {
+                    let v = i32::from(v) - o.zi;
+                    for (a, &b) in sums.iter_mut().zip(channel) {
+                        let w = i32::from(b).wrapping_sub(o.zw);
+                        *a = a.wrapping_add(v.wrapping_mul(w));
+                    }
+                }
+            });
+            out.extend(sums.iter().zip(bias).map(|(&v, &b)| finish(i64::from(v) + i64::from(b))));
+        }
+    }
+    out
+}
+
+fn weighted_wide(
+    data: &[u16],
+    s: &Shape,
+    weights: &[u8],
+    bias: &[i32],
+    o: &Output,
+    finish: &dyn Fn(i64) -> u16,
+) -> Vec<u16> {
+    let (d, oc) = (s.d as usize, s.o as usize);
     let depthwise = s.kind == Kind::Depthwise;
     let mut out = Vec::with_capacity((s.oh * s.ow) as usize * oc);
     let mut sums = vec![0i64; oc];
@@ -338,4 +385,47 @@ fn weighted(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn byte_conv_matches_wide_before_scaling() {
+        let mut s = Shape {
+            kind: Kind::Conv, h: 5, w: 8, d: 7, oh: 3, ow: 4, o: 33,
+            kh: 3, kw: 3, sh: 2, sw: 2, top: 1, left: 1, stride: 8, bytes: 1,
+        };
+        let check = |s: &Shape, input: &[u16], weights: &[u8], zi, zw| {
+            let o = Output { zi, zw, zo: 0, e1: 1, e2: 1, m: 1 };
+            let bias: Vec<_> = (0..s.o).map(|i| if i % 2 == 0 { i32::MIN } else { i32::MAX }).collect();
+            let sums = RefCell::new(Vec::new());
+            let capture = |v| {
+                sums.borrow_mut().push(v);
+                0
+            };
+            weighted_wide(input, s, weights, &bias, &o, &capture);
+            let expected = sums.take();
+            weighted(input, s, weights, &bias, &o, &capture);
+            assert_eq!(sums.take(), expected);
+        };
+        let mut input: Vec<_> = (0..s.h * s.w * s.d).map(|i| (71 * i % 256) as u16).collect();
+        let weights: Vec<_> = (0..s.k() * s.d * s.o).map(|i| (59 * i) as u8).collect();
+        check(&s, &input, &weights, 128, 137);
+        check(&s, &input, &weights, -1, 127);
+        input[5] = u16::MAX;
+        check(&s, &input, &weights, 0, 0);
+
+        // Exactly at the accumulator bound, then one channel beyond.
+        for depth in [32768, 32769] {
+            s = Shape { h: 1, w: 1, d: depth, oh: 1, ow: 1, o: 2, kh: 1, kw: 1,
+                        sh: 1, sw: 1, top: 0, left: 0, stride: 1, ..s };
+            let input = vec![255; depth as usize];
+            let weights = vec![255; 2 * depth as usize];
+            check(&s, &input, &weights, 0, 0);
+            check(&s, &input, &vec![0; 2 * depth as usize], 0, 255);
+        }
+    }
 }
