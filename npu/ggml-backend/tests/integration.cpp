@@ -108,15 +108,32 @@ void exercise(ggml_backend_reg_t reg, ggml_backend_t npu, ggml_backend_t cpu, gg
                 final.cosine, linear.cosine, final.error, size_t(bytes), ms, 1e-6 * m * n * k / ms);
     CHECK(linear.cosine > 0.999 && final.cosine > 0.998 && final.error < 0.06);
     if (m == 32 && !block) {
-        // Replace packed weights in place and force every accumulator past the
-        // normal 8-bit output range. The cache and output correction must agree.
-        std::fill(weights.begin(), weights.end(), 1.0f);
+        // Replace packed weights in place. Exercise one clipped channel per
+        // 16 and all channels clipped, checking both recompiles and cache hits.
         std::fill_n(static_cast<float *>(x->data), k * m, 1.0f);
-        CHECK(ggml_quantize_chunk(fmt, weights.data(), w->data, 0, n, k, nullptr) == ggml_nbytes(w));
-        forward();
-        CHECK(counter("npuc_compilations") == plans + 1);
-        for (int i = 0; i < m * n; ++i)
-            CHECK(std::abs(static_cast<float *>(mm->data)[i] - k) < 0.01f * k);
+        for (int stride : {16, 1}) {
+            std::fill(weights.begin(), weights.end(), 0.0f);
+            for (int j = 0; j < n; j += stride)
+                std::fill_n(weights.begin() + j * k, k, 1.0f);
+            CHECK(ggml_quantize_chunk(fmt, weights.data(), w->data, 0, n, k, nullptr) == ggml_nbytes(w));
+            forward();
+            auto expected = plans + (stride == 1 ? 2 : 1);
+            CHECK(counter("npuc_compilations") == expected);
+            if (!verify) {
+                start = std::chrono::steady_clock::now();
+                for (int i = 0; i < repeats; ++i)
+                    forward();
+                ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+                         .count() / repeats;
+                CHECK(counter("npuc_compilations") == expected);
+                std::printf("%s M=%d %s %s warm_ms=%.4f\n", ggml_type_name(fmt), m, ggml_backend_name(want),
+                            stride == 1 ? "saturated" : "sparse", ms);
+            }
+            for (int i = 0; i < m * n; ++i) {
+                float target = i % stride == 0 ? k : 0;
+                CHECK(std::abs(static_cast<float *>(mm->data)[i] - target) < 0.01f * k);
+            }
+        }
     }
     ggml_free(ref);
     ggml_backend_sched_free(sched);
