@@ -378,7 +378,8 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct qcom_npu *npu = to_npu(drm);
 	struct drm_qcom_npu_submit *args = data;
-	struct drm_qcom_npu_submit_patch *patches;
+	struct drm_qcom_npu_submit_patch local[4], *patches = local;
+	const void __user *src = u64_to_user_ptr(args->patches);
 	u32 num = args->num_patches;
 	struct drm_syncobj *out;
 	struct dma_fence *fence;
@@ -390,10 +391,18 @@ int npu_ioctl_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	if (args->flags && !npu_debug_allowed(npu))
 		return -EINVAL;
 
-	patches = memdup_array_user(u64_to_user_ptr(args->patches), num,
-				    sizeof(*patches));
-	if (IS_ERR(patches))
-		return PTR_ERR(patches);
+	/*
+	 * Most jobs have one or two inputs and an output. The worker uses
+	 * only the resolved command and GEM references, never this array.
+	 */
+	if (num <= ARRAY_SIZE(local)) {
+		if (copy_from_user(local, src, num * sizeof(*patches)))
+			return -EFAULT;
+	} else {
+		patches = memdup_array_user(src, num, sizeof(*patches));
+		if (IS_ERR(patches))
+			return PTR_ERR(patches);
+	}
 	if (!drm_dev_enter(drm, &idx)) {
 		ret = -ENODEV;
 		goto out_patches;
@@ -466,7 +475,8 @@ out_syncobj:
 out_exit:
 	drm_dev_exit(idx);
 out_patches:
-	kfree(patches);
+	if (patches != local)
+		kfree(patches);
 	return ret;
 }
 
