@@ -8,7 +8,6 @@ use npuc::{
 use std::{
     collections::VecDeque,
     ffi::c_void,
-    hash::{DefaultHasher, Hash, Hasher},
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
     ptr, slice,
@@ -28,8 +27,7 @@ struct Key {
     k: u32,
     n: u32,
     format: u32,
-    weight_hash: u64,
-    scale_hash: u64,
+    radius_bits: u32,
 }
 
 pub struct NpucPlan {
@@ -97,7 +95,9 @@ impl NpucCache {
         source: &[u8],
         make: impl FnOnce() -> Result<(Op, Range, Range, Vec<f32>)>,
     ) -> Result<*mut NpucPlan> {
-        // Verify packed bytes on hash matches, including an in-place model update.
+        // At most eight candidates. Compare the packed bytes (including
+        // scales) directly after the cheap shape and format checks. A hit
+        // on the front plan only needs one pass over the weights.
         if let Some(i) = self
             .plans
             .iter()
@@ -164,10 +164,10 @@ pub unsafe extern "C" fn npuc_compile_linear_q8(
     ffi(|| {
         shape(m, n)?;
         shape(m, k)?;
-        let (block, width, scale_bytes) = match format {
-            0 => (32, 34, 2),
-            1 => (32, 18, 2),
-            2 => (256, 144, 16),
+        let (block, width) = match format {
+            0 => (32, 34),
+            1 => (32, 18),
+            2 => (256, 144),
             _ => fail!("unknown weight format"),
         };
         let Some(decode) = decode else {
@@ -183,20 +183,13 @@ pub unsafe extern "C" fn npuc_compile_linear_q8(
             fail!("bad weight buffer")
         }
         let source = unsafe { slice::from_raw_parts(weights.cast::<u8>(), bytes) };
-        let mut h = DefaultHasher::new();
-        source.hash(&mut h);
-        let mut scales = DefaultHasher::new();
-        for b in source.chunks_exact(width) {
-            scales.write(&b[..scale_bytes]);
-        }
         let key = Key {
             op: LINEAR,
             m,
             k,
             n,
             format,
-            weight_hash: h.finish(),
-            scale_hash: scales.finish(),
+            radius_bits: 0,
         };
         unsafe { &mut *cache }.plan(key, source, || {
             let mut data = vec![0; k as usize * n as usize];
@@ -251,8 +244,7 @@ fn pointwise(cache: *mut NpucCache, op: u32, m: u32, n: u32, radius: f32) -> Res
         k: n,
         n,
         format: 0,
-        weight_hash: 0,
-        scale_hash: radius.to_bits().into(),
+        radius_bits: radius.to_bits(),
     };
     unsafe { &mut *cache }.plan(key, &[], || {
         let range = scaled(radius / 127.0);
