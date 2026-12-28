@@ -3,6 +3,7 @@
 //!
 //! The only unsafe code of the crate is in the small module `sys` and in `uapi.rs`.
 
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 use std::sync::Arc;
@@ -159,8 +160,44 @@ pub struct Loaded {
     shapes: Vec<(u32, u32, u32)>,
     forms: Vec<tensor::Form>,
     output_shape: (u32, u32, u32),
-    output_id: u32,
+    submit_patches: Vec<sys::SubmitPatch>,
     output_size: usize,
+}
+
+// Buffer handles stay bound for the lifetime of Loaded. The submit ABI
+// uses one patch per input, even when several layers read that input.
+fn submit_patches(
+    handles: impl ExactSizeIterator<Item = u32>,
+    output: u32,
+    output_id: u32,
+) -> Vec<sys::SubmitPatch> {
+    let mut patches = Vec::with_capacity(handles.len() + 1);
+    for (id, handle) in (1..).zip(handles) {
+        patches.push(sys::SubmitPatch { handle, id, offset: 0 });
+    }
+    patches.push(sys::SubmitPatch { handle: output, id: output_id, offset: 0 });
+    patches
+}
+
+// Group and column order coincide if one dimension is 1 and no channel
+// padding separates pixels. This applies to both 8- and 16-bit groups.
+fn same_layout(w: u32, d: u32) -> bool {
+    d == 32 || (w == 1 && d.is_multiple_of(32))
+}
+
+fn input_bytes(nhwc: &[u8], form: tensor::Form, h: u32, w: u32, d: u32) -> Cow<'_, [u8]> {
+    if matches!(form, tensor::Form::Groups | tensor::Form::Groups16) && same_layout(w, d) {
+        Cow::Borrowed(nhwc)
+    } else {
+        Cow::Owned(form.from_nhwc(nhwc, h, w, d))
+    }
+}
+
+fn read_output(map: &sys::Map, h: u32, w: u32, d: u32, bytes: usize) -> Vec<u8> {
+    // A compiled plan can reserve extra rows for DMA. They are not part
+    // of the tensor and need not be read back from write-combined memory.
+    let raw = map.read(tensor::size(h, w, d) * bytes);
+    if same_layout(w, d) { raw } else { tensor::unpack(&raw, h, w, d, bytes) }
 }
 
 impl Device {
@@ -179,6 +216,9 @@ impl Device {
             .map(|(&(h, w, d), form)| Buffer::new(fd, form.size(h, w, d)))
             .collect::<Result<Vec<_>>>()?;
         let output = Buffer::new(fd, c.output_size)?;
+        let submit_patches = submit_patches(
+            inputs.iter().map(|b| b.handle), output.handle, c.output_patch.tensor,
+        );
         let mut keep = Vec::new();
         let mut address = |size: usize, data: &[u8]| -> Result<u32> {
             if size == 0 {
@@ -243,7 +283,7 @@ impl Device {
             shapes: c.inputs.clone(),
             forms: c.input_forms.clone(),
             output_shape: c.output,
-            output_id: c.output_patch.tensor,
+            submit_patches,
             output_size: c.output_size,
         })
     }
@@ -259,11 +299,11 @@ impl Loaded {
             if nhwc.len() != h as usize * w as usize * d as usize * self.forms[i].bytes() {
                 fail!("the input has {} bytes, expected {h}x{w}x{d}", nhwc.len());
             }
-            self.inputs[i].map.write(0, &self.forms[i].from_nhwc(nhwc, h, w, d));
+            self.inputs[i].map.write(0, &input_bytes(nhwc, self.forms[i], h, w, d));
         }
         self.start()?;
         let (h, w, d) = self.output_shape;
-        Ok(tensor::unpack(&self.output.map.read(self.output_size), h, w, d, self.forms[0].bytes()))
+        Ok(read_output(&self.output.map, h, w, d, self.forms[0].bytes()))
     }
 
     /// The tensors between layers after a run.
@@ -281,16 +321,10 @@ impl Loaded {
     /// takes too long, so the wait has no limit of its own.
     pub fn start(&mut self) -> Result<()> {
         let fd = &*self.fd;
-        // Input i has the number 1 + i, see `Compiled::input_patches`.
-        let mut patches: Vec<sys::SubmitPatch> = (1..)
-            .zip(&self.inputs)
-            .map(|(id, b)| sys::SubmitPatch { handle: b.handle, id, offset: 0 })
-            .collect();
-        patches.push(sys::SubmitPatch { handle: self.output.handle, id: self.output_id, offset: 0 });
         let mut s = sys::Submit {
             network: self.network,
-            patches: patches.as_ptr() as u64,
-            num_patches: patches.len() as u32,
+            patches: self.submit_patches.as_ptr() as u64,
+            num_patches: self.submit_patches.len() as u32,
             out_syncobj: self.syncobj,
             ..Default::default()
         };
@@ -318,5 +352,39 @@ impl Drop for Loaded {
     fn drop(&mut self) {
         let _ = sys::call(&*self.fd, &mut sys::Unload { network: self.network, pad: 0 });
         let _ = sys::call(&*self.fd, &mut sys::SyncobjDestroy { handle: self.syncobj, pad: 0 });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tensor::Form;
+
+    #[test]
+    fn submit_uses_stable_buffer_order() {
+        let patches = submit_patches([7, 42, 5].into_iter(), 11, 23);
+        let entries: Vec<_> = patches.iter().map(|p| (p.handle, p.id, p.offset)).collect();
+        assert_eq!(entries, [(7, 1, 0), (42, 2, 0), (5, 3, 0), (11, 23, 0)]);
+    }
+
+    #[test]
+    fn buffer_io_matches_layout_conversion() {
+        let fd = OpenOptions::new().read(true).write(true).open("/dev/zero").unwrap();
+        for form in [Form::Groups, Form::Groups16] {
+            for (w, d, direct) in [(17, 32, true), (1, 96, true), (3, 64, false), (1, 33, false)] {
+                let n = (2 * w * d) as usize * form.bytes();
+                let input: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+                let packed = input_bytes(&input, form, 2, w, d);
+                assert_eq!(matches!(packed, Cow::Borrowed(_)), direct);
+                assert_eq!(packed, form.from_nhwc(&input, 2, w, d));
+                let mut map = sys::Map::new(&fd, 0, packed.len() + 128).unwrap();
+                map.write(0, &packed);
+                map.write(packed.len(), &[0xa5; 128]);
+                assert_eq!(read_output(&map, 2, w, d, form.bytes()), input);
+            }
+        }
+        let planes = Form::Planes { rows: 2, slots: 1, top: 0, left: 0, fill: 127 };
+        let input = [3; 64];
+        assert_eq!(input_bytes(&input, planes, 2, 1, 32), planes.from_nhwc(&input, 2, 1, 32));
     }
 }
