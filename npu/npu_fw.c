@@ -487,6 +487,13 @@ static void npu_doorbell(struct qcom_npu *npu)
 	writel(APSS_IPC_NPU, npu->apss + APSS_IPC_INTERRUPT_1);
 }
 
+/* Indices and queue sizes are word aligned, and the indices were checked. */
+static u32 npu_q_next(u32 idx, u32 size)
+{
+	idx += sizeof(u32);
+	return idx == size ? 0 : idx;
+}
+
 static int npu_send(struct qcom_npu *npu, int q, struct npu_cmd *cmd)
 {
 	void __iomem *data = npu->tcm + IPC_TCM_OFFSET + npu_q_start(q);
@@ -511,7 +518,7 @@ static int npu_send(struct qcom_npu *npu, int q, struct npu_cmd *cmd)
 
 	for (i = 0; i < cmd->size / 4; i++) {
 		writel(p[i], data + wr);
-		wr = (wr + 4) % size;
+		wr = npu_q_next(wr, size);
 	}
 	qhdr_write(npu, q, tx_req, 0);
 	qhdr_write(npu, q, write_idx, wr);
@@ -531,7 +538,7 @@ static int npu_recv(struct qcom_npu *npu, int q)
 	u32 size = npu_q_size[q];
 	u32 rd = qhdr_read(npu, q, read_idx);
 	u32 wr = qhdr_read(npu, q, write_idx);
-	u32 i, len;
+	u32 i, len, avail;
 
 	if (rd >= size || wr >= size || !IS_ALIGNED(rd | wr, 4))
 		return -EIO;
@@ -545,15 +552,19 @@ static int npu_recv(struct qcom_npu *npu, int q)
 			return -EIO;
 	}
 
+	avail = wr >= rd ? wr - rd : size - rd + wr;
 	len = readl(data + rd);
 	if (len < MSG_ARG * sizeof(u32) || !IS_ALIGNED(len, 4) ||
-	    len > sizeof(npu->msg) || len > (wr + size - rd) % size) {
+	    len > sizeof(npu->msg) || len > avail) {
 		dev_err(npu->dev, "queue %d: bad message length %u\n", q, len);
 		return -EIO;
 	}
-	for (i = 0; i < len / 4; i++) {
+	/* The validated length is the first word. Don't fetch it from TCM twice. */
+	buf[MSG_SIZE] = len;
+	rd = npu_q_next(rd, size);
+	for (i = 1; i < len / 4; i++) {
 		buf[i] = readl(data + rd);
-		rd = (rd + 4) % size;
+		rd = npu_q_next(rd, size);
 	}
 	qhdr_write(npu, q, rx_req, rd == wr);
 	qhdr_write(npu, q, read_idx, rd);
