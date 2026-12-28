@@ -14,7 +14,9 @@ The [Renegade Project](https://github.com/edk2-porting/edk2-msm) (EDK2 for Snapd
 | `0002-*.patch` | `tb371fc-min`, a small image for a first start, from source only |
 | `0003-*.patch` | A library without which no target builds with Secure Boot |
 | `0004-*.patch` | Source-only SM8250 SDCC2 (microSD) storage driver (`SdhciMsmDxe` + EDK2 `SdMmcPciHcDxe`/`SdDxe`) and GCC MMIO map |
+| `0005-*.patch` | Restrict GOP cache maintenance to the written rectangle |
 | `edk2-patches/0001-*.patch` | Upstream EDK2 fix: preserve OCR across inquiry/init `ACMD41` in `SdCardIdentification` |
+| `edk2-patches/0002-*.patch` | Fix reverse video moves and copy contiguous scan lines in one call |
 | `build.sh` | Gets the sources, builds the small image, makes test keys, ramdisk FAT images and GPT SD card images |
 | `check-map.py` | Checks the map against the memory of the tablet. `build.sh` stops if it fails |
 
@@ -25,6 +27,35 @@ uefi/build.sh disk LINUX.efi uefi.disk KEYS    # the "ramdisk", with the signed 
 uefi/build.sh sdcard LINUX.efi sd.img KEYS     # GPT SD card image (FAT32 ESP) with the signed kernel
 tools/pack.py pack --kernel uefi-work/out/uefi.kernel.gz --ramdisk uefi.disk --dtb BOARD.dtb --output uefi.img
 ```
+
+## Check the firmware display path
+
+Use a **fresh** `WORK` directory after a patch change. The builder reuses trees marked
+`.patched`. Apply both patch sets together. The pinned EDK2 code started reverse
+video moves one row too late, so its writes did not match the GOP destination.
+
+The following x86-64 Linux check runs the patched SimpleFbDxe, FrameBufferBltLib
+and BaseMemoryLib copy loop on a 2944 × 1840 memory buffer. It checks whole-frame
+contents against a snapshot, readback, overlap in both directions, full-width
+scrolls, boundaries and invalid calls. It records cache ranges through a test
+hook. No firmware binary, guest, display or physical cache is involved.
+
+```sh
+work=${WORK:-uefi-work}
+cc -std=gnu11 -Wall -Werror -Wno-unused-but-set-variable -O2 -fno-strict-aliasing -fshort-wchar -DMDEPKG_NDEBUG \
+  -I"$work/edk2/MdePkg/Include" -I"$work/edk2/MdePkg/Include/X64" \
+  -I"$work/edk2/MdeModulePkg/Include" -I"$work/msm/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe" \
+  -I"$work/edk2/MdePkg/Library/BaseMemoryLib" "$work/edk2/MdePkg/Library/BaseMemoryLib/CopyMem.c" \
+  uefi/test-simplefb.c "$work/edk2/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c" \
+  -o "$work/test-simplefb"
+"$work/test-simplefb"
+```
+
+With 64-byte lines the previous full-frame flush covered 338,560 lines on each
+call. The aligned 8 × 19 update now covers 19, readback covers zero and full
+screen fills still cover 338,560. A full-width 1,839-row scroll uses one
+overlap-safe copy. These are operation counts. Per-row barriers, cache state
+and panel timing still affect elapsed time.
 
 ## What it would give
 

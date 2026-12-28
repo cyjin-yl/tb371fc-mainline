@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Mon, 28 Dec 2026 07:47:35 +0000
+Subject: [PATCH] SimpleFbDxe: limit GOP cache maintenance to the written
+ rectangle
+
+A 2944x1840 BGRA framebuffer spans 21,667,840 bytes. Keep one range
+for a contiguous update. Use one per row for a partial update and skip
+cache maintenance for reads and unsuccessful operations. The initial
+clear retains its full flush. Pair with the EDK2 video move fix.
+
+AI-assisted-by: Astra
+Signed-off-by: cyjin.yl <chenyejin2004@foxmail.com>
+---
+ .../QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c | 38 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c b/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c
+index d5d6fe1..cc86333 100644
+--- a/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c
++++ b/Silicon/Qualcomm/QcomPkg/Drivers/SimpleFbDxe/SimpleFbDxe.c
+@@ -131,6 +131,17 @@ DisplayBlt(
+ 
+   RETURN_STATUS Status;
+   EFI_TPL       Tpl;
++  UINTN         Stride = This->Mode->Info->PixelsPerScanLine;
++  UINTN         Rows   = This->Mode->Info->VerticalResolution;
++
++  // FrameBufferBlt validates the operation. Bound the video destination
++  // before using it in cache range arithmetic, independently of Delta.
++  if (BltOperation != EfiBltVideoToBltBuffer &&
++      (DestinationX >= Stride || Width > Stride - DestinationX ||
++       DestinationY >= Rows || Height > Rows - DestinationY)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
+   //
+   // We have to raise to TPL_NOTIFY, so we make an atomic write to the frame
+   // buffer. We would not want a timer based event (Cursor, ...) to come in
+@@ -142,13 +153,28 @@ DisplayBlt(
+       DestinationX, DestinationY, Width, Height, Delta);
+   gBS->RestoreTPL(Tpl);
+ 
+-  // zhuowei: hack: flush the cache manually since my memory maps are still
+-  // broken
+-  WriteBackInvalidateDataCacheRange(
+-      (void *)mDisplay.Mode->FrameBufferBase, mDisplay.Mode->FrameBufferSize);
+-  // zhuowei: end hack
++  if (RETURN_ERROR(Status)) {
++    return EFI_INVALID_PARAMETER;
++  }
+ 
+-  return RETURN_ERROR(Status) ? EFI_INVALID_PARAMETER : EFI_SUCCESS;
++  // Only writes to the display need publishing. The cache library rounds
++  // both ends to cache lines. Keep contiguous fills and scrolls in one call.
++  if (BltOperation != EfiBltVideoToBltBuffer) {
++    UINTN RowBytes = Width * FB_BYTES_PER_PIXEL;
++    UINTN Start = (UINTN)This->Mode->FrameBufferBase +
++                  (DestinationY * Stride + DestinationX) * FB_BYTES_PER_PIXEL;
++
++    if (Width == Stride) {
++      WriteBackInvalidateDataCacheRange((VOID *)Start, Height * RowBytes);
++    } else {
++      for (UINTN Row = 0; Row < Height; ++Row) {
++        WriteBackInvalidateDataCacheRange(
++            (VOID *)(Start + Row * Stride * FB_BYTES_PER_PIXEL), RowBytes);
++      }
++    }
++  }
++
++  return EFI_SUCCESS;
+ }
+ 
+ EFI_STATUS

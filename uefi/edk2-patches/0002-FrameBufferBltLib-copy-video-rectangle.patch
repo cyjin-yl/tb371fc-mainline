@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: "cyjin.yl" <chenyejin2004@foxmail.com>
+Date: Mon, 28 Dec 2026 07:47:35 +0000
+Subject: [PATCH] FrameBufferBltLib: copy complete scan lines together and
+ start reverse moves on the last row
+
+CopyMem handles overlaps. Collapse whole-stride moves into one call.
+For partial rows keep the correct copy order and stop on the first
+row, so writes coincide with the requested destination rectangle.
+
+AI-assisted-by: Astra
+Signed-off-by: cyjin.yl <chenyejin2004@foxmail.com>
+---
+ .../Library/FrameBufferBltLib/FrameBufferBltLib.c | 15 ++++++++++++---
+ 1 file changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c b/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c
+index 432577b..424036a 100644
+--- a/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c
++++ b/MdeModulePkg/Library/FrameBufferBltLib/FrameBufferBltLib.c
+@@ -618,18 +618,27 @@ FrameBufferBltLibVideoToVideo (
+   Offset      = Configure->BytesPerPixel * Offset;
+   Destination = Configure->FrameBuffer + Offset;
+ 
++  // CopyMem handles overlap. Whole scan lines form one contiguous range.
++  if (Width == Configure->PixelsPerScanLine) {
++    CopyMem (Destination, Source, WidthInBytes * Height);
++    return RETURN_SUCCESS;
++  }
++
+   LineStride = Configure->BytesPerPixel * Configure->PixelsPerScanLine;
+   if (Destination > Source) {
+     //
+     // Copy from last line to avoid source is corrupted by copying
+     //
+-    Source      += Height * LineStride;
+-    Destination += Height * LineStride;
++    Source      += (Height - 1) * LineStride;
++    Destination += (Height - 1) * LineStride;
+     LineStride   = -LineStride;
+   }
+ 
+-  while (Height-- > 0) {
++  while (TRUE) {
+     CopyMem (Destination, Source, WidthInBytes);
++    if (--Height == 0) {
++      break;
++    }
+ 
+     Source      += LineStride;
+     Destination += LineStride;
