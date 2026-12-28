@@ -307,12 +307,16 @@ pub unsafe extern "C" fn npuc_compile_lut_activation(
 }
 
 fn peak(data: &[f32]) -> Result<f32> {
-    let mut max = 0.0_f32;
-    for &v in data {
-        if !v.is_finite() {
-            fail!("nonfinite tensor")
-        }
-        max = max.max(v.abs());
+    // Positive IEEE-754 encodings sort by magnitude. Infinity and all NaN
+    // payloads sort above every finite number, so one check suffices.
+    let bits = data
+        .iter()
+        .map(|v| v.to_bits() & 0x7fff_ffff)
+        .max()
+        .unwrap_or(0);
+    let max = f32::from_bits(bits);
+    if !max.is_finite() {
+        fail!("nonfinite tensor")
     }
     Ok(max)
 }
@@ -346,20 +350,57 @@ enum Engine {
 }
 
 impl NpucPlan {
-    // Typical dots fit the calibrated range. For strongly correlated inputs,
-    // recover only rail values from the original integer codes before scaling.
-    // The raw buffer always remains the actual accelerator output.
-    fn dot(&self, codes: &[u8], i: usize) -> f32 {
+    fn restore_linear(
+        &self,
+        bytes: &[u8],
+        codes: &[u8],
+        factors: &[f64],
+        dst: &mut [f32],
+    ) -> Result<()> {
         let (n, k) = (self.key.n as usize, self.key.k as usize);
         let Op::Conv { weights, .. } = &self.graph.layers[0].op else {
             unreachable!()
         };
-        let row = i / n * k;
-        codes[row..row + k]
-            .iter()
-            .zip(weights.data[i % n..].iter().step_by(n))
-            .map(|(&a, &b)| (i32::from(a) - 128) * (i32::from(b) - 128))
-            .sum::<i32>() as f32
+        let q = self.out.quant()?;
+        let rows = bytes.chunks_exact(n).zip(dst.chunks_exact_mut(n));
+        for ((raw, out), (input, &factor)) in rows.zip(codes.chunks_exact(k).zip(factors)) {
+            // n is a multiple of 32. An output at either rail may have clipped.
+            // Keep a single clipped dot scalar. Recover multiple neighboring
+            // dots with contiguous reads, then substitute only rail values.
+            const BLOCK: usize = 16;
+            for (block, raw) in raw.as_chunks::<BLOCK>().0.iter().enumerate() {
+                let first = block * BLOCK;
+                let steps = &self.channel_steps[first..first + BLOCK];
+                let out = &mut out[first..first + BLOCK];
+                let mut sums = [0i32; BLOCK];
+                if raw.contains(&0) || raw.contains(&255) {
+                    let mut rails = (0..BLOCK).filter(|&j| matches!(raw[j], 0 | 255));
+                    // k <= 1024, so even 1024 * 128 * 128 fits in i32.
+                    if let (Some(j), None) = (rails.next(), rails.next()) {
+                        sums[j] = input
+                            .iter()
+                            .zip(weights.data[first + j..].iter().step_by(n))
+                            .map(|(&a, &b)| (i32::from(a) - 128) * (i32::from(b) - 128))
+                            .sum();
+                    } else {
+                        for (&a, row) in input.iter().zip(weights.data.chunks_exact(n)) {
+                            let x = i32::from(a) - 128;
+                            for (sum, &b) in sums.iter_mut().zip(&row[first..first + BLOCK]) {
+                                *sum = sum.wrapping_add(x * (i32::from(b) - 128));
+                            }
+                        }
+                    }
+                }
+                for j in 0..BLOCK {
+                    let value = match raw[j] {
+                        0 | 255 => sums[j] as f32,
+                        v => (i32::from(v) - q.zero) as f32 * q.scale,
+                    };
+                    out[j] = (f64::from(value) * (factor * f64::from(steps[j]))) as f32;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn run(
@@ -467,20 +508,16 @@ macro_rules! runner {
                 if bytes.len() != count {
                     fail!("wrong output size")
                 }
-                let q = p.out.quant()?;
                 let dst = unsafe { slice::from_raw_parts_mut(out, count) };
-                for (i, (&v, d)) in bytes.iter().zip(dst).enumerate() {
-                    let factor = if key.op == LINEAR {
-                        factors[i / key.n as usize] * f64::from(p.channel_steps[i % key.n as usize])
-                    } else {
-                        factors[0]
-                    };
-                    let value = if key.op == LINEAR && (v == 0 || v == 255) {
-                        p.dot(&codes, i)
-                    } else {
-                        (i32::from(v) - q.zero) as f32 * q.scale
-                    };
-                    *d = (f64::from(value) * factor) as f32;
+                if key.op == LINEAR {
+                    p.restore_linear(&bytes, &codes, &factors, dst)?;
+                } else {
+                    let q = p.out.quant()?;
+                    let factor = factors[0];
+                    for (&v, d) in bytes.iter().zip(dst) {
+                        let value = (i32::from(v) - q.zero) as f32 * q.scale;
+                        *d = (f64::from(value) * factor) as f32;
+                    }
                 }
                 if !raw.is_null() {
                     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), raw, count) }
@@ -498,6 +535,96 @@ runner!(npuc_run_graph, Engine::Graph);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peak_rejects_nonfinite_of_either_sign() {
+        for v in [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0xff80_0001),
+        ] {
+            assert!(peak(&[f32::MAX, v, 0.0]).is_err());
+        }
+        assert_eq!(peak(&[]).unwrap(), 0.0);
+        assert_eq!(peak(&[-0.0]).unwrap().to_bits(), 0);
+        assert_eq!(peak(&[-f32::from_bits(1)]).unwrap().to_bits(), 1);
+        assert_eq!(peak(&[-7.5, 1.0, 3.0]).unwrap(), 7.5);
+    }
+
+    #[test]
+    fn blocked_restore_matches_individual_integer_dots() {
+        let (m, k, n) = (16, 256, 64);
+        let mut cache = NpucCache::default();
+        let key = Key {
+            op: LINEAR,
+            m,
+            k,
+            n,
+            format: 0,
+            radius_bits: 0,
+        };
+        let data: Vec<_> = (0..k * n).map(|i| ((i * 53 + i / n) % 256) as u8).collect();
+        let steps: Vec<_> = (0..n).map(|i| (i + 1) as f32 * 0.0075).collect();
+        let out = scaled(39.0);
+        cache
+            .plan(key, &[], || {
+                let weights = Weights {
+                    data: data.clone(),
+                    range: UNIT,
+                    bias: Bias::Raw(vec![0; n as usize]),
+                };
+                Ok((
+                    Op::Conv {
+                        channels: n,
+                        weights,
+                        out,
+                    },
+                    UNIT,
+                    out,
+                    steps.clone(),
+                ))
+            })
+            .unwrap();
+        let p = &cache.plans[0];
+        let q = out.quant().unwrap();
+        let codes: Vec<_> = (0..m * k).map(|i| ((i * 73 + i / k) % 256) as u8).collect();
+        let factors: Vec<_> = (0..m).map(|i| (i + 1) as f64 * 0.031).collect();
+        let (m, k, n) = (m as usize, k as usize, n as usize);
+        for period in [1, 3, 17, 2048] {
+            let raw: Vec<_> = (0..m * n)
+                .map(|i| {
+                    if (i + 1) % period != 0 {
+                        (1 + i % 254) as u8
+                    } else if i % 2 == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                })
+                .collect();
+            let mut dst = vec![f32::NAN; raw.len()];
+            p.restore_linear(&raw, &codes, &factors, &mut dst).unwrap();
+            for (i, &v) in raw.iter().enumerate() {
+                let (r, c) = (i / n, i % n);
+                let value = if v == 0 || v == 255 {
+                    (0..k)
+                        .map(|j| {
+                            (i32::from(codes[r * k + j]) - 128) * (i32::from(data[j * n + c]) - 128)
+                        })
+                        .sum::<i32>() as f32
+                } else {
+                    (i32::from(v) - q.zero) as f32 * q.scale
+                };
+                let want = (f64::from(value) * (factors[r] * f64::from(steps[c]))) as f32;
+                assert_eq!(
+                    dst[i].to_bits(),
+                    want.to_bits(),
+                    "period {period}, index {i}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn finite_binary_results_with_peaks_above_f32_scale() {
         let mut c = NpucCache::default();
