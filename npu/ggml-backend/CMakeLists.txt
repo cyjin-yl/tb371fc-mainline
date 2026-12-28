@@ -38,3 +38,11 @@ foreach(target ggml-qcom-npu ggml-npu-test)
     target_compile_features(${target} PRIVATE cxx_std_17)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
 endforeach()
+
+# Optional host/device benchmark of packed weight lookup, without an accelerator.
+add_executable(ggml-npu-cache-bench EXCLUDE_FROM_ALL tests/cache.cpp)
+add_dependencies(ggml-npu-cache-bench npuc-ffi)
+target_include_directories(ggml-npu-cache-bench PRIVATE "${ffi}")
+target_link_libraries(ggml-npu-cache-bench PRIVATE ggml-base "${rust_lib}" dl pthread m)
+target_compile_features(ggml-npu-cache-bench PRIVATE cxx_std_17)
+target_compile_options(ggml-npu-cache-bench PRIVATE -Wall -Wextra -Werror)
