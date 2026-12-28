@@ -395,7 +395,7 @@ static int submit(struct drm_qcom_npu_submit s)
 static void test_arguments(void)
 {
 	static const struct drm_qcom_npu_load_patch lp[1];
-	struct drm_qcom_npu_submit_patch sp[1] = { { 0 } }, bad[1] = { { 0 } };
+	struct drm_qcom_npu_submit_patch sp[5] = { { 0 } }, bad[1] = { { 0 } };
 	struct drm_syncobj_destroy destroy = { 0 };
 	struct drm_syncobj_create sync = { 0 };
 	struct drm_qcom_npu_unload u = { .network = 1 };
@@ -466,6 +466,18 @@ static void test_arguments(void)
 	bad[0].handle = handle;
 	bad[0].offset = 4096;
 	EXPECT_WITH(submit, EINVAL, s, patches, (uintptr_t)bad);
+
+	/* Exercise both sides of the on-stack patch limit without firmware. */
+	for (uint32_t i = 1; i < 5; i++)
+		sp[i].handle = handle;
+	for (uint32_t n = 4; n <= 5; n++) {
+		s.num_patches = n;
+		expect(submit(s), ENOENT, "multiple buffers without a network");
+		EXPECT_WITH(submit, EFAULT, s, patches, 8);
+		sp[n - 1].offset = 4096;
+		expect(submit(s), EINVAL, "nonzero offset in the last patch");
+		sp[n - 1].offset = 0;
+	}
 
 	destroy.handle = sync.handle;
 	expect(xioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy), 0, "destroy the syncobj");
