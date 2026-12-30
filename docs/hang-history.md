@@ -49,7 +49,7 @@ Each step's detail is in [debugging.md](debugging.md). How to run and judge the 
 - testprep effects;
 - tablet debug files (`/root/*.py`, `/root/mods-*.txt`, `/root/drv-*.txt`);
 - the `msm.shrinker_off` debug patch in the linux-7.3.9 tree (uncommitted);
-- the serial root shell;
+- ~~the serial root shell~~ (removed on 2026-12-30: it also made every shutdown about a minute slower, see [debugging.md](debugging.md#slow-shutdown));
 - on the workstation: the `linux-bisect` worktree, `out-bisect/`, `img-bs-*`, and `mlbuild.sh`/`mlpack.sh` (`.pre-bisect` copies; the `SRC`/`OUT` variables default to the old behaviour).
 
 ## Bisect status (2026-12-20 17:40)

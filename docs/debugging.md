@@ -1068,3 +1068,19 @@ How to do it again:
 1. Which supplies exist is in the command DB, `/sys/kernel/debug/cmd-db`. An address that is not there does not exist on the board.
 2. Clock core changes: build with `CLK_KUNIT_TEST` for QEMU's `virt` machine. Without `KUNIT_AUTORUN_ENABLED` the tests are built in but do not run; pass `kunit.enable=1 kunit.autorun=1` and look for `ok` lines. No output is not a pass.
 3. After such a change look at what it touched, not only at the log: picture, Wi-Fi, Bluetooth, keyboard cover, cameras, sensors, NPU.
+
+## Slow shutdown
+
+**Seen:** turning off or restarting Fedora took one to two minutes. The journal of one shutdown had 63 s, most of it in two gaps of 40 s and 16 s.
+
+**Cause:** our own debug aid, not the port. `serial-getty@ttyGS0` logged root in on the USB serial port by itself. Its `login` and `bash` ignored SIGTERM, so systemd waited for its stop timeout, and after the kill they stayed stuck for some seconds more. Stopping only that unit by hand took 48 s, which reproduces it.
+
+**Fix (2026-12-30):** the automatic login and the drop-in that started it are gone from the card. A shutdown after the change has not been timed yet.
+
+**How to look for the next one:**
+
+1. `journalctl -b -1 -o short-monotonic | tail -n 300`, and look for gaps of more than a few seconds.
+2. The lines right after a gap name the unit: `State 'stop-sigterm' timed out. Killing.` or `Stopping timed out`.
+3. Stop that unit alone in a running system with `time systemctl stop UNIT`. If this is slow too, the unit is the cause. Fix that unit; do not lower the timeout for all.
+
+If you need a root shell on USB serial for a debug session, remove it afterwards.
