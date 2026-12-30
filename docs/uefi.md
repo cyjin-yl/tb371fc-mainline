@@ -227,7 +227,7 @@ No partition was written.
 
 The second try, a quarter of an hour earlier, was the same start without a way to read the log.
 
-**The SD card fails in the second kernel, cause found:** `mmc0: tuning execution failed: -5`. `sdc2_clk`, `sdc2_cmd` and `sdc2_data` are at 2 mA instead of 16 mA. Our 7.3.11 kernel has patch 0085, which puts them to sleep at 2 mA when the slot is idle. The device tree in this UEFI image was from before 0085 and has no active state for these pins, so they stay as the last kernel left them. Unbinding and binding `sdhci_msm` does not help. **Rule: give the UEFI image a device tree with 0085.** The fix is not tested yet.
+**The SD card fails in the second kernel, cause found:** `mmc0: tuning execution failed: -5`. `sdc2_clk`, `sdc2_cmd` and `sdc2_data` are at 2 mA instead of 16 mA. Our 7.3.11 kernel has patch 0085, which puts them to sleep at 2 mA when the slot is idle. The device tree in this UEFI image was from before 0085 and has no active state for these pins, so they stay as the last kernel left them. Unbinding and binding `sdhci_msm` does not help. **Rule: give the UEFI image a device tree with 0085.** **Tested the same day:** the same image with the device tree of the 7.3.11 image finds the card (SDR104) and starts Fedora from it up to the desktop, with no failed unit. `fwupdmgr security` then says "UEFI bootservice variables: Locked", still HSI:0.
 
 How the log was read without anybody at the keys: the menu's default was set to `shell` (settings block in `recovery_a`), so the second menu opened the USB serial shell by itself. Afterwards the old default has to be put back. A kernel built with `tb.shell` on its command line does the same without touching the setting.
 
