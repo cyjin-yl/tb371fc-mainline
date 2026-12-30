@@ -1,6 +1,6 @@
 # UEFI, Secure Boot and a TPM
 
-Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). The debug image without Secure Boot has started once on the tablet (2026-12-30), [result below](#first-start-2026-12-30). With Secure Boot it has not.**
+Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). Nothing has been started on the tablet; a first try on 2026-12-30 [did not get as far as the UEFI](#first-try-2026-12-30).** What a first start needs is [below](#a-first-start-on-the-tablet).
 
 ## What exists
 
@@ -209,19 +209,13 @@ Needs:
 
 Risk: it stops with a black or frozen screen. The recovery entry is used once, so a forced restart leads back to Android. Do not count on the watchdog: it has not reset the tablet in earlier hangs. Damage to UFS or RPMB is not expected, since there is no code for it. Open: whether the panel is still lit when the UEFI writes to it, and whether our kernel takes it over afterwards.
 
-## First start (2026-12-30)
+## First try (2026-12-30)
 
-Debug image without Secure Boot, without patch `0004` (no SD card driver, one unknown less), with the kernel of image `sel2` (7.3.10, ramdisk built in) on the FAT disk. **No partition was written**: the boot menu in `recovery_a` started the image from the card with kexec.
+**The UEFI did not start.** An earlier version of this section said that it did. That came from what was seen on the panel, before the log was read, and was wrong. The log: `boot menu: root images/uefi-first.img`, then `root image mount failed`. The menu took the image for a root file system and stopped in its diagnostic shell. The white text was the log of our normal kernel (7.3.11), and "failed to init core: -517" is `ath11k_pci`, which waits there for a part that this shell does not start.
 
-| Step | Result |
-|---|---|
-| UEFI on the panel | Seen by the owner: white text scrolling on black |
-| Kernel started by it, up to our boot menu | Seen by the owner: the menu came a second time |
-| Last lines before it | "failed to … core", error -517 (`EPROBE_DEFER`, the driver is tried again later). Which driver: open, the log has not been read yet |
-| Handed over by the boot loader itself, not by kexec | not tested |
-| Secure Boot on the tablet | not tested |
+No partition was written.
 
-How to repeat it:
+What was prepared, not yet proven on the tablet:
 
 1. `uefi/build.sh build`, then `uefi/build.sh disk LINUX.efi uefi.disk` with a kernel from `uefi/kernel.sh`.
 2. **The device tree needs two more entries in its memory reservation block**: `0x90500000`+`0xbb00000` and `0x9e300000`+`0x1d00000`. The menu puts everything into the lowest free window, about `0x90600000`, but this UEFI accepts the device tree and the disk only in `0xa0000000`-`0xafffffff`. With the entries the kernel lands at `0xa2480000`. Entries of that block, unlike nodes in `/reserved-memory`, are dropped by the EFI stub, so Linux loses no memory.
