@@ -9,9 +9,12 @@
 #   tb-boot-next -s NAME      only set the choice, for the next time the menu starts
 #
 # NAME: android fastboot shell poweroff, an entry of the card (entries/NAME.conf),
-# or image:images/FILE.img
+# FILE.img for an Android boot image in images/ (started with kexec), or
+# image:images/FILE.img for an ext4 root file system there
 set -eu
 die() { echo "tb-boot-next: $*" >&2; exit 1; }
+# The menu mounts what image: names, so a boot image given that way never starts.
+bootimg() { [ "$(head -c 8 "$1" 2>/dev/null | tr -d '\0')" = 'ANDROID!' ]; }
 
 set_only=
 if [ "${1:-}" = -s ]; then set_only=1; shift; fi
@@ -27,15 +30,21 @@ fi
 if [ $# -eq 0 ]; then
 	echo "android fastboot shell poweroff"
 	for f in "$CARD"/entries/*.conf; do [ -f "$f" ] && f=${f##*/} && echo "${f%.conf}"; done
-	for f in "$CARD"/images/*.img; do [ -f "$f" ] && echo "image:images/${f##*/}"; done
+	for f in "$CARD"/images/*.img; do
+		[ -f "$f" ] || continue
+		if bootimg "$f"; then echo "${f##*/}"; else echo "image:images/${f##*/}"; fi
+	done
 	exit 0
 fi
 
 case $1 in
 android|fastboot|shell|poweroff) ;;
 image:*/../*|image:../*) die "bad image path" ;;
-image:*) [ -f "$CARD/${1#image:}" ] || die "no such image: ${1#image:}" ;;
+image:*)
+	[ -f "$CARD/${1#image:}" ] || die "no such image: ${1#image:}"
+	! bootimg "$CARD/${1#image:}" || die "that is a boot image, its name is ${1##*/}" ;;
 */*|.*) die "bad name" ;;
+*.img) bootimg "$CARD/images/$1" || die "no such boot image: $1" ;;
 *) [ -f "$CARD/entries/$1.conf" ] || die "no such entry: $1" ;;
 esac
 [ "$(id -u)" = 0 ] || die "run it as root"
