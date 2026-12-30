@@ -229,7 +229,7 @@ Inferred: the kernel of the second menu exists only on the disk inside the UEFI 
 
 **The second kernel did not find the SD card**, so it could not save its log either. Suspect, not checked: the first kernel leaves card and BH201 redriver in 1.8 V mode, and kexec does not cut their power. The same fault was seen after system suspend ([debugging.md](debugging.md), patch 0026).
 
-Next: repeat it, choose "诊断终端" in the second menu, and read `/sys/firmware/efi` and the mmc lines over the USB serial port.
+Next: repeat it with `tb.shell` on the kernel's command line (`uefi/kernel.sh OUT RAMDISK tb.shell`). Then `/init` skips the menu and opens the shell on USB serial, so `/sys/firmware/efi` and the mmc lines can be read without the card and without anybody pressing a key.
 
 What was prepared:
 

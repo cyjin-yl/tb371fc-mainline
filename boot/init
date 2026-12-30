@@ -252,7 +252,9 @@ mount_sd || say "TB371FC-R38B no exFAT microSD partition"
 # keep the logs on the card while the menu runs, so a forced reboot keeps them too
 ( while [ ! -e /run/menu.done ]; do sleep 3; save_logs; done ) &
 TB_ACTION=shell
-eval "$(/bin/tb-bootmenu menu --card $L 2>/run/bootmenu.log)"
+# tb.shell on the command line: no menu, straight to the diagnostic shell on USB
+# serial. For a kernel that cannot read the card, whose menu would only start Android.
+grep -qw 'tb.shell' /proc/cmdline || eval "$(/bin/tb-bootmenu menu --card $L 2>/run/bootmenu.log)"
 touch /run/menu.done
 say "TB371FC-R38B boot menu: $TB_ACTION ${TB_TITLE:-} ${TB_ERROR:-}"
 case "$TB_ACTION" in android|fastboot|poweroff) ;; *) load_display_bg ;; esac
