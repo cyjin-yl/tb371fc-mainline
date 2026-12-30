@@ -1,6 +1,6 @@
 # UEFI, Secure Boot and a TPM
 
-Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). Nothing has been started on the tablet; a first try on 2026-12-30 [did not get as far as the UEFI](#first-try-2026-12-30).** What a first start needs is [below](#a-first-start-on-the-tablet).
+Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). No start on the tablet is proven yet: the first try on 2026-12-30 did not reach the UEFI, the second [very probably did](#second-try-2026-12-30).** What a first start needs is [below](#a-first-start-on-the-tablet).
 
 ## What exists
 
@@ -215,12 +215,28 @@ Risk: it stops with a black or frozen screen. The recovery entry is used once, s
 
 No partition was written.
 
-What was prepared, not yet proven on the tablet:
+## Second try (2026-12-30)
+
+Same image, named the right way. **The UEFI very probably started and started our kernel. There is no log of it, so it is not proven.**
+
+Observed:
+
+- `last-kexec.txt` on the card has the addresses of the UEFI image (kernel `0xa2480000`), so the first menu read the card and got as far as starting it.
+- USB, seen from the PC: our gadget at 15:58:32, gone at 15:58:35, back at 15:58:37.
+- The owner saw a boot menu that did not find the SD card. After about 37 s the tablet went to Android by itself, which fits that menu's 30 s default.
+
+Inferred: the kernel of the second menu exists only on the disk inside the UEFI image, so only the UEFI can have loaded it. Against it: the gadget was back after 1.7 s, which is short for UEFI and kernel. Not explained yet.
+
+**The second kernel did not find the SD card**, so it could not save its log either. Suspect, not checked: the first kernel leaves card and BH201 redriver in 1.8 V mode, and kexec does not cut their power. The same fault was seen after system suspend ([debugging.md](debugging.md), patch 0026).
+
+Next: repeat it, choose "诊断终端" in the second menu, and read `/sys/firmware/efi` and the mmc lines over the USB serial port.
+
+What was prepared:
 
 1. `uefi/build.sh build`, then `uefi/build.sh disk LINUX.efi uefi.disk` with a kernel from `uefi/kernel.sh`.
 2. **The device tree needs two more entries in its memory reservation block**: `0x90500000`+`0xbb00000` and `0x9e300000`+`0x1d00000`. The menu puts everything into the lowest free window, about `0x90600000`, but this UEFI accepts the device tree and the disk only in `0xa0000000`-`0xafffffff`. With the entries the kernel lands at `0xa2480000`. Entries of that block, unlike nodes in `/reserved-memory`, are dropped by the EFI stub, so Linux loses no memory.
 3. Pack it with `tools/pack.py`, copy it to `images/` on the card, and check the plan first, from Fedora: `tb-bootmenu kexec-plan KERNEL DTB DISK CMDLINE OUT` prints the addresses and loads nothing.
-4. `tb-boot-next image:images/NAME.img`. The menu forgets the choice as it reads it, so the next start is the normal one. It also arms the watchdog with 30 s, which UEFI and kernel have to beat.
+4. `tb-boot-next NAME.img`, the bare file name. `image:images/NAME.img` is for root file systems; with it the first try failed. The menu forgets the choice as it reads it, so the next start is the normal one. It also arms the watchdog with 30 s, which UEFI and kernel have to beat.
 
 The image holds firmware of the tablet. Do not publish it.
 
