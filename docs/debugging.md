@@ -1075,7 +1075,7 @@ How to do it again:
 
 **Cause:** our own debug aid, not the port. `serial-getty@ttyGS0` logged root in on the USB serial port by itself. Its `login` and `bash` ignored SIGTERM, so systemd waited for its stop timeout, and after the kill they stayed stuck for some seconds more. Stopping only that unit by hand took 48 s, which reproduces it.
 
-**Fix (2026-12-30):** the automatic login and the drop-in that started it are gone from the card. A shutdown after the change has not been timed yet.
+**Fix (2026-12-30):** the automatic login and the drop-in that started it are gone from the card. A restart after the change took about 20 s from the command until USB went away (before: 1 to 2 minutes).
 
 **How to look for the next one:**
 

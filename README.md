@@ -61,11 +61,12 @@ git clone --depth=1 --branch $(cat KERNEL_BASE) https://git.kernel.org/pub/scm/l
 tools/build.sh linux out                                  # patches + defconfig + Image, modules, DTB (add NPU=1 for NPU)
 tools/extract-firmware.sh /path/to/linux-firmware fw      # from rooted tablet via adb; never commit fw/
 (cd tools/tb-bootmenu && cargo build --release --target aarch64-unknown-linux-musl)
-BUSYBOX=busybox BOOTMENU=tools/tb-bootmenu/target/aarch64-unknown-linux-musl/release/tb-bootmenu FIRMWARE=fw \
+BUSYBOX=busybox BOOTMENU=tools/tb-bootmenu/target/aarch64-unknown-linux-musl/release/tb-bootmenu FIRMWARE=fw LVM=lvm.static \
   tools/mkramdisk.sh out ramdisk.cpio.gz
 tools/mkimage.sh out ramdisk.cpio.gz tb371fc-recovery.img # < 99 MiB, for recovery_a
 ```
 
+- **`LVM=`** is a static aarch64 `lvm`, for systems on logical volumes, the recommended layout ([rootfs](https://github.com/cyjin-yl/tb371fc-index/tree/main/rootfs#recommended-layout-lvm)). Alpine's `lvm2-static` package has it as `/usr/sbin/lvm.static`. It adds about 1 MB.
 - **Prebuilt kernels & packages:** unpack a release tarball from [Releases](https://github.com/cyjin-yl/tb371fc-mainline/releases) into `out` and continue from `extract-firmware.sh`.
 - **Flashing:** write **only** to `recovery_a` following [device-testing.md](https://github.com/cyjin-yl/tb371fc-index/blob/main/docs/device-testing.md) (or `tools/flash-from-fedora.sh` on a running Fedora tablet, which backs up `recovery_a`, verifies SHA-256 + AVB footer, and rolls back on mismatch).
 - **Pre-rebase static checks:** run [`tools/syncheck.sh`](tools/syncheck.sh), [`tools/hunkcheck.py`](tools/hunkcheck.py), [`tools/compatcheck.py`](tools/compatcheck.py), and [`tools/bitcheck.py`](tools/bitcheck.py) before rebasing onto a new upstream tag.

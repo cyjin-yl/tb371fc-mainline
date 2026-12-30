@@ -11,6 +11,8 @@
 #   BUSYBOX   a static aarch64 busybox
 #   BOOTMENU  tb-bootmenu, static aarch64 (tools/tb-bootmenu)
 #   FIRMWARE  the tree made by tools/extract-firmware.sh
+#   LVM       optional: static aarch64 lvm (Alpine's lvm2-static has /usr/sbin/lvm.static), for
+#             root file systems on logical volumes
 #   GT        optional: static aarch64 gt (libusbgx) for the USB gadget shell
 #   KERNEL_SRC optional: the source tree, for modules_install (default: OUT's source link)
 set -euo pipefail
@@ -24,6 +26,7 @@ X=$(mktemp -d); trap 'chmod -R u+w "$X"; find "$X" -delete' EXIT
 mkdir -p "$X"/{bin,dev,proc,sys,run,tmp,lib/firmware}
 install -m 755 "$BUSYBOX" "$X/bin/busybox"
 install -m 755 "$BOOTMENU" "$X/bin/tb-bootmenu"
+[ -z "${LVM:-}" ] || install -m 755 "$LVM" "$X/bin/lvm"
 [ -z "${GT:-}" ] || install -m 755 "$GT" "$X/bin/gt"
 install -m 755 "$R/boot/init" "$X/init"
 install -D -m 644 "$R/configs/cmdline.txt" "$X/etc/tb-image-cmdline"

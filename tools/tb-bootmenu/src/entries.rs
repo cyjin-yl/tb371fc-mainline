@@ -10,7 +10,7 @@
 //! sort-key    10                          order (default 50; built-ins: android 70, recovery 75, fastboot 80, shell 90, power 99)
 //!
 //! # A: switch_root into a root filesystem, keeping this kernel and its modules
-//! root        /dev/mmcblk0p2             or PARTLABEL=…, or…
+//! root        LABEL=fedora-root          or UUID=…, PARTLABEL=…, /dev/VG/LV, or…
 //! image       images/debian.img          …an ext4 image file, relative to the card folder
 //! rootfstype  btrfs
 //! rootflags   subvol=root

@@ -32,7 +32,7 @@ kind        sd                 # icon: sd img android recovery fastboot shell po
 sort-key    10
 
 # A: switch_root into a root filesystem with this kernel and its signed modules
-root        PARTLABEL=fedora-root      # or UUID=…, LABEL=…, /dev/…
+root        LABEL=fedora-root          # or UUID=…, PARTLABEL=…, /dev/VG/LV: a partition or an LVM volume
 rootfstype  btrfs
 rootflags   subvol=root
 # (or: image images/test.img — an ext4 image file on the card)
@@ -48,6 +48,17 @@ bootimg     images/twrp.img
 devicetree  …                          # optional
 options     …                          # appended to the image's own command line
 ```
+
+## The card's layout is found, not assumed
+
+- **The card partition** is the exFAT one that holds `tb371fc-linux/`, whatever its number and size. Without that folder, the first exFAT partition is used.
+- **A root** is looked for among the partitions first. If none fits, the menu's `/init` starts the card's LVM volume groups with the real `lvm` program and looks again. So an entry with `LABEL=` or `UUID=` does not care which of the two it is.
+- LVM sees only the card's partitions, never the internal storage, and the start writes nothing to them.
+- Linear, striped and mirrored volumes and snapshots can start. Thin pools, caches and RAID need modules and check programs that are not in the ramdisk: do not put a root on them.
+
+Tested on QEMU on 2026-12-30 with the 7.3.11 release kernel: a card with an unrelated exFAT partition first, the card partition second and Fedora 45 on `tb371fc/fedora` third, and a decoy volume group on another disk. The menu took the second partition, only `tb371fc` was started, and Fedora mounted the volume by its label and grew btrfs from 450 MiB to the volume's 3 GiB. **Not yet in the image on the tablet.**
+
+With LVM a system can grow while it runs, and a new one gets its own volume without new partitions. It is the recommended layout for builders of root file systems: [tb371fc-index, rootfs/](https://github.com/cyjin-yl/tb371fc-index/tree/main/rootfs).
 
 ## Any recovery image, Ventoy style
 

@@ -111,29 +111,49 @@ sdlog
 REL=$(uname -r)
 L=/sd/tb371fc-linux
 
+# The card's exFAT partition is the one with tb371fc-linux/ on it, whatever its number
+# and size. A card without that folder still gets its first exFAT partition mounted, for
+# the logs. Only the card is looked at, never the internal storage (sd*).
 mount_sd() {
 	mkdir -p /sd
 	i=0
 	while [ $i -lt 10 ]; do
-		for d in /dev/mmcblk0p1 /dev/mmcblk1p1; do
-			[ -b $d ] && mount -t exfat $d /sd 2>/dev/null && return 0
+		first=
+		for d in /dev/mmcblk*p*; do
+			[ -b $d ] && mount -t exfat $d /sd 2>/dev/null || continue
+			[ -d $L ] && return 0
+			umount /sd; : ${first:=$d}
 		done
+		[ -n "$first" ] && mount -t exfat $first /sd && return 0
 		i=$((i+1)); sleep 0.5
 	done
 	return 1
 }
 
+# Make the logical volumes on the card appear, once: /dev/VG/LV. The filter keeps LVM
+# away from the internal storage, and nothing is written to the card.
+lvm_up() {
+	[ -x /bin/lvm ] && [ ! -e /run/lvm.log ] || return 1
+	modprobe dm-mod; modprobe -q dm-snapshot
+	mkdir -p /run/lock/lvm
+	/bin/lvm vgchange -aay --sysinit --config 'devices { use_devicesfile=0 global_filter=[ "a|^/dev/mmcblk[0-9]+p[0-9]+$|", "r|.*|" ] }
+		activation { udev_sync=0 udev_rules=0 monitoring=0 } backup { backup=0 archive=0 }' >/run/lvm.log 2>&1
+	say "TB371FC-R38B LVM: $(tail -n1 /run/lvm.log)"
+}
+
 # resolve PARTLABEL=…, UUID=…, LABEL=… or a /dev path to a block device
-resolve_root() {
+resolve_dev() {
 	case "$1" in
 	PARTLABEL=*)
 		for u in /sys/class/block/*/uevent; do
 			grep -qx "PARTNAME=${1#PARTLABEL=}" $u && { echo /dev/$(sed -n 's/^DEVNAME=//p' $u); return 0; }
 		done; return 1 ;;
 	UUID=*|LABEL=*) findfs "$1" ;;
-	*) echo "$1" ;;
+	*) [ -b "$1" ] && echo "$1" ;;
 	esac
 }
+# partitions first; the logical volumes only when no partition fits
+resolve_root() { resolve_dev "$1" 2>/dev/null || { lvm_up && resolve_dev "$1"; }; }
 
 # rootboot ROOT FSTYPE FLAGS: ROOT is image:PATH or a device spec. This kernel
 # stays; its signed modules go into a read-only tmpfs over the root's
