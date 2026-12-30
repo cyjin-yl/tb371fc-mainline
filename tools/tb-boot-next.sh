@@ -63,7 +63,8 @@ sync
 echo "next start: $1"
 [ -n "$set_only" ] && exit 0
 if [ -e /system/bin/app_process ]; then
-	exec svc power reboot recovery
+	# the full path: Magisk runs service.d with BusyBox, whose own `svc` would be taken
+	exec /system/bin/svc power reboot recovery
 else
 	exec systemctl reboot --reboot-argument=recovery
 fi
