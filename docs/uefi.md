@@ -1,6 +1,6 @@
 # UEFI, Secure Boot and a TPM
 
-Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). No start on the tablet is proven yet: the first try on 2026-12-30 did not reach the UEFI, the second [very probably did](#second-try-2026-12-30).** What a first start needs is [below](#a-first-start-on-the-tablet).
+Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). The debug image without Secure Boot [runs on the tablet](#third-try-2026-12-30-it-runs) (2026-12-30, from the card); with Secure Boot it has not been tried there.** What a first start needs is [below](#a-first-start-on-the-tablet).
 
 ## What exists
 
@@ -215,21 +215,23 @@ Risk: it stops with a black or frozen screen. The recovery entry is used once, s
 
 No partition was written.
 
-## Second try (2026-12-30)
+## Third try (2026-12-30): it runs
 
-Same image, named the right way. **The UEFI very probably started and started our kernel. There is no log of it, so it is not proven.**
+**The UEFI starts on the tablet, and our kernel starts from it.** Read over the USB serial shell of that kernel:
 
-Observed:
+- `efi: EFI v2.7 by TB371FC, unlocked boot loader`, `/sys/firmware/efi/efivars` is filled, `efi_pstore` registered.
+- The kernel is the 7.3.10 from the disk inside the UEFI image, not the tablet's 7.3.11.
+- `simplefb` has the panel, then `msm` takes it over without an error in the log.
+- There is no `SecureBoot` variable: this is the image without Secure Boot.
+- From the hand-over by the first kernel to USB of the second one: 2 s.
 
-- `last-kexec.txt` on the card has the addresses of the UEFI image (kernel `0xa2480000`), so the first menu read the card and got as far as starting it.
-- USB, seen from the PC: our gadget at 15:58:32, gone at 15:58:35, back at 15:58:37.
-- The owner saw a boot menu that did not find the SD card. After about 37 s the tablet went to Android by itself, which fits that menu's 30 s default.
+The second try, a quarter of an hour earlier, was the same start without a way to read the log.
 
-Inferred: the kernel of the second menu exists only on the disk inside the UEFI image, so only the UEFI can have loaded it. Against it: the gadget was back after 1.7 s, which is short for UEFI and kernel. Not explained yet.
+**The SD card fails in the second kernel, cause found:** `mmc0: tuning execution failed: -5`. `sdc2_clk`, `sdc2_cmd` and `sdc2_data` are at 2 mA instead of 16 mA. Our 7.3.11 kernel has patch 0085, which puts them to sleep at 2 mA when the slot is idle. The device tree in this UEFI image was from before 0085 and has no active state for these pins, so they stay as the last kernel left them. Unbinding and binding `sdhci_msm` does not help. **Rule: give the UEFI image a device tree with 0085.** The fix is not tested yet.
 
-**The second kernel did not find the SD card**, so it could not save its log either. Suspect, not checked: the first kernel leaves card and BH201 redriver in 1.8 V mode, and kexec does not cut their power. The same fault was seen after system suspend ([debugging.md](debugging.md), patch 0026).
+How the log was read without anybody at the keys: the menu's default was set to `shell` (settings block in `recovery_a`), so the second menu opened the USB serial shell by itself. Afterwards the old default has to be put back. A kernel built with `tb.shell` on its command line does the same without touching the setting.
 
-Next: repeat it with `tb.shell` on the kernel's command line (`uefi/kernel.sh OUT RAMDISK tb.shell`). Then `/init` skips the menu and opens the shell on USB serial, so `/sys/firmware/efi` and the mmc lines can be read without the card and without anybody pressing a key.
+Not tested: a start by the boot loader itself instead of kexec, and Secure Boot on the tablet.
 
 What was prepared:
 
