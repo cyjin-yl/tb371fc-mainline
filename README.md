@@ -49,7 +49,7 @@ Verified on the physical Lenovo TB371FC running **Fedora 45 / GNOME 51 with SELi
 | [`settings/`](settings/) | Fedora system profiles: `audio`, `haptics`, `pacing`, `perf`, `power`, `selinux`, `sensors`, `touch`. |
 | [`upstream-patches/`](upstream-patches/) | Clean, submission-ready `linux-next` kernel patches (including `usb/typec` `0091`) and `fedora-selinux` / `hexagonrpc` / `libssc` patch packages. |
 | [`configs/`](configs/), [`boot/`](boot/) | `tb371fc_defconfig`, kernel cmdline, ramdisk `init`, and [`boot/firmware.txt`](boot/firmware.txt) manifest. |
-| [`tools/`](tools/) | Kernel/ramdisk/image builders (`build.sh`, `mkramdisk.sh`, `mkimage.sh`, `flash-from-fedora.sh`, `tb-boot-next.sh`), `tb-bootmenu`, `tb-sensors`, `camera-af`, `asr`, and static rebase checks. |
+| [`tools/`](tools/) | Kernel/ramdisk/image builders (`build.sh`, `mkramdisk.sh`, `mkimage.sh`, `flash-from-fedora.sh`, `tb-boot-next.sh`, `tb-android-return.sh`), `tb-bootmenu`, `tb-sensors`, `camera-af`, `asr`, and static rebase checks. |
 | [`docs/`](docs/) | Start at [handoff.md](docs/handoff.md); see also [npu.md](docs/npu.md), [npu-isa-sweep.md](docs/npu-isa-sweep.md), [npu-network-format.md](docs/npu-network-format.md), [uefi.md](docs/uefi.md), [selinux.md](docs/selinux.md), [camera-af.md](docs/camera-af.md), [charging-usb-stock-plan.md](docs/charging-usb-stock-plan.md), [upstream-audit.md](docs/upstream-audit.md), [debugging.md](docs/debugging.md). |
 
 ## Build
