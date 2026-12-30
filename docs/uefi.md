@@ -1,6 +1,6 @@
 # UEFI, Secure Boot and a TPM
 
-Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). The debug image without Secure Boot [runs on the tablet](#third-try-2026-12-30-it-runs) (2026-12-30, from the card); with Secure Boot it has not been tried there.** What a first start needs is [below](#a-first-start-on-the-tablet).
+Idea of the user, 2026-12-24. **State (2026-12-26): the tablet's own kernel starts through it on QEMU with Secure Boot on (from boot-image ramdisk or from a GPT microSD image via our source-only SDCC2 driver). [It runs on the tablet too](#on-the-tablet-2026-12-30), with and without Secure Boot, up to the Fedora desktop (2026-12-30, started from the card with kexec).** What a first start needs is [below](#a-first-start-on-the-tablet).
 
 ## What exists
 
@@ -215,6 +215,8 @@ Risk: it stops with a black or frozen screen. The recovery entry is used once, s
 
 No partition was written.
 
+<a id="on-the-tablet-2026-12-30"></a>
+
 ## Third try (2026-12-30): it runs
 
 **The UEFI starts on the tablet, and our kernel starts from it.** Read over the USB serial shell of that kernel:
@@ -231,7 +233,18 @@ The second try, a quarter of an hour earlier, was the same start without a way t
 
 How the log was read without anybody at the keys: the menu's default was set to `shell` (settings block in `recovery_a`), so the second menu opened the USB serial shell by itself. Afterwards the old default has to be put back. A kernel built with `tb.shell` on its command line does the same without touching the setting.
 
-Not tested: a start by the boot loader itself instead of kexec, and Secure Boot on the tablet.
+## With Secure Boot (2026-12-30)
+
+Same recipe with `build.sh build --keys` and the kernel signed with the test key `db`. On QEMU first: "Secure Boot: on", and a disk with an unsigned program is refused. Then on the tablet, Fedora from the card:
+
+- efivars: `SecureBoot` = 1, `SetupMode` = 0, `PK`, `KEK` and `db` are there.
+- `fwupdmgr security`: UEFI secure boot **Enabled**, UEFI platform key **Valid**, UEFI bootservice variables **Locked**.
+- Still HSI:0. Missing for level 1: a TPM, firmware updates over fwupd, a known CPU. Lockdown is "Unknown", because the kernel does not have that LSM.
+- **`efivarfs` was not mounted**, and then fwupd says "secure boot: Not found". systemd mounts it at the start, and it was a module. Now `CONFIG_EFIVAR_FS=y`, not tested yet; until such a kernel runs: `modprobe efivarfs`, mount it, restart fwupd.
+
+**This gives no real protection.** The keys are test keys, the boot loader is unlocked and checks nobody, and the image is started by a menu that anybody can change.
+
+Not tested: a start by the boot loader itself instead of kexec, and the refusal of an unsigned kernel on the tablet itself.
 
 What was prepared:
 
