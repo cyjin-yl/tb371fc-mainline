@@ -74,7 +74,21 @@ As a library: `npuc::compile(&Graph)`, `npuc::lower` (graph to layers of the fil
 
 Run `cargo run --release --example softmax` in `npu/compiler` for median CPU post-processing times on deterministic byte tensors. Each row reports points × channels and microseconds per tensor, including table setup and output allocation. Model execution and file I/O are excluded.
 
-Run `cargo run --release --example glass_blur` for a host-only RGBA8 backdrop filter. Two depthwise layers apply `[1, 2, 1] / 4` horizontally and vertically, rounding to a byte after each pass. Eight neighbouring 64×64 tiles fill one 32-channel group. A one-pixel border uses neighbouring pixels across seams and clamps at the outer edge. The example checks both passes against a scalar filter over the entire strip and reports logical operation counts and buffer sizes. It does not submit a network or measure hardware speed.
+### Backdrop filter on Linux
+
+`cargo run --release --example glass_blur` compiles the graphs and checks both passes against an independent scalar filter. It prints the network hash before the results for each shape, without opening a device. Two depthwise layers apply `[1, 2, 1] / 4` horizontally and vertically to premultiplied RGBA8, rounding to a byte after each pass. Eight neighbouring 64×64 tiles fill one 32-channel group. Their one-pixel borders sample the adjacent tile at a seam and clamp at the outer edge of the strip.
+
+For an end-to-end correctness check, use Python 3 with NumPy, PyOpenGL and a surfaceless EGL implementation supporting OpenGL ES 3.1. Run in this directory.
+
+```sh
+cargo test --release --locked --example glass_blur
+cargo build --release --locked --example glass_blur
+python3 examples/glass_gles.py target/release/examples/glass_blur
+```
+
+The first compute shader packs a 512×64 image into a 66×66×32 tensor. The executable reads that tensor on stdin and returns a 64×64×32 tensor on stdout. By default it runs the compiler's integer reference. On a Linux tablet with the matching driver, `--device HASH` on the **Python** command selects the NPU. Supply the reviewed eight-tile hash. The executable checks the graph, the input size and the hash before opening the accelerator. Incorrect hashes fail without falling back.
+
+The second shader reads the tiled result as it applies a translucent tint, avoiding a separate 128 KiB untiled intermediate. The test checks all three buffers independently. GPU readback and the NPU fence wait are blocking. The reported cold times include shader compilation, starting a process and host copies. Check the printed renderer since Mesa can run these shaders in software. This probe has no macOS IOSurface integration and measures no display frames.
 
 ### Long networks
 
