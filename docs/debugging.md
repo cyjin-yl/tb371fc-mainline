@@ -74,6 +74,18 @@ Mistakes and traps from December 2026, so they are not repeated:
 
 **Serial shell stuck in a command.** Ctrl-C does not reach it. Disconnecting the USB device from the computer's side starts a new shell, without restarting the tablet: write `0` and then `1` to `/sys/bus/usb/devices/BUS-PORT/authorized`. The first command after that may go unanswered. Avoid the cause: no `grep -r` over a mounted root, because it blocks on FIFOs; use `find -type f` and `timeout`.
 
+### Writing to the card from the diagnostic shell (2027-01-02, new 256 GB card)
+
+| What was seen | Cause | What to do |
+|---|---|---|
+| `mmc0: tuning execution failed: -5`, I/O errors, a write that never ends. **A file has the right hash at first and a wrong one once the cache is dropped** | The menu's 6.12 kernel runs this card at 202 MHz (SDR104). At 50 MHz the same writes went through and were right. Not tried with a newer kernel, or with another card of this type | Before the first write: `echo 50000000 > /sys/kernel/debug/mmc0/clock`. After it: `sync; echo 3 > /proc/sys/vm/drop_caches`, and only then `sha256sum`. About 20 MB/s |
+| a file sent over the serial port arrives broken, or commands begin with `AT` | ModemManager on the PC sends `AT` to every new serial port | Wait about 15 s after the port appears, compare the SHA-256 on the tablet and send again if it differs |
+| typed commands arrive with letters missing | A `head -c N` of a broken transfer still reads the same line | `killall head`, and begin each command with Ctrl-U and a new line |
+| the system starts by itself while you still prepare something | After 30 s the menu starts the first entry of the card | Have everything ready first, then restart and choose 诊断终端 |
+
+A large file on the card need not be sent whole: send the changed blocks, write them in place with `dd conv=notrunc`, drop the cache, and compare the hash of
+those blocks. 183 MiB of a 24 GiB image took 40 s this way, with the card in the tablet.
+
 ## Choosing Android comes back to the boot menu
 
 2026-12-23. Every start of Android from the menu ended in the menu again.
