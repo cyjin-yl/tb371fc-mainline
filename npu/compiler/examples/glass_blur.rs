@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Host-only NPU230 candidate for a premultiplied RGBA8 backdrop.
+//! NPU230 candidate for a premultiplied RGBA8 backdrop.
 //! cargo run --release --example glass_blur
 //! Compiles two depthwise passes and checks their integer software results.
-//! No device submission, compositor binding, or floating-point equivalence.
+//! A device run requires an explicit --strip HASH. No macOS binding or FP16 equivalence.
 
 use npuc::graph::Weights;
 use npuc::reference::{Rounding, run_layers};
@@ -93,15 +93,20 @@ fn compare(name: &str, sample: Sample, tiles: usize, results: &[Vec<u8>]) {
     }
 }
 
-fn verify(tiles: usize) -> npuc::Result<[usize; 3]> {
+fn graph(tiles: usize) -> Graph {
     // A single group has 32 lanes. Fill them with up to eight adjacent RGBA tiles.
     let channels = 4 * tiles;
     let shape = (PADDED as u32, PADDED as u32, channels as u32);
-    let g = Graph::chain(
+    Graph::chain(
         shape,
         UNIT,
         vec![blur((1, 3), channels), blur((3, 1), channels)],
-    );
+    )
+}
+
+fn verify(tiles: usize) -> npuc::Result<[usize; 3]> {
+    let g = graph(tiles);
+    let channels = 4 * tiles;
     let c = compile(&g)?;
     check::check(&c)?;
     let l = lower(&g)?;
@@ -131,7 +136,8 @@ fn verify(tiles: usize) -> npuc::Result<[usize; 3]> {
         let results = run_layers(&l, &c.plans, &[data], Rounding::default())?;
         compare(name, sample, tiles, &results);
     }
-    let (h, w, d) = shape;
+    println!("  network hash {:016x}", c.hash());
+    let (h, w, d) = c.inputs[0];
     let input = c.input_forms[0].size(h, w, d);
     println!(
         "{tiles} tile(s): both passes exact on impulse, ramp and edge; {} layers, {} B network, {} B constants",
@@ -151,7 +157,7 @@ fn verify(tiles: usize) -> npuc::Result<[usize; 3]> {
     Ok([input, c.intermediate_size, c.output_size])
 }
 
-fn main() -> npuc::Result<()> {
+fn self_test() -> npuc::Result<()> {
     let single = verify(1)?;
     let packed = verify(8)?;
     assert_eq!(single, packed, "one group should fit both shapes");
@@ -160,5 +166,61 @@ fn main() -> npuc::Result<()> {
 
 #[test]
 fn packed_tiles_match_strip() -> npuc::Result<()> {
-    main()
+    self_test()
+}
+
+// One pre-packed strip. Validate the full graph, size and requested network
+// before opening the device. Keep stdout exclusively for the result.
+fn strip(backend: &str, data: Vec<u8>) -> npuc::Result<Vec<u8>> {
+    if data.len() != PADDED * PADDED * 32 {
+        npuc::fail!("expected exactly one 66 by 66 by 32 input");
+    }
+    let g = graph(8);
+    let c = compile(&g)?;
+    check::check(&c)?;
+    if backend == "reference" {
+        return npuc::reference::run_plans(&lower(&g)?, &c.plans, &[data], Rounding::default());
+    }
+    if backend != format!("{:016x}", c.hash()) {
+        npuc::fail!("network hash mismatch, no device opened");
+    }
+    let dev = npuc::drm::Device::open(std::path::Path::new("/dev/accel/accel0"))?;
+    dev.load(&c)?.run(&[data])
+}
+
+fn main() -> npuc::Result<()> {
+    use std::io::{Read, Write};
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => self_test(),
+        [flag, backend] if flag == "--strip" => {
+            let mut data = Vec::new();
+            std::io::stdin()
+                .take((PADDED * PADDED * 32 + 1) as u64)
+                .read_to_end(&mut data)
+                .map_err(|e| npuc::Error(e.to_string()))?;
+            let out = strip(backend, data)?;
+            std::io::stdout()
+                .write_all(&out)
+                .map_err(|e| npuc::Error(e.to_string()))
+        }
+        _ => npuc::fail!("usage: glass_blur [--strip reference|HASH]"),
+    }
+}
+
+#[test]
+fn strip_checks_bounds_and_backend() {
+    let input = vec![117; PADDED * PADDED * 32];
+    assert!(strip("reference", vec![]).is_err());
+    assert!(strip("reference", vec![0; input.len() + 1]).is_err());
+    assert!(
+        strip("wrong", input.clone())
+            .unwrap_err()
+            .0
+            .contains("hash mismatch")
+    );
+    assert_eq!(
+        strip("reference", input).unwrap(),
+        vec![117; SIDE * SIDE * 32]
+    );
 }
