@@ -74,6 +74,8 @@ As a library: `npuc::compile(&Graph)`, `npuc::lower` (graph to layers of the fil
 
 Run `cargo run --release --example softmax` in `npu/compiler` for median CPU post-processing times on deterministic byte tensors. Each row reports points × channels and microseconds per tensor, including table setup and output allocation. Model execution and file I/O are excluded.
 
+Run `cargo run --release --example glass_blur` for a host-only RGBA8 backdrop filter. Two depthwise layers apply `[1, 2, 1] / 4` horizontally and vertically, rounding to a byte after each pass. Eight neighbouring 64×64 tiles fill one 32-channel group. A one-pixel border uses neighbouring pixels across seams and clamps at the outer edge. The example checks both passes against a scalar filter over the entire strip and reports logical operation counts and buffer sizes. It does not submit a network or measure hardware speed.
+
 ### Long networks
 
 A file has up to 70 layers, in chunks of at most 30720 bytes, the largest values in the samples. A longer network becomes several files, `part0`, `part1`, ..., each as long as possible. Each part declares the upstream tensors it consumes as inputs, so cuts work cleanly across DAG skip connections (for example, Keras U-Net 128 splits into 7 files carrying 4 long encoder-to-decoder skip connections). `run` and `check` then take the hashes of all parts with commas. Multi-chunk files and multi-file networks up to 294 layers across 7 files have run bit-exact on the NPU.
