@@ -1131,6 +1131,19 @@ digest. Command and data CRC and timeout counters were zero on each boot.
 Writing `macos` to `/run/bootmenu.once` then launched the registered
 entry and UniXNU began reading the card.
 
+Two further orderly macOS v83 restarts into this recovery produced the
+same SDR50 parameters, zero command/data CRC errors and timeouts and a
+matching full v83 digest. The macOS image in both runs predates UniXNU's
+SDCC2 power-down change. These five restarts exercise the recovery fix.
+
+An independent Linux 7.3.11 source build produced 994 in-tree modules.
+The rebuilt DTB with patch 0098 matched the separately compiled board DTB
+byte for byte (SHA-256 `0db11c453357b43f06a0da4e5192b0179bc5cc1264d7c953db2e2ef3c2544214`).
+The source-built `Image` had SHA-256
+`ddcb56148a093ad470f4fc8ee3cd50ece56e95152115b1efcfcc0114cb5d04f0`.
+The recovery used on the tablet kept the release kernel and its 996
+matching signed modules.
+
 On the Linux workstation, ModemManager probed the new ACM ports with
 AT and QCDM traffic for about 25 seconds. During that interval a second
 reader could consume part of the console reply. The following rule in
@@ -1140,7 +1153,11 @@ other Linux gadgets use the same IDs.
 
 ```udev
 SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", ATTRS{manufacturer}=="TB371FC", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1"
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="371f", ATTRS{manufacturer}=="TB371FC", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1"
 ```
+
+The second rule follows the tablet into UniXNU. Both ignore properties
+were present after enumeration with each USB ID pair.
 
 Run `udevadm control --reload-rules` before the next enumeration. Check
 both `ID_MM_*_IGNORE=1` properties with `udevadm info -q property -n
