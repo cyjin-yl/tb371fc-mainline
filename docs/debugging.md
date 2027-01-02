@@ -1136,6 +1136,14 @@ same SDR50 parameters, zero command/data CRC errors and timeouts and a
 matching full v83 digest. The macOS image in both runs predates UniXNU's
 SDCC2 power-down change. These five restarts exercise the recovery fix.
 
+The next three successful warm returns came from v83, recovery and
+UniXNU `owner-01`, respectively. The last one used the shutdown hook
+from `e3d2a7e` and reached a logged-in macOS 27.3 desktop before an
+orderly restart. All eight runs reached the same SDR50 configuration,
+passed the full v83 checksum and recorded zero command and data CRC
+errors and timeouts. The controller settings describe the Linux probe.
+The outgoing rail voltages still need electrical measurement.
+
 An independent Linux 7.3.11 source build produced 994 in-tree modules.
 The rebuilt DTB with patch 0098 matched the separately compiled board DTB
 byte for byte (SHA-256 `0db11c453357b43f06a0da4e5192b0179bc5cc1264d7c953db2e2ef3c2544214`).
