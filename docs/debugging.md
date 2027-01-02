@@ -1144,6 +1144,13 @@ passed the full v83 checksum and recorded zero command and data CRC
 errors and timeouts. The controller settings describe the Linux probe.
 The outgoing rail voltages still need electrical measurement.
 
+A second orderly `owner-01` restart with the updated Wi-Fi root and
+one additional recovery restart brought the total to ten (five from
+recovery, three from v83 and two from `owner-01`). Both passed the
+same checks with `debug=1`. The former logged a single missing command
+completion during the preceding macOS startup. Linux read back all
+38,699,008 bytes of the reference image correctly on both returns.
+
 An independent Linux 7.3.11 source build produced 994 in-tree modules.
 The rebuilt DTB with patch 0098 matched the separately compiled board DTB
 byte for byte (SHA-256 `0db11c453357b43f06a0da4e5192b0179bc5cc1264d7c953db2e2ef3c2544214`).
