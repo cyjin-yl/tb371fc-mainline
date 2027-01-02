@@ -1151,6 +1151,13 @@ same checks with `debug=1`. The former logged a single missing command
 completion during the preceding macOS startup. Linux read back all
 38,699,008 bytes of the reference image correctly on both returns.
 
+By 2027-01-03 (UTC+8), seven returns from recovery, three from v83,
+two from `owner-01` and one each from `owner-smc-01` and `owner-smc-03`
+had passed all 14 first probes and reference reads. On the four most
+recent returns, `debug=1` exposed the shell before mount, caps remained
+`4047020f`, and CRC and timeout counters stayed at zero. `owner-smc-03`
+also logged one missing command completion during its own macOS startup.
+
 An independent Linux 7.3.11 source build produced 994 in-tree modules.
 The rebuilt DTB with patch 0098 matched the separately compiled board DTB
 byte for byte (SHA-256 `0db11c453357b43f06a0da4e5192b0179bc5cc1264d7c953db2e2ef3c2544214`).
