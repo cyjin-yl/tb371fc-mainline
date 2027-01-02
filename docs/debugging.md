@@ -1096,3 +1096,24 @@ How to do it again:
 3. Stop that unit alone in a running system with `time systemctl stop UNIT`. If this is slow too, the unit is the cause. Fix that unit; do not lower the timeout for all.
 
 If you need a root shell on USB serial for a debug session, remove it afterwards.
+
+## SDXC initialisation after a warm restart (2027-01-02)
+
+On a TB371FC with a SanDisk SR256, Android could read the card but
+recovery 7.3.11 twice failed with `mmc0: error -84 writing Cache Enable
+bit`. The first attempt recorded command and data CRC errors and the
+second a data CRC error. Linux `drivers/mmc/core/sd.c` enables the cache
+through the SD extension register write (CMD49) after selecting bus speed.
+The absent block device explains both the empty menu and the unconsumed
+`bootmenu.once`. The previous OS in this run was Android.
+
+On the unmounted, childless SDCC2 host, a retry with SDR104 and DDR50
+removed from `mmc0/caps` (`405f020f` → `4047020f`) reached SDR50 at
+100 MHz with 1.8 V signalling. Reading the entire 38,699,008-byte v83
+image from read-only exFAT produced Android's digest and no CRC errors.
+Patch 0098 moves that choice to the board DT before enumeration. Its
+`sdhci-caps-mask` high cell clears bits 1 and 2 of `CAPABILITIES_1`.
+This also limits Linux systems that inherit this controller. The card
+keeps the CMD11 handshake, redriver sequencing and integrity checks.
+This experiment did not measure the physical waveform or prove which
+component limits timing margin.

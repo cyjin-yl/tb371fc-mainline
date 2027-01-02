@@ -1,0 +1,27 @@
+From: TB371FC contributors <tb371fc@localhost>
+Date: Sat, 2 Jan 2027 20:54:00 +0800
+Subject: [PATCH] arm64: dts: qcom: sm8250-lenovo-tb371fc: limit SD to SDR50
+
+An Android warm restart with a SanDisk SR256 behind the BH201 can
+reach CMD49 and fail with -EILSEQ while enabling the cache. Reprobing
+at the original capabilities failed again. With SDR104 and DDR50
+masked, the same card read the complete boot image at 100 MHz with
+zero CRC errors. Apply the mask before the very first rescan.
+
+CAPABILITIES_1 is the high cell. Keep SDR50 and the CMD11 switch.
+---
+ arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+--- a/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
++++ b/arch/arm64/boot/dts/qcom/sm8250-lenovo-tb371fc.dts
+@@ -1647,6 +1647,8 @@ &sdhc_2 {
+ 	cd-gpios = <&tlmm 14 GPIO_ACTIVE_HIGH>;
+ 	no-mmc;
+ 	no-sdio;
++	/* BH201: keep SD at SDR50 or below across warm restarts. */
++	sdhci-caps-mask = <0x00000006 0x00000000>;
+ 	/* The redriver needs 100 ms after power-on */
+ 	post-power-on-delay-ms = <100>;
+ 	pinctrl-0 = <&sdc2_default>, <&sd_cd_default>, <&sd_redriver_default>;
