@@ -1158,6 +1158,13 @@ recent returns, `debug=1` exposed the shell before mount, caps remained
 `4047020f`, and CRC and timeout counters stayed at zero. `owner-smc-03`
 also logged one missing command completion during its own macOS startup.
 
+Two more restarts from recovery and three from macOS `owner-smc-04`
+brought the total to 19 first-probe successes. Each returned at SDR50,
+100 MHz, four lines, 1.80 V signalling and 2.9–3.0 V VDD. Each matched
+the full reference digest with all four CRC and timeout counters at
+zero. The three macOS boots logged 1, 1 and 0 commands without a
+completion bit during their own card initialization.
+
 An independent Linux 7.3.11 source build produced 994 in-tree modules.
 The rebuilt DTB with patch 0098 matched the separately compiled board DTB
 byte for byte (SHA-256 `0db11c453357b43f06a0da4e5192b0179bc5cc1264d7c953db2e2ef3c2544214`).
