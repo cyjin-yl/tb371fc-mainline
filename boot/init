@@ -1,8 +1,6 @@
 #!/bin/busybox sh
 # SPDX-License-Identifier: AGPL-3.0-only
-# TB371FC Linux 6.12 r7 minimal diagnostic init (2026-12-16).
-# Writes only new files under tb371fc-log/ on the microSD card. Paints the inherited framebuffer, brings up a USB2
-# CDC-ACM root shell, and reboots by itself after 100 s unless /run/stay exists.
+# TB371FC recovery. Keep the bootloader framebuffer until the menu hands off.
 /bin/busybox --install -s /bin
 export PATH=/bin
 mkdir -p /proc /sys /dev /run /tmp /sys/kernel/config /sys/fs/pstore
@@ -59,7 +57,7 @@ usb_up() {
 	echo 0x0104 > $g/idProduct
 	echo TB371FC612 > $g/strings/0x409/serialnumber
 	echo TB371FC > $g/strings/0x409/manufacturer
-	echo "TB371FC Linux 6.12 diagnostic" > $g/strings/0x409/product
+	echo "TB371FC Linux $(uname -r) diagnostic" > $g/strings/0x409/product
 	echo acm > $g/configs/c.1/strings/0x409/configuration
 	ln -s $g/functions/acm.GS0 $g/configs/c.1/ 2>/dev/null
 	# GS1 carries only the kernel console, with configs/cmdline-debug.txt
@@ -74,6 +72,42 @@ i=0
 while [ $i -lt 15 ]; do usb_up && break; i=$((i+1)); sleep 1; done
 echo "usb tries=$i udc=$(ls /sys/class/udc 2>&1)" > /run/usb.log
 say "TB371FC-R38B $(cat /run/usb.log)"
+
+# One serial session for both the menu and the diagnostic terminal. Redirect
+# the entire loop so it cannot keep the menu's stdout pipe open during handoff.
+serial_shell() {
+	[ -z "${shell_pid:-}" ] || return
+	setsid sh -c '
+		while true; do
+			if [ -c /dev/ttyGS0 ]; then
+				sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+			fi
+			sleep 1
+		done
+	' </dev/null >/dev/null 2>&1 &
+	shell_pid=$!
+}
+
+# The UFS partition may arrive after USB. A missing or damaged setting never
+# opts a tablet into a debug shell. This path has no dependency on /sd or msm.
+i=0
+while [ "$i" -lt 20 ]; do
+	debug=$(/bin/tb-bootmenu debug status 2>/dev/null) && break
+	i=$((i+1))
+	sleep 0.1
+done
+if [ "$debug" = on ]; then
+	serial_shell
+	# With the standard tty0 command line, stream kernel records separately.
+	# Only this reader can block when the host has no second terminal open.
+	if ! grep -q '^ttyGS1 ' /proc/consoles; then
+		(while true; do
+			[ -c /dev/ttyGS1 ] && dd if=/dev/kmsg of=/dev/ttyGS1 bs=16k 2>/dev/null
+			sleep 1
+		done) &
+	fi
+	echo "<6>TB371FC debug shell on ttyGS0 before SD mount" >/dev/kmsg
+fi
 # The display driver starts only after the menu. msm replaces simplefb, the
 # framebuffer the bootloader left lit, and the panel then stays dark until the
 # blank cycle below: loaded under the menu, it blacked the screen out while
@@ -270,7 +304,7 @@ rootboot() {
 # kexec itself and prints the other choices as TB_* assignments.
 mount_sd || say "TB371FC-R38B no exFAT microSD partition"
 # keep the logs on the card while the menu runs, so a forced reboot keeps them too
-( while [ ! -e /run/menu.done ]; do sleep 3; save_logs; done ) &
+( while [ ! -e /run/menu.done ]; do sleep 3; [ -e /run/menu.done ] || save_logs; done ) &
 TB_ACTION=shell
 # tb.shell on the command line: no menu, straight to the diagnostic shell on USB
 # serial. For a kernel that cannot read the card, whose menu would only start Android.
@@ -289,12 +323,7 @@ esac
 # shell, or anything that returned: diagnostic mode with display and USB shell.
 ( while [ ! -e /run/display.done ]; do sleep 0.2; done; coldplug ) &
 
-( while true; do
-	if [ -c /dev/ttyGS0 ]; then
-		setsid sh -c 'exec sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1'
-	fi
-	sleep 2
-done ) &
+serial_shell
 
 n=0
 while true; do

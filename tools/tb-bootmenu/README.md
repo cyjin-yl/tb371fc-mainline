@@ -13,13 +13,36 @@ Swapping the microSD card swaps the systems on offer, like a game cartridge. The
 | **Card** `tb371fc-linux/entries/*.conf` | The systems the card offers, one file each |
 | **Card** `tb371fc-linux/images/*.img` | Any Android boot or recovery image, offered as is, with no entry file needed (like Ventoy's ISOs) |
 | **Card** `tb371fc-linux/bootmenu.once` | A one-shot choice (an entry id, or `image:REL` for an image with no entry; the id of a file in `images/` is its name). Read and deleted at the next boot; used by test automation |
-| **Tablet** the 4 KiB before the last in `recovery_a` (the last is AVB's footer) | Settings: default entry, timeout, theme, time-zone offset |
+| **Tablet** the 4 KiB before the last in `recovery_a` (the last is AVB's footer) | Settings: default entry, timeout, theme, time-zone offset, USB serial debug |
 | **Tablet** the first 32 bytes of `misc` | Android's "restart to recovery" request. The menu clears it before it restarts into Android, or the bootloader would come back to the menu each time. Only a bare `boot-recovery` is cleared; a request with arguments stays (`src/bcb.rs`) |
 | **Tablet** initramfs `/stock-recovery` | The stock recovery image and the device tree stock Android booted with, bundled at pack time |
 
 The settings block sits past the end of the boot image. The image is about 20 MiB of a 100 MiB partition, the bootloader reads only the sizes in the image header, and flashing writes only the image's own bytes, so settings survive reflashing. The menu writes the block only when it is all zeros, all 0xFF, or already ours (magic `TBBM1` plus CRC-32), and reads every write back. It never overwrites data it doesn't recognize. When it can't save, the settings screen says why.
 
 The default is either "the system on the card" (the first entry of whatever card is inserted, which is the default setting), Android, or one entry id. If that entry isn't on the current card, the menu falls back to the card's first system.
+
+## Debugging from the menu
+
+Choose **启动设置 → USB 串口调试** or run `tb-bootmenu debug on` in the
+diagnostic terminal. `debug status` reads the saved value and `debug off`
+disables it for the next boot. Older settings default to off. The switch
+persists in `recovery_a` as `debug=1`, independently of the card. It
+exposes a root shell to the connected USB host during the menu.
+
+On the next recovery start the first ACM interface (`ttyGS0`) opens a
+shell before mounting the card. The second (`ttyGS1`) streams kernel
+records. The menu keeps simplefb available for UniXNU. With debug on,
+an empty card list suspends the countdown. Otherwise `touch /run/stay`
+holds the current menu. To choose an entry from that shell, write its
+ID to `/run/bootmenu.once`, for example `echo macos > /run/bootmenu.once`.
+The ID must already be in the menu. The card's own `bootmenu.once` still
+has priority. Choosing the diagnostic terminal starts msm and keeps a
+single shell. Reboot to the menu for a subsequent UniXNU start.
+
+Volume keys move across page boundaries. Arrow left/right and Page Up/Down
+jump by a page. The selected entry's full label appears above the grid
+when it fits. The gauge uses `mm8013` to avoid reporting the pen's battery.
+For an offline preview, add `--debug` to the `render` command.
 
 ## Entries
 

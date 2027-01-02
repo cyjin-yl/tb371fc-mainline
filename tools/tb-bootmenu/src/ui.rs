@@ -2,7 +2,7 @@
 //! The menu screens as SVG documents, rendered with resvg.
 //!
 //! Design rules (the owner's "native feel, kill AI slop"):
-//! - Device firmware, not a web page: a flat field, one row of large line icons,
+//! - Device firmware, not a web page: a flat field, at most two rows of line icons,
 //!   a label under each. No gradients, glow, glass, shadows or emoji.
 //! - One accent: the focused item gets a quiet raised plate and full-contrast
 //!   ink; everything else recedes. Day and night palettes share the layout.
@@ -30,10 +30,11 @@ pub struct Palette {
     ink: &'static str,
     muted: &'static str,
     faint: &'static str,
+    accent: &'static str,
 }
 
-pub const DARK: Palette = Palette { bg: "#111214", plate: "#25272b", ink: "#f2f2f3", muted: "#8c8f95", faint: "#62656b" };
-pub const LIGHT: Palette = Palette { bg: "#f3f3f1", plate: "#e2e2df", ink: "#111214", muted: "#5f6268", faint: "#8f9297" };
+pub const DARK: Palette = Palette { bg: "#101318", plate: "#1e2939", ink: "#f5f7fa", muted: "#b3bdcb", faint: "#8d99ab", accent: "#8fc4ff" };
+pub const LIGHT: Palette = Palette { bg: "#f7f8fa", plate: "#e1edff", ink: "#121b27", muted: "#485669", faint: "#59697f", accent: "#135cae" };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -110,7 +111,7 @@ pub struct Battery {
 
 pub enum Screen<'a> {
     /// `cur == tiles.len()` focuses the settings button.
-    Main { tiles: &'a [Tile<'a>], cur: usize, status: String },
+    Main { tiles: &'a [Tile<'a>], cur: usize, status: &'a str, debug: bool, card: bool },
     Settings { rows: &'a [(&'a str, String)], cur: usize, note: Option<&'a str> },
 }
 
@@ -138,11 +139,17 @@ fn esc(s: &str) -> String {
 /// can be any length). Widths are estimates: a Han glyph is one em, Latin
 /// averages 0.56 em in Inter.
 fn fit(s: &str, size: f32, max: f32) -> String {
-    let wch = |c: char| if has_cjk(&c.to_string()) { size } else { size * 0.56 };
+    let wch = |c: char| size * match c {
+        'i' | 'l' | '.' | ' ' => 0.35,
+        'W' | 'M' | 'w' | 'm' | '@' => 1.0,
+        'A'..='Z' => 0.8,
+        c if c.is_ascii() => 0.65,
+        _ => 1.0,
+    };
     if s.chars().map(wch).sum::<f32>() <= max {
         return s.to_owned();
     }
-    let mut w = size * 0.56 * 1.2; // the ellipsis
+    let mut w = size; // the ellipsis
     let mut o: String = s.chars().take_while(|&c| {
         w += wch(c);
         w <= max
@@ -175,15 +182,41 @@ fn icon(o: &mut String, x: f32, y: f32, px: f32, ink: &str, body: &str) {
     );
 }
 
-/// Where a tap lands: `[x, y, w, h]` in screen pixels, one per focusable item,
-/// in focus order (main: the tiles, then the settings button; settings: the rows).
-pub type Hits = Vec<[f32; 4]>;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Item(usize),
+    Prev,
+    Next,
+}
+
+pub struct Hit {
+    pub target: Target,
+    rect: [f32; 4],
+}
+
+impl Hit {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let [left, top, width, height] = self.rect;
+        x >= left && x < left + width && y >= top && y < top + height
+    }
+}
+
+pub type Hits = Vec<Hit>;
+
+fn scale(w: f32, h: f32) -> f32 {
+    (h / 1840.0).min(w / 1520.0)
+}
+
+pub fn page_size(w: f32, h: f32) -> usize {
+    let width = w / scale(w, h);
+    2 * (((width - 220.0) / 480.0) as usize).clamp(2, 6)
+}
 
 /// The SVG document for one frame, and the tap targets on it.
 pub fn svg(screen: &Screen, battery: Option<&Battery>, p: &Palette, w: u32, h: u32) -> (String, Hits) {
-    let s = h as f32 / 1840.0;
+    let s = scale(w as f32, h as f32);
     let mut hits = Hits::new();
-    let (rw, rh) = (w as f32 / s, 1840.0f32);
+    let (rw, rh) = (w as f32 / s, h as f32 / s);
     let mut o = String::with_capacity(8192);
     let _ = write!(o, "<svg xmlns='http://www.w3.org/2000/svg' width='{w}' height='{h}' viewBox='0 0 {rw} {rh}'><rect width='100%' height='100%' fill='{}'/>", p.bg);
 
@@ -208,59 +241,80 @@ pub fn svg(screen: &Screen, battery: Option<&Battery>, p: &Palette, w: u32, h: u
     }
 
     match screen {
-        Screen::Main { tiles, cur, status } => main_screen(&mut o, &mut hits, tiles, *cur, status, p, rw, rh),
+        Screen::Main { tiles, cur, status, debug, card } => {
+            let mut state = if *card { "SD 卡".to_owned() } else { "无 SD 启动项".to_owned() };
+            if *debug {
+                state.push_str("  ·  USB 串口调试");
+            }
+            text(&mut o, 300.0, 104.0, 30.0, false, p.muted, "start", &state);
+            main_screen(&mut o, &mut hits, tiles, *cur, status, p, rw, rh);
+        }
         Screen::Settings { rows, cur, note } => settings_screen(&mut o, &mut hits, rows, *cur, *note, p, rw, rh),
     }
     o.push_str("</svg>");
     for r in &mut hits {
-        r.iter_mut().for_each(|v| *v *= s);
+        r.rect.iter_mut().for_each(|v| *v *= s);
     }
     (o, hits)
 }
 
 fn main_screen(o: &mut String, hits: &mut Hits, tiles: &[Tile], cur: usize, status: &str, p: &Palette, rw: f32, rh: f32) {
     let n = tiles.len().max(1);
-    let (tile, gap) = (300.0f32, 64.0f32);
-    let fits = (((rw - 240.0 + gap) / (tile + gap)) as usize).clamp(1, n);
-    // as many rows as needed, filled evenly (8 tiles: 4 + 4, not 7 + 1)
-    let rows = n.div_ceil(fits);
-    let per_row = n.div_ceil(rows);
-    // a tile, its label (baseline +70) and sub-label (baseline +120, about 8 below)
-    let row_h = tile + 128.0;
-    let block = rows as f32 * row_h + (rows - 1) as f32 * 56.0;
-    // optical centre: 46% down rather than 50%
-    let top = rh * 0.46 - block / 2.0;
-    for (i, t) in tiles.iter().enumerate() {
-        let (r, c) = (i / per_row, i % per_row);
-        let in_row = if r + 1 == rows { n - r * per_row } else { per_row };
-        let row_w = in_row as f32 * tile + (in_row - 1) as f32 * gap;
-        let x = (rw - row_w) / 2.0 + c as f32 * (tile + gap);
-        let y = top + r as f32 * (row_h + 56.0);
+    let capacity = page_size(rw, rh);
+    let page = cur.min(n - 1) / capacity;
+    let start = page * capacity;
+    let visible = (n - start).min(capacity);
+    let rows = visible.div_ceil(capacity / 2);
+    let cols = visible.div_ceil(rows);
+    let pitch = ((rw - 220.0) / cols as f32).min(520.0);
+    let tile = pitch - 32.0;
+    let middle = rh * 0.48;
+    let top = middle - rows as f32 * 233.0;
+    let heading = tiles.get(cur).map_or("启动设置", |t| t.label);
+    text(o, rw / 2.0, top - 96.0, 62.0, true, p.ink, "middle", &fit(heading, 62.0, rw - 260.0));
+    for (j, t) in tiles.iter().skip(start).take(visible).enumerate() {
+        let i = start + j;
+        let (row, col) = (j / cols, j % cols);
+        let in_row = cols.min(visible - row * cols);
+        let cx = rw / 2.0 + (col as f32 + 0.5 - in_row as f32 / 2.0) * pitch;
+        let x = cx - tile / 2.0;
+        let y = top + row as f32 * 466.0;
         let sel = i == cur;
-        // the tile and its labels, out to half the gap on each side
-        hits.push([x - gap / 2.0, y, tile + gap, row_h]);
+        hits.push(Hit { target: Target::Item(i), rect: [x, y, tile, 420.0] });
         if sel {
-            let _ = write!(o, "<rect x='{x}' y='{y}' width='{tile}' height='{tile}' rx='44' fill='{}'/>", p.plate);
+            let _ = write!(o, "<rect x='{x}' y='{y}' width='{tile}' height='420' rx='54' fill='{}' stroke='{}' stroke-width='4'/>", p.plate, p.accent);
         }
         let ink = if sel { p.ink } else { p.muted };
-        icon(o, x + (tile - 168.0) / 2.0, y + (tile - 168.0) / 2.0, 168.0, ink, t.kind.icon());
-        let cx = x + tile / 2.0;
-        text(o, cx, y + tile + 70.0, 40.0, sel, ink, "middle", &fit(t.label, 40.0, tile + gap - 16.0));
-        if !t.sub.is_empty() {
-            text(o, cx, y + tile + 120.0, 28.0, false, p.faint, "middle", &fit(t.sub, 28.0, tile + gap - 16.0));
+        icon(o, cx - 78.0, y + 60.0, 156.0, if sel { p.accent } else { ink }, t.kind.icon());
+        let label = t.label.strip_suffix(".recovery").unwrap_or(t.label);
+        text(o, cx, y + 300.0, 40.0, sel, ink, "middle", &fit(label, 40.0, tile - 32.0));
+        text(o, cx, y + 356.0, 30.0, false, p.faint, "middle", &fit(t.sub, 30.0, tile - 32.0));
+    }
+    if n > capacity {
+        let pages = n.div_ceil(capacity);
+        let cx = rw / 2.0;
+        let y = middle + 540.0;
+        text(o, cx, y + 12.0, 34.0, true, p.muted, "middle", &format!("{} / {pages}", page + 1));
+        if page > 0 {
+            icon(o, cx - 176.0, y - 24.0, 48.0, p.muted, "<path d='M14.5 6.5 9 12l5.5 5.5'/>");
+            hits.push(Hit { target: Target::Prev, rect: [cx - 220.0, y - 56.0, 136.0, 112.0] });
+        }
+        if page + 1 < pages {
+            icon(o, cx + 128.0, y - 24.0, 48.0, p.muted, CHEVRON);
+            hits.push(Hit { target: Target::Next, rect: [cx + 84.0, y - 56.0, 136.0, 112.0] });
         }
     }
     if !status.is_empty() {
-        text(o, rw / 2.0, rh - 190.0, 34.0, false, p.ink, "middle", status);
+        text(o, rw / 2.0, rh - 214.0, 38.0, false, p.ink, "middle", &fit(status, 38.0, rw - 300.0));
     }
-    text(o, rw / 2.0, rh - 112.0, 30.0, false, p.faint, "middle", "音量键选择 · 电源键确认");
+    text(o, rw / 2.0, rh - 112.0, 32.0, false, p.faint, "middle", "音量键选择 · 电源键确认");
 
     // settings, bottom right: a quiet button that reads as part of the chrome
     let sel = cur == tiles.len();
     // padding 28 | icon 40 | 16 | four 30 px glyphs | 28
     let (bw, bh) = (232.0, 84.0);
     let (bx, by) = (rw - 72.0 - bw, rh - 112.0 - 56.0);
-    hits.push([bx, by, bw, bh]);
+    hits.push(Hit { target: Target::Item(tiles.len()), rect: [bx, by, bw, bh] });
     if sel {
         let _ = write!(o, "<rect x='{bx}' y='{by}' width='{bw}' height='{bh}' rx='22' fill='{}'/>", p.plate);
     }
@@ -270,16 +324,17 @@ fn main_screen(o: &mut String, hits: &mut Hits, tiles: &[Tile], cur: usize, stat
 }
 
 fn settings_screen(o: &mut String, hits: &mut Hits, rows: &[(&str, String)], cur: usize, note: Option<&str>, p: &Palette, rw: f32, rh: f32) {
-    let (x0, x1) = (rw / 2.0 - 760.0, rw / 2.0 + 760.0);
+    let half = (rw / 2.0 - 120.0).min(760.0);
+    let (x0, x1) = (rw / 2.0 - half, rw / 2.0 + half);
     let row_h = 132.0;
     let block = rows.len() as f32 * row_h;
     let top = rh * 0.48 - block / 2.0;
     text(o, x0, top - 96.0, 60.0, false, p.ink, "start", "启动设置");
-    text(o, x0, top - 40.0, 28.0, false, p.faint, "start", note.unwrap_or("保存在平板上，换 SD 卡不受影响"));
+    text(o, x0, top - 40.0, 28.0, false, p.faint, "start", note.unwrap_or("保存在平板上，串口调试下次启动生效"));
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = top + 24.0 + i as f32 * row_h;
         let sel = i == cur;
-        hits.push([x0 - 40.0, y, x1 - x0 + 80.0, row_h - 16.0]);
+        hits.push(Hit { target: Target::Item(i), rect: [x0 - 40.0, y, x1 - x0 + 80.0, row_h - 16.0] });
         if sel {
             let _ = write!(o, "<rect x='{}' y='{y}' width='{}' height='{}' rx='28' fill='{}'/>", x0 - 40.0, x1 - x0 + 80.0, row_h - 16.0, p.plate);
         }
@@ -289,7 +344,7 @@ fn settings_screen(o: &mut String, hits: &mut Hits, rows: &[(&str, String)], cur
         if v.is_empty() {
             continue;
         }
-        text(o, x1 - 44.0, base, 40.0, false, ink, "end", v);
+        text(o, x1 - 44.0, base, 40.0, false, ink, "end", &fit(v, 40.0, x1 - x0 - 420.0));
         icon(o, x1 - 34.0, base - 28.0, 36.0, if sel { p.ink } else { p.faint }, CHEVRON);
     }
     text(o, rw / 2.0, rh - 112.0, 30.0, false, p.faint, "middle", "音量键选择 · 电源键更改");
@@ -318,5 +373,30 @@ impl Renderer {
         let mut pm = tiny_skia::Pixmap::new(w, h)?;
         resvg::render(&tree, tiny_skia::Transform::identity(), &mut pm.as_mut());
         Some(pm)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paging_keeps_selection_visible_and_taps_use_global_indexes() {
+        let tiles: Vec<_> = (0..27).map(|_| Tile {
+            kind: Kind::Recovery, label: "xnu-macos-v83.recovery", sub: "boot v2",
+        }).collect();
+        for (w, h) in [(2944, 1840), (1280, 720), (1024, 768), (720, 1280)] {
+            for cur in 0..=tiles.len() {
+                let screen = Screen::Main { tiles: &tiles, cur, status: "", card: true, debug: true };
+                let (_, hits) = svg(&screen, None, &DARK, w, h);
+                assert!(hits.iter().any(|hit| hit.target == Target::Item(cur)));
+                for hit in &hits {
+                    let [x, y, width, height] = hit.rect;
+                    assert!(x >= 0.0 && y >= 0.0 && x + width <= w as f32 && y + height <= h as f32);
+                    let center = (x + width / 2.0, y + height / 2.0);
+                    assert_eq!(hits.iter().filter(|r| r.contains(center.0, center.1)).count(), 1);
+                }
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! tb-bootmenu menu [--card DIR]          choose; prints shell assignments (TB_ACTION=…)
+//! tb-bootmenu debug on|off|status        serial shell during the next menu
 //! tb-bootmenu render OUT.ppm W H [--card DIR] [--theme light|dark] [--settings] [--focus N]
 //! tb-bootmenu reboot [REASON]            e.g. REASON=bootloader
 //! tb-bootmenu poweroff
@@ -202,6 +203,8 @@ impl Drop for Graphics {
 enum Key {
     Up,
     Down,
+    PrevPage,
+    NextPage,
     Select,
     /// A finger tap, in screen units (0 to 1 across, 0 to 1 down).
     Tap(f32, f32),
@@ -262,6 +265,8 @@ fn classify(code: u16, value: i32) -> Option<Key> {
     match (code, value) {
         (115 | 103, 1 | 2) => Some(Key::Up),        // VOLUMEUP, UP
         (114 | 108 | 15, 1 | 2) => Some(Key::Down), // VOLUMEDOWN, DOWN, TAB
+        (105 | 104, 1 | 2) => Some(Key::PrevPage),
+        (106 | 109, 1 | 2) => Some(Key::NextPage),
         (116 | 28 | 96, 1) => Some(Key::Select),    // POWER, ENTER, KPENTER
         _ => None,
     }
@@ -291,7 +296,7 @@ impl Inputs {
             let has = |k: usize| bits[k / 8] >> (k % 8) & 1 == 1;
             // a finger panel (not the pen: that one has BTN_TOOL_PEN, 0x140)
             let touch = if has(0x14a) && !has(0x140) { Touch::probe(&f) } else { None };
-            if touch.is_some() || [115, 114, 116, 103, 108, 28].into_iter().any(has) {
+            if touch.is_some() || [115, 114, 116, 103, 108, 28, 104, 105, 106, 109].into_iter().any(has) {
                 self.files.push((path, f, touch));
             }
         }
@@ -342,15 +347,11 @@ impl Inputs {
 }
 
 fn battery() -> Option<ui::Battery> {
-    for e in fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
-        let p = e.path();
-        let rd = |f: &str| fs::read_to_string(p.join(f)).ok().map(|s| s.trim().to_owned());
-        if rd("type").as_deref() == Some("Battery") {
-            let percent = rd("capacity")?.parse().ok()?;
-            return Some(ui::Battery { percent, charging: rd("status").as_deref() == Some("Charging") });
-        }
-    }
-    None
+    // The stylus exposes another Battery, sometimes before the tablet gauge.
+    let p = Path::new("/sys/class/power_supply/mm8013");
+    let percent = fs::read_to_string(p.join("capacity")).ok()?.trim().parse().ok()?;
+    let charging = fs::read_to_string(p.join("status")).is_ok_and(|s| s.trim() == "Charging");
+    Some(ui::Battery { percent, charging })
 }
 
 fn opt_value(args: &[String], flag: &str) -> Option<String> {
@@ -387,6 +388,7 @@ fn settings_rows(entries: &[Entry], st: &State) -> Vec<(&'static str, String)> {
         ("默认启动", default_label(entries, &st.default)),
         ("等待时间", if st.timeout == 0 { "一直等待".into() } else { format!("{} 秒", st.timeout) }),
         ("外观", st.theme.label().into()),
+        ("USB 串口调试", if st.debug { "开启".into() } else { "关闭".into() }),
         ("完成", String::new()),
     ]
 }
@@ -407,7 +409,10 @@ impl Frame<'_> {
         let pal = if self.st.dark() { &ui::DARK } else { &ui::LIGHT };
         let screen = match self.settings {
             Some(cur) => ui::Screen::Settings { rows: &rows, cur, note: self.st.unsaved_reason },
-            None => ui::Screen::Main { tiles: &tiles, cur: self.cur, status: self.status.clone() },
+            None => ui::Screen::Main {
+                tiles: &tiles, cur: self.cur, status: &self.status, debug: self.st.debug,
+                card: self.entries.iter().any(entries::on_card),
+            },
         };
         ui::svg(&screen, battery, pal, w, h)
     }
@@ -486,7 +491,10 @@ fn menu(args: &[String]) -> io::Result<()> {
     let once = card.as_deref().and_then(|c| {
         let f = c.join("bootmenu.once");
         let v = fs::read_to_string(&f).ok()?.trim().to_owned();
-        let _ = fs::remove_file(&f);
+        if let Err(err) = fs::remove_file(&f) {
+            eprintln!("tb-bootmenu: cannot consume bootmenu.once: {err}");
+            return None;
+        }
         // SAFETY: plain syscall.
         unsafe { libc::sync() };
         Some(v)
@@ -513,11 +521,29 @@ fn menu(args: &[String]) -> io::Result<()> {
     let gfx = Graphics::enter();
     let mut out = Out::follow(None);
     let ui = ui::Renderer::new();
-    let mut left = (st.timeout > 0).then_some(st.timeout);
+    let debug_session = st.debug;
+    let has_card_entry = entries.iter().any(entries::on_card);
+    let mut left = (st.timeout > 0 && (!debug_session || has_card_entry)).then_some(st.timeout);
     let n_main = entries.len() + 1; // tiles + the settings button
+    let n_settings = settings_rows(&entries, &st).len();
     let mut hits = ui::Hits::new();
     let (mut fw, mut fh) = (1.0f32, 1.0f32);
     let chosen = loop {
+        // A serial operator can hold this boot and choose a loaded entry
+        // without rebooting or writing to a missing/read-only SD card.
+        if debug_session {
+            if Path::new("/run/stay").exists() {
+                left = None;
+            }
+            let request = Path::new("/run/bootmenu.once");
+            if let Ok(id) = fs::read_to_string(request) {
+                fs::remove_file(request)?;
+                if let Some(i) = entries.iter().position(|e| e.id == id.trim()) {
+                    break i;
+                }
+                eprintln!("tb-bootmenu: unknown serial choice");
+            }
+        }
         // simplefb, or KMS if /init loaded the display driver under the menu
         out = Out::follow(out);
         inputs.rescan();
@@ -533,8 +559,10 @@ fn menu(args: &[String]) -> io::Result<()> {
             // a tap focuses what it hits and selects it, like the power key
             Some(Key::Tap(u, v)) => {
                 let (x, y) = (u * fw, v * fh);
-                match hits.iter().position(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]) {
-                    Some(i) => {
+                match hits.iter().find(|h| h.contains(x, y)).map(|h| h.target) {
+                    Some(ui::Target::Prev) => Some(Key::PrevPage),
+                    Some(ui::Target::Next) => Some(Key::NextPage),
+                    Some(ui::Target::Item(i)) => {
                         match settings.as_mut() {
                             Some(r) => *r = i,
                             None => cur = i,
@@ -563,8 +591,13 @@ fn menu(args: &[String]) -> io::Result<()> {
             (None, Key::Down) => cur = (cur + 1) % n_main,
             (None, Key::Select) if cur == entries.len() => settings = Some(0),
             (None, Key::Select) => break cur,
-            (Some(r), Key::Up) => settings = Some((r + 3) % 4),
-            (Some(r), Key::Down) => settings = Some((r + 1) % 4),
+            (None, Key::PrevPage | Key::NextPage) => {
+                let page = ui::page_size(fw, fh);
+                let item = cur.min(entries.len() - 1);
+                cur = if k == Key::PrevPage { item.saturating_sub(page) } else { (item + page).min(entries.len() - 1) };
+            }
+            (Some(r), Key::Up | Key::PrevPage) => settings = Some((r + n_settings - 1) % n_settings),
+            (Some(r), Key::Down | Key::NextPage) => settings = Some((r + 1) % n_settings),
             (_, Key::Tap(..)) => unreachable!("taps become selects"),
             (Some(r), Key::Select) => {
                 match r {
@@ -578,12 +611,13 @@ fn menu(args: &[String]) -> io::Result<()> {
                         st.timeout = state::TIMEOUTS[i];
                     }
                     2 => st.theme = st.theme.next(),
+                    3 => st.debug = !st.debug,
                     _ => {
                         settings = None;
                         continue;
                     }
                 }
-                st.save();
+                st.save(r == 3);
             }
         }
     };
@@ -609,7 +643,8 @@ fn render_file(args: &[String]) -> io::Result<()> {
     let (w, h): (u32, u32) = (w.parse().map_err(|_| bad("W"))?, h.parse().map_err(|_| bad("H"))?);
     let card = opt_value(rest, "--card").map(PathBuf::from);
     let theme = if opt_value(rest, "--theme").as_deref() == Some("light") { Theme::Light } else { Theme::Dark };
-    let st = State::preview(theme);
+    let mut st = State::preview(theme);
+    st.debug = rest.iter().any(|a| a == "--debug");
     let (entries, problems) = entries::load(card.as_deref());
     if !problems.is_empty() {
         return Err(bad(&problems.join("; ")));
@@ -617,7 +652,11 @@ fn render_file(args: &[String]) -> io::Result<()> {
     let focus = opt_value(rest, "--focus").and_then(|v| v.parse().ok());
     let settings = rest.iter().any(|a| a == "--settings").then(|| focus.unwrap_or(0));
     let cur = focus.unwrap_or_else(|| default_index(&entries, &st));
-    let status = format!("{} 秒后启动 {}", st.timeout, entries[default_index(&entries, &st)].title);
+    let status = if focus.is_some() || (st.debug && !entries.iter().any(entries::on_card)) {
+        String::new()
+    } else {
+        format!("{} 秒后启动 {}", st.timeout, entries[default_index(&entries, &st)].title)
+    };
     let f = Frame { entries: &entries, st: &st, settings, cur, status };
     let pm = ui::Renderer::new()
         .render(&f.svg(w, h, Some(&ui::Battery { percent: 78, charging: true })).0, w, h)
@@ -658,6 +697,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let r = match args.first().map(String::as_str) {
         Some("menu") => menu(&args[1..]),
+        Some("debug") if args.len() == 2 => State::debug_command(&args[1]).map(|on| println!("{}", if on { "on" } else { "off" })),
         Some("render") => render_file(&args[1..]),
         Some("reboot") => reboot(args.get(1).map(String::as_str)),
         Some("poweroff") => {
@@ -691,7 +731,7 @@ fn main() {
                 })
                 .and_then(|p| kexec::start(p, None, args.get(5).map(Path::new)))
         }
-        _ => Err(bad("usage: tb-bootmenu menu|reboot|poweroff|kexec ... (see source header)")),
+        _ => Err(bad("usage: tb-bootmenu menu|debug|render|reboot|poweroff|kexec ... (see source header)")),
     };
     if let Err(e) = r {
         eprintln!("tb-bootmenu: {e}");

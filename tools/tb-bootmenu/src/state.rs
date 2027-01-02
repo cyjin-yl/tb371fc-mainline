@@ -88,7 +88,7 @@ impl Store {
             let name = ue.lines().find_map(|l| l.strip_prefix("DEVNAME="))?.to_owned();
             let sectors: u64 = fs::read_to_string(e.path().join("size")).ok()?.trim().parse().ok()?;
             let size = sectors * 512;
-            if size < 64 << 20 {
+            if size != 100 << 20 || !name.starts_with("sd") {
                 return None; // not the partition we know (100 MiB); touch nothing
             }
             return Some(Store { dev: PathBuf::from("/dev").join(name), off: size - 2 * BLOCK });
@@ -107,10 +107,14 @@ impl Store {
         parse(&self.raw()?)
     }
 
-    pub fn write(&self, kv: &BTreeMap<String, String>) -> io::Result<()> {
-        self.read()?; // refuses foreign data
-        let blk = encode(kv)?;
-        let f = OpenOptions::new().write(true).custom_flags(libc::O_SYNC).open(&self.dev)?;
+    fn update(&self, changes: &[(&str, String)]) -> io::Result<()> {
+        let f = OpenOptions::new().read(true).write(true).custom_flags(libc::O_SYNC).open(&self.dev)?;
+        f.lock()?;
+        let mut kv = self.read()?.unwrap_or_default();
+        for (key, value) in changes {
+            kv.insert((*key).to_owned(), value.clone());
+        }
+        let blk = encode(&kv)?;
         f.write_all_at(&blk, self.off)?;
         f.sync_all()?;
         if self.raw()? != blk {
@@ -159,6 +163,7 @@ pub struct State {
     pub default: String,
     pub timeout: u64,
     pub theme: Theme,
+    pub debug: bool,
     /// Local time offset from UTC in minutes, for the automatic theme.
     pub tz_min: i64,
 }
@@ -180,6 +185,7 @@ impl State {
             unsaved_reason,
             default: kv.get("default").cloned().unwrap_or_else(|| DEFAULT_CARD.into()),
             timeout: kv.get("timeout").and_then(|s| s.parse().ok()).unwrap_or(5),
+            debug: kv.get("debug").is_some_and(|v| v == "1"),
             theme: match kv.get("theme").map(String::as_str) {
                 Some("light") => Theme::Light,
                 Some("dark") => Theme::Dark,
@@ -196,18 +202,30 @@ impl State {
         s
     }
 
-    pub fn save(&mut self) {
+    pub fn debug_command(action: &str) -> io::Result<bool> {
+        let store = Store::find().ok_or_else(|| io::Error::other("recovery_a unavailable"))?;
+        match action {
+            "on" => store.update(&[("debug", "1".into())])?,
+            "off" => store.update(&[("debug", "0".into())])?,
+            "status" => {}
+            _ => return Err(io::Error::other("usage: tb-bootmenu debug on|off|status")),
+        }
+        let kv = store.read()?.unwrap_or_default();
+        Ok(Self::from_kv(&kv, None, None).debug)
+    }
+
+    pub fn save(&mut self, debug_changed: bool) {
         let Some(store) = &self.store else { return };
-        let kv: BTreeMap<String, String> = [
+        let mut changes = vec![
             ("default", self.default.clone()),
             ("timeout", self.timeout.to_string()),
             ("theme", self.theme.name().to_owned()),
             ("tz", self.tz_min.to_string()),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v))
-        .collect();
-        if store.write(&kv).is_err() {
+        ];
+        if debug_changed {
+            changes.push(("debug", u8::from(self.debug).to_string()));
+        }
+        if store.update(&changes).is_err() {
             self.unsaved_reason = Some("写入 recovery_a 失败，设置未保存");
             self.store = None;
         }
@@ -250,5 +268,29 @@ mod tests {
         let mut bad = b.clone();
         bad[MAGIC.len() + 9] ^= 1;
         assert!(parse(&bad).is_err());
+    }
+
+    #[test]
+    fn debug_is_opt_in_and_preserves_legacy_settings_and_footer() {
+        let path = std::env::temp_dir().join(format!("tb-menu-{}.img", std::process::id()));
+        let file = File::create_new(&path).unwrap();
+        let old = BTreeMap::from([("default".into(), "android".into()), ("future".into(), "keep".into())]);
+        file.write_all_at(&encode(&old).unwrap(), BLOCK).unwrap();
+        file.write_all_at(&[0xa5; BLOCK as usize], 2 * BLOCK).unwrap();
+        let store = Store { dev: path.clone(), off: BLOCK };
+        assert!(!State::from_kv(&old, None, None).debug);
+        for value in ["1", "0"] {
+            store.update(&[("debug", value.into())]).unwrap();
+            let mut kv = store.read().unwrap().unwrap();
+            assert_eq!(State::from_kv(&kv, None, None).debug, value == "1");
+            kv.remove("debug");
+            assert_eq!(kv, old);
+        }
+        file.write_all_at(b"foreign", BLOCK).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(store.update(&[("debug", "1".into())]).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(before[2 * BLOCK as usize..].iter().all(|&b| b == 0xa5));
+        fs::remove_file(path).unwrap();
     }
 }
