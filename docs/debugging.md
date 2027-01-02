@@ -1117,3 +1117,33 @@ This also limits Linux systems that inherit this controller. The card
 keeps the CMD11 handshake, redriver sequencing and integrity checks.
 This experiment did not measure the physical waveform or prove which
 component limits timing margin.
+
+### Recovery and COM checks
+
+On 2027-01-02 the tablet booted the 7.3.11-tb371fc.97 release kernel
+with the board mask above, the rebuilt menu from `c82233b` and saved
+`debug=1`. Three consecutive recovery-to-recovery warm restarts each
+reached the menu on `simplefb`. The init log placed the serial shell launch
+before the card mount and `touch /run/stay` stopped the countdown. On each boot the
+host reported `4047020f`, SDR50, 100 MHz, four lines, 1.80 V signalling
+and 2.9–3.0 V VDD. All three full v83 image reads matched the Android
+digest. Command and data CRC and timeout counters were zero on each boot.
+Writing `macos` to `/run/bootmenu.once` then launched the registered
+entry and UniXNU began reading the card.
+
+On the Linux workstation, ModemManager probed the new ACM ports with
+AT and QCDM traffic for about 25 seconds. During that interval a second
+reader could consume part of the console reply. The following rule in
+`/run/udev/rules.d/77-tb371fc-com.rules` worked for this session. It
+matches the recovery manufacturer's string as well as the USB IDs because
+other Linux gadgets use the same IDs.
+
+```udev
+SUBSYSTEM=="tty", KERNEL=="ttyACM*", ATTRS{idVendor}=="1d6b", ATTRS{idProduct}=="0104", ATTRS{manufacturer}=="TB371FC", ENV{ID_MM_DEVICE_IGNORE}="1", ENV{ID_MM_PORT_IGNORE}="1"
+```
+
+Run `udevadm control --reload-rules` before the next enumeration. Check
+both `ID_MM_*_IGNORE=1` properties with `udevadm info -q property -n
+/dev/ttyACM0` and repeat for the log port, adjusting the port numbers
+for the host. Use one reader per port. The workstation rule lasts until
+the workstation reboots. The menu's own debug setting lives in recovery.
